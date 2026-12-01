@@ -9,7 +9,7 @@
 
 ## 功能
 
-- **18 个可见槽位**（动态槽上限 24），命名随滤镜包自动更新
+- **18 个可见槽位**，命名随滤镜包自动更新
 - **原生菜单集成**：在相机「创意风格」菜单中新增自定义标签与槽位列表
 - **微调面板**：对比度 / 饱和度 / 高光 / 阴影 / 褪色 / 强度，按槽持久化
 - **四条成像管道**：坐标重排、预览 Gamma、照片 Gamma、405 节点色彩网格
@@ -29,14 +29,14 @@ flowchart LR
     F --> I[取景 / 照片输出]
 ```
 
-| 组件 | 产物 | 作用 |
-|---|---|---|
-| 预加载器 | `libzvc_preload.so` | 开机入口，转入启动器 |
-| 启动器 | `zvc_boot.elf` | 校验载荷完整性，加载模块与菜单/面板，失败回滚 |
-| 内核模块 | `zvc_fl4.ko` | 在四个调用点接管成像参数 |
-| 菜单载荷 | `style_menu.bin` | 向原生菜单注入自定义标签与槽位列表 |
-| 面板载荷 | `lut_view.bin` | 微调面板，提交后持久化到 `zvc.cfg` |
-| 滤镜包 | `a7c_looks.bin` | `ZVLOOK01` 容器，内置 18 条配方 |
+| 组件   | 产物                  | 作用                      |
+| ---- | ------------------- | ----------------------- |
+| 预加载器 | `libzvc_preload.so` | 开机入口，转入启动器              |
+| 启动器  | `zvc_boot.elf`      | 校验载荷完整性，加载模块与菜单/面板，失败回滚 |
+| 内核模块 | `zvc_fl4.ko`        | 在四个调用点接管成像参数            |
+| 菜单载荷 | `style_menu.bin`    | 向原生菜单注入自定义标签与槽位列表       |
+| 面板载荷 | `lut_view.bin`      | 微调面板，提交后持久化到 `zvc.cfg`  |
+| 滤镜包  | `a7c_looks.bin`     | `ZVLOOK01` 容器，内置 18 条配方 |
 
 ## 仓库结构
 
@@ -55,6 +55,18 @@ a7c_custom_lut/
 ├─ AGENTS.md          面向 AI 代理的二次开发指南
 └─ README.md          本文件
 ```
+
+## 组件文档
+
+每个组件目录内附有独立说明，包含实现路径、关键参数与来源、构建/验证方式和已知雷区：
+
+| 文档 | 组件 | 主要内容 |
+| --- | --- | --- |
+| [src/zvc_boot/README.md](src/zvc_boot/README.md) | 预加载器 + 启动器 | 45 秒门控、guard/journal、菜单与面板注入、look 数据喂入 |
+| [src/fl4_kmod/README.md](src/fl4_kmod/README.md) | 内核模块 + 控制工具 | 4 个色彩站点、双缓冲发布、FD 通道、色彩合成参数 |
+| [src/style_menu/README.md](src/style_menu/README.md) | 菜单载荷 | 菜单两行注入、钩子与恢复点、资源校验、安装/撤销顺序 |
+| [src/lut_view_v2/README.md](src/lut_view_v2/README.md) | 微调面板 v2 | 原生面板接管、5 个站点、LvState 布局、提交/取消语义 |
+| [src/sd_import/README.md](src/sd_import/README.md) | SD 热导入（预留） | FAT32 只读数据层、ZVLOOK01 包格式、未接入构建的缺口 |
 
 ## 前置条件
 
@@ -92,15 +104,15 @@ python tools/make_prebuilt.py            # 输出到 prebuilt/
 
 `prebuilt/` 结构（`tools/install.py` 直接消费）：
 
-| 文件 | 来源 |
-|---|---|
-| `zvc_fl4.ko` | `src/fl4_kmod/build/zvc_fl4.ko` |
-| `style_menu.bin` | `src/style_menu/build/style_menu.bin` |
-| `lut_view.bin` | `src/lut_view_v2/build/lut_view_v2.bin`（改名） |
-| `zvc_boot.elf` | `src/zvc_boot/build/zvc_boot.elf` |
-| `libzvc_preload.so` | `src/zvc_boot/build/libzvc_preload.so` |
-| `a7c_looks.bin` | `looks/default-18.bin`（可用 `--bundle` 指定） |
-| `manifest.json` | 每个文件的字节数 + SHA-256 + 代际指纹 |
+| 文件                  | 来源                                          |
+| ------------------- | ------------------------------------------- |
+| `zvc_fl4.ko`        | `src/fl4_kmod/build/zvc_fl4.ko`             |
+| `style_menu.bin`    | `src/style_menu/build/style_menu.bin`       |
+| `lut_view.bin`      | `src/lut_view_v2/build/lut_view_v2.bin`（改名） |
+| `zvc_boot.elf`      | `src/zvc_boot/build/zvc_boot.elf`           |
+| `libzvc_preload.so` | `src/zvc_boot/build/libzvc_preload.so`      |
+| `a7c_looks.bin`     | `looks/default-18.bin`（可用 `--bundle` 指定）    |
+| `manifest.json`     | 每个文件的字节数 + SHA-256 + 代际指纹                   |
 
 ## 安装与运维
 
@@ -152,6 +164,6 @@ python -m unittest discover -s tools -p "test_*.py"
 
 本项目以 **GNU General Public License v3.0（GPL-3.0）** 发布，全文见 [LICENSE](LICENSE)。第三方固件、厂商二进制与商标归其各自权利人所有。
 
----
+***
 
 二次开发（AI 代理或自动化工具）请先读 [AGENTS.md](AGENTS.md)：仓库地图、构建链、运行期拓扑、ABI 与不变量都在那里。
