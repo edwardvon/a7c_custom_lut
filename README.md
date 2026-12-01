@@ -150,7 +150,7 @@ python -m unittest discover -s tools -p "test_*.py"
 
 ## 许可
 
-本项目尚未声明开源许可，默认保留所有权利；在添加 `LICENSE` 前请勿再分发。第三方固件、厂商二进制与商标归其各自权利人所有。
+本项目以 **GNU General Public License v3.0（GPL-3.0）** 发布，全文见 [LICENSE](LICENSE)。第三方固件、厂商二进制与商标归其各自权利人所有。
 
 ---
 
