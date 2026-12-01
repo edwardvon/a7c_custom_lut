@@ -1,0 +1,17 @@
+# ---- 本地取证 / 测试 / 发布前产物（不上传）----
+tmp/
+baseline/
+reports/
+prebuilt/
+looks/a-18.bin
+
+# 离线标定与拟合（内部研究资料，不随仓库发布）
+training/
+
+# 构建产物（全部可由源码重建：目标文件、ELF、.ko、载荷 bin、manifest、生成的 .h）
+src/*/build/
+*.o
+__pycache__/
+*.pyc
+.venv/
+*.log
