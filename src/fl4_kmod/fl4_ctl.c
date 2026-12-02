@@ -79,6 +79,15 @@ static uint32_t parse_dec(const char *s)
     return v;
 }
 
+/* mask/sel accept both decimal and 0x-prefixed hex, so the documented
+ * "mask 0x3" form cannot silently turn into 0. */
+static uint32_t parse_num(const char *s)
+{
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
+        return parse_hex(s);
+    return parse_dec(s);
+}
+
 static void usage(void)
 {
     out_s("usage: fl4_ctl stat|mask N|adj HEX|tone HEX|sel N|raw FD COUNT|apply PACKED SEL\n");
@@ -103,10 +112,10 @@ void fl4_main(long *sp)
         sc3(SYS_EXIT, 2, 0, 0);
     } else if (streq(argv[1], "mask")) {
         fd = ZVC_FD_MASK;
-        count = parse_dec(argv[2]);
+        count = parse_num(argv[2]);
     } else if (streq(argv[1], "sel")) {
         fd = ZVC_FD_SEL;
-        count = parse_dec(argv[2]);
+        count = parse_num(argv[2]);
     } else if (streq(argv[1], "adj")) {
         fd = ZVC_FD_ADJ;
         count = parse_hex(argv[2]);

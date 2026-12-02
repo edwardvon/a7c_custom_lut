@@ -29,8 +29,14 @@ extern unsigned long kallsyms_lookup_name(const char *name);
 #define NR_WRITE      4
 #define CAP_SYS_ADMIN 21
 
-static volatile ZvcLiveSnapshot snapshots[2];
-static volatile uint32_t generation;
+volatile ZvcLiveSnapshot snapshots[2];
+volatile uint32_t generation;
+volatile uint32_t zvc_photo_gamma_active;
+volatile uint32_t zvc_probe_count;
+volatile uint16_t zvc_probe_coef[8];
+volatile uint32_t zvc_gamma_stat[6];
+volatile uint32_t zvc_gamma_seg[2][9];
+volatile uint32_t zvc_gamma_seg_seen;
 static volatile uint32_t load_busy;
 volatile uint32_t zvc_hits[ZVC_HOOK_COUNT];
 static ZvcLookAdjust adjust = { 0, 0, 0, 0, 0, 10 };
@@ -286,18 +292,75 @@ static int try_lock_writer(void)
     return 1;
 }
 
-void zvc_read_snapshot(ZvcLiveSnapshot *snapshot)
+int zvc_read_snapshot(ZvcLiveSnapshot *snapshot)
 {
-    uint32_t observed;
-    do {
-        observed = generation;
+    for (unsigned int retry = 0; retry < 8u; retry++) {
+        uint32_t observed = generation;
         data_barrier();
         uint8_t *dest = (uint8_t *)snapshot;
         const volatile uint8_t *source = (const volatile uint8_t *)&snapshots[observed & 1u];
         for (unsigned int i = 0; i < sizeof(*snapshot); i++)
             dest[i] = source[i];
         data_barrier();
-    } while (observed != generation);
+        if (observed == generation)
+            return 1;
+    }
+    return 0;
+}
+
+int zvc_read_coord(ZvcCoordSnapshot *snapshot)
+{
+    for (unsigned int retry = 0; retry < 8u; retry++) {
+        uint32_t observed = generation;
+        data_barrier();
+        const volatile ZvcLiveSnapshot *src = &snapshots[observed & 1u];
+        snapshot->generation = observed;
+        snapshot->sel = src->sel;
+        snapshot->mask = src->mask;
+        for (unsigned int i = 0; i < 9; i++)
+            snapshot->matrix[i] = src->matrix[i];
+        for (unsigned int i = 0; i < 8; i++)
+            snapshot->coef[i] = src->coef[i];
+        data_barrier();
+        if (observed == generation)
+            return 1;
+    }
+    return 0;
+}
+
+int zvc_read_gamma(ZvcGammaSnapshot *snapshot)
+{
+    for (unsigned int retry = 0; retry < 8u; retry++) {
+        uint32_t observed = generation;
+        data_barrier();
+        const volatile ZvcLiveSnapshot *src = &snapshots[observed & 1u];
+        snapshot->generation = observed;
+        snapshot->sel = src->sel;
+        snapshot->mask = src->mask;
+        for (unsigned int i = 0; i < 96; i++)
+            snapshot->gamma[i] = src->gamma[i];
+        data_barrier();
+        if (observed == generation)
+            return 1;
+    }
+    return 0;
+}
+
+int zvc_read_grid(ZvcGridSnapshot *snapshot)
+{
+    for (unsigned int retry = 0; retry < 8u; retry++) {
+        uint32_t observed = generation;
+        data_barrier();
+        const volatile ZvcLiveSnapshot *src = &snapshots[observed & 1u];
+        snapshot->generation = observed;
+        snapshot->sel = src->sel;
+        snapshot->mask = src->mask;
+        snapshot->grid = src->grid;
+        data_barrier();
+        if (observed == generation)
+            return 1;
+    }
+    return 0;
 }
 
 /* M5.7 probe: every hook reads the current snapshot and bumps its counter.
@@ -324,6 +387,7 @@ static void publish(uint32_t sel, uint32_t mask)
     out->generation = next;
     out->sel = look ? sel : 0;
     out->mask = mask;
+    zvc_photo_gamma_active = (out->sel && (mask & 4u)) ? 1u : 0u;
     out->strength10 = strength;
     out->restore_grid = 0;
     out->tone_low = low;
@@ -345,10 +409,16 @@ static void publish(uint32_t sel, uint32_t mask)
         } else {
             out->grid = 0;
         }
-        /* Keep the bundle's 10-bit curve; the hooks blend it against the
-         * fixed 10-bit STOCK_GAMMA baseline and apply the tone curve. */
+        /* Publish the final 10-bit curve: blend against STOCK_GAMMA and apply
+         * the tone curve once, so hooks only gate, copy, or resample (T5). */
         for (unsigned int i = 0; i < 96; i++)
             out->gamma[i] = look->gamma96[i];
+        {
+            uint32_t composed[96];
+            zvc_compose_gamma10((const ZvcLiveSnapshot *)out, composed);
+            for (unsigned int i = 0; i < 96; i++)
+                out->gamma[i] = composed[i];
+        }
     } else {
         for (unsigned int i = 0; i < 96; i++)
             out->gamma[i] = 0;
@@ -398,6 +468,35 @@ static long stage_look(const void *buf, unsigned long count)
 
 static long catalog_control(unsigned long command, uint32_t digest)
 {
+    if (command == ZVC_CATALOG_GSTAT) {
+        printk("zvc_fl4: gstat photo k/r/f=%u/%u/%u preview=%u/%u/%u "
+               "seen=%x\n", zvc_gamma_stat[0], zvc_gamma_stat[1],
+               zvc_gamma_stat[2], zvc_gamma_stat[3], zvc_gamma_stat[4],
+               zvc_gamma_stat[5], zvc_gamma_seg_seen);
+        if (zvc_gamma_seg_seen & 1u)
+            printk("zvc_fl4: gseg photo=%u,%u,%u,%u,%u,%u,%u,%u,%u\n",
+                   zvc_gamma_seg[0][0], zvc_gamma_seg[0][1],
+                   zvc_gamma_seg[0][2], zvc_gamma_seg[0][3],
+                   zvc_gamma_seg[0][4], zvc_gamma_seg[0][5],
+                   zvc_gamma_seg[0][6], zvc_gamma_seg[0][7],
+                   zvc_gamma_seg[0][8]);
+        if (zvc_gamma_seg_seen & 2u)
+            printk("zvc_fl4: gseg preview=%u,%u,%u,%u,%u,%u,%u,%u,%u\n",
+                   zvc_gamma_seg[1][0], zvc_gamma_seg[1][1],
+                   zvc_gamma_seg[1][2], zvc_gamma_seg[1][3],
+                   zvc_gamma_seg[1][4], zvc_gamma_seg[1][5],
+                   zvc_gamma_seg[1][6], zvc_gamma_seg[1][7],
+                   zvc_gamma_seg[1][8]);
+        return 0;
+    }
+    if (command == ZVC_CATALOG_PEEK) {
+        printk("zvc_fl4: probe n=%u coef=%04x %04x %04x %04x "
+               "%04x %04x %04x %04x\n", zvc_probe_count,
+               zvc_probe_coef[0], zvc_probe_coef[1], zvc_probe_coef[2],
+               zvc_probe_coef[3], zvc_probe_coef[4], zvc_probe_coef[5],
+               zvc_probe_coef[6], zvc_probe_coef[7]);
+        return 0;
+    }
     if (command == ZVC_CATALOG_MATCH)
         return catalog_count && catalog_digest == digest ? 0 : -22;
     /* The committed set is sealed; a different set needs a fresh boot. */
@@ -408,14 +507,17 @@ static long catalog_control(unsigned long command, uint32_t digest)
         return 0;
     }
     if (command == ZVC_CATALOG_COMMIT) {
-        if (!staging_count || staging_slots != (1u << staging_count) - 1u)
+        if (!staging_count || staging_count > ZVC_VISIBLE_LOOKS ||
+            staging_slots != (1u << staging_count) - 1u)
             return -22;
         catalog_count = staging_count;
         catalog_digest = digest;
         staging_count = staging_slots = 0;
         return 0;
     }
-    if (!command || command > MAX_DYN_LOOKS)
+    /* The grid banks are sized for the visible slots; a larger catalog would
+     * index boot_grids[] out of bounds in publish(). */
+    if (!command || command > ZVC_VISIBLE_LOOKS)
         return -22;
     if (staging_count)
         return -16;
@@ -450,7 +552,7 @@ static long control(unsigned int fd, const void *buf, unsigned long count)
         sel = count;
         break;
     case ZVC_FD_MASK:
-        if (count > 15)
+        if (count > 31)
             return -22;
         mask = (uint32_t)count;
         break;

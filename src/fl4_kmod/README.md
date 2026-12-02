@@ -57,7 +57,8 @@
 ### 3. 双缓冲与发布
 
 - `dyn_look` 状态为双缓冲 + seqlock（generation 计数、奇偶校验）。
-- 网格数据按 456 B 整块拷贝；`load_busy` 用 `LDREX/STREX` 保护，避免发布到一半被读取。
+- 快照按 hook 拆分：COORD 48 B、GRID 16 B、GAMMA 396 B；四类读取共享 seqlock，重试上限 8 次，失败即走原厂路径。
+- `load_busy` 用 `LDREX/STREX` 保护，避免发布到一半被读取。
 - look 切换只在下一个处理边界生效，读侧看到 generation 变化才重新取指针。
 
 ### 4. 回调消费点
@@ -66,11 +67,11 @@
 |---|---|---|
 | `COORD` | 3×3 矩阵、转置模式、输出系数 | bar3+`0x50`；转置 `*(*B)+0xAE`；系数 `b3+0x36` 与镜像 `*(B+8)+0x6A` |
 | `GRID` | 网格目标缓冲与懒缩放 | dest+`0x14`/`0x18` |
-| `PHOTO_GAMMA` | 10-bit 合成曲线 | 被调函数入口 `0x63C43778` |
-| `PGAMMA` | 预览 gamma 合成 | 同一 `compose_gamma10()`，按 8-bit 预览参数换算 |
+| `PHOTO_GAMMA` | 发布好的 10-bit 合成曲线 | 被调函数入口 `0x63C43778` |
+| `PGAMMA` | 发布好的 10-bit 合成曲线 | 入口 `0x63E2F24C`，按需重采样到预览段表 |
 
-`compose_gamma10()` 以 `STOCK_GAMMA` 为基线，`tone10` 以中灰 `471` 为轴做对比/高光/阴影/褪色，
-并用 `curve10_ok` 标记曲线是否新鲜；预览侧保留 10-bit 精度，不把 8-bit 曲线直接搬到静态照片链。
+`zvc_compose_gamma10()` 在 `publish()` 内一次完成：以 `STOCK_GAMMA` 为基线混合 look、应用 `tone10`
+（中灰 `471`、对比/高光/阴影/褪色），hook 只做门禁、拷贝与轴重采样；`curve10_ok` 仍用于判断原厂曲线是否可信。
 
 ## 色彩合成参数与来源
 
@@ -90,7 +91,7 @@
 | 参数打包 | ADJ/TONE 用 +16 bias：对比/饱和/高光/阴影/褪色 7..25，强度 0..100 | `fl4_ctl` / `dyn_look.h` |
 
 这些值不是凭公式拍出来的结论，而是由 T2 写回字段、M9.5 十六进制回读和 M9.6 静态照片
-gamma 反向拟合确认；改动前先看 [色彩拟合-验收-回滚](../../docs/40-M9M11-拟合验收与回滚/00-色彩拟合-验收-回滚.md)。
+gamma 反向拟合确认；改动前先看 [色彩拟合-验收-回滚](../../docs/archive/40-M9M11-拟合验收与回滚/00-色彩拟合-验收-回滚.md)。
 
 ## 控制通道
 
@@ -120,7 +121,8 @@ python src/fl4_kmod/build_fl4.py
 ```bash
 insmod /tmp/zvc_fl4.ko
 fl4_ctl stat                 # 只看状态
-fl4_ctl mask 0x3             # 选站点
+fl4_ctl mask 0x3             # 选站点（mask/sel 支持十进制或 0x 十六进制）
+                             # 位 0x10 = 色度自适应（T8.4，需同时置 0x2，默认关）
 fl4_ctl adj  HEX             # 对比/饱和，+16 bias
 fl4_ctl tone HEX             # 高光/阴影/褪色/强度
 fl4_ctl sel N                # 选 look
@@ -142,7 +144,7 @@ load_looks [a7c_looks.bin]   # 载入 look 包
 
 ## 关联文档
 
-- [T2 四管道种子标定](../../docs/20-M1-四管道定位/11-T2-四管道种子标定.md)
-- [常驻链与 UI 注入](../../docs/30-M3M5M7M8-常驻链与注入/00-常驻链与UI注入移植.md)
-- [色彩拟合-验收-回滚](../../docs/40-M9M11-拟合验收与回滚/00-色彩拟合-验收-回滚.md)
-- [代码版本表](../../docs/90-全局/03-代码版本表.md)
+- [T2 四管道种子标定](../../docs/archive/20-M1-四管道定位/11-T2-四管道种子标定.md)
+- [常驻链与 UI 注入](../../docs/archive/30-M3M5M7M8-常驻链与注入/00-常驻链与UI注入移植.md)
+- [色彩拟合-验收-回滚](../../docs/archive/40-M9M11-拟合验收与回滚/00-色彩拟合-验收-回滚.md)
+- [代码版本表](../../docs/archive/90-全局/03-代码版本表.md)

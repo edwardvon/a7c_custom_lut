@@ -129,6 +129,6 @@ python tmp/menu_install.py undo
 
 ## 关联文档
 
-- [常驻链与 UI 注入](../../docs/30-M3M5M7M8-常驻链与注入/00-常驻链与UI注入移植.md)
-- [M8 重做方案与任务](../../docs/30-M3M5M7M8-常驻链与注入/02-M8重做-lut_view_v2方案与任务.md)
-- [代码版本表](../../docs/90-全局/03-代码版本表.md)
+- [常驻链与 UI 注入](../../docs/archive/30-M3M5M7M8-常驻链与注入/00-常驻链与UI注入移植.md)
+- [M8 重做方案与任务](../../docs/archive/30-M3M5M7M8-常驻链与注入/02-M8重做-lut_view_v2方案与任务.md)
+- [代码版本表](../../docs/archive/90-全局/03-代码版本表.md)

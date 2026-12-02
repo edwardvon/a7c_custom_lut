@@ -757,6 +757,20 @@ static int install_payload(long fd, u32 view, u32 libobj, int ui_ok)
  * only log. The module seals the catalog after the first commit, so a second
  * boot-time feed in the same boot is rejected and reported as sealed. */
 #if ZVC_HAVE_INJECT
+/* Number of visible rows includes the leading "off" row. Keep the panel in
+ * sync with what the module can actually select: 1 row without a bundle. */
+static void set_ui_slots(long mfd, u32 view, u32 slots)
+{
+    u8 word[4];
+    wr32(word, 0, slots);
+    if (mem_wr_verify(mfd, view + ZVC_UI_CAVE_VIEW + ZVC_UI_LV_NUM_SLOTS_OFF,
+                      word, 4))
+        log_s("ui slots: write failed\n");
+    else {
+        log_s("ui slots="); log_hex(slots); log_s("\n");
+    }
+}
+
 /* The release blob ships with an empty name table; write the installed
  * bundle's names into the panel state at boot so the title follows the
  * filter config without rebuilding the panel. Hot-imported bundles only
@@ -808,11 +822,19 @@ static void feed_catalog(long mfd, u32 view, int ui_injected)
     int n = read_file_all(ZVC_LOOKS_PATH, looks, sizeof(looks));
     if (n <= 0) {
         log_s("catalog: no bundle\n");
+#if ZVC_HAVE_INJECT
+        if (ui_injected)
+            set_ui_slots(mfd, view, 1u);
+#endif
         return;
     }
     for (int i = 0; i < 8; i++) {
         if (looks[i] != (u8)magic[i]) {
             log_s("catalog: bad magic\n");
+#if ZVC_HAVE_INJECT
+            if (ui_injected)
+                set_ui_slots(mfd, view, 1u);
+#endif
             return;
         }
     }
@@ -820,15 +842,28 @@ static void feed_catalog(long mfd, u32 view, int ui_injected)
     if (ver != 1u || cnt == 0u || cnt > ZVC_LOOK_MAX || esz != ZVC_LOOK_ENTRY ||
         (u32)n != 20u + cnt * esz + 4u) {
         log_s("catalog: bad header\n");
+#if ZVC_HAVE_INJECT
+        if (ui_injected)
+            set_ui_slots(mfd, view, 1u);
+#endif
         return;
     }
     if (zvc_crc32(looks, (u32)n - 4u) != rd32(looks, (u32)n - 4u)) {
         log_s("catalog: bad crc\n");
+#if ZVC_HAVE_INJECT
+        if (ui_injected)
+            set_ui_slots(mfd, view, 1u);
+#endif
         return;
     }
 #if ZVC_HAVE_INJECT
-    if (ui_injected)
+    if (ui_injected) {
+        u32 rows = cnt + 1u;
+        if (rows > ZVC_UI_LV_NUM_SLOTS)
+            rows = ZVC_UI_LV_NUM_SLOTS;
+        set_ui_slots(mfd, view, rows);
         feed_names(mfd, view, cnt, esz, looks);
+    }
 #endif
     u32 digest = rd32(looks, (u32)n - 4u);
     if (!sc6(SYS_WRITE, ZVC_FD_CATALOG, (long)digest, ZVC_CATALOG_MATCH, 0, 0, 0)) {
