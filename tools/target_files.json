@@ -1,0 +1,38 @@
+{
+  "schema": 2,
+  "firmware": "2.02",
+  "build": "39119_07.2025061901",
+  "note": "构建锚点检查点：按设备 2.02 记录。libObj.so 不参与构建，因此标记 optional，缺失时跳过。av-cam/viewUnified2/uxc 在 2.02 与 2.03 中逐字节相同；libObj 不同（2.02 为 21285400 B，2.03 为 21285392 B；两版并非整文件等价，但项目使用的 7 个 libObj 入口字节一致，见 docs/libObj入口两版对照.md）。path/fw_path/bytes/md5 仅为来源与构建记录；设备侧校验已降级为读取 /version.txt（整文件与抽样 md5 在 JIRITSU 通道上都会超时，不再使用）。",
+  "files": [
+    {
+      "id": "av-cam",
+      "path": "av-cam.bin",
+      "fw_path": "0700_part_image/dev/nflasha3_unpacked/av-cam.bin",
+      "bytes": 17398676,
+      "md5": "440c2a3e77a43c16c2bae5af2f3845c9"
+    },
+    {
+      "id": "viewUnified2",
+      "path": "viewUnified2.so",
+      "fw_path": "0700_part_image/dev/nflasha15_unpacked/lib/viewUnified2.so",
+      "bytes": 13605332,
+      "md5": "d51a46c94ac91258cf47b12c17bc7fab"
+    },
+    {
+      "id": "libObj",
+      "path": "libObj.so",
+      "fw_path": "0700_part_image/dev/nflasha15_unpacked/lib/libObj.so",
+      "optional": true,
+      "bytes": 21285400,
+      "md5": "506f75b76fadf3be19d357c575d14424",
+      "sha256": "b89b618f8405b89e5cc296636bbd60ddf4317248872c23bb89f6872ab69331f7"
+    },
+    {
+      "id": "uxc",
+      "path": "string_simplifiedchinese.uxc",
+      "fw_path": "0700_part_image/dev/nflasha15_unpacked/share/app/string_simplifiedchinese.uxc",
+      "bytes": 155556,
+      "md5": "3d7249fcd0e9521e013b76ec64c12cb3"
+    }
+  ]
+}

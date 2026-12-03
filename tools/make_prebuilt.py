@@ -1,6 +1,7 @@
+#!/usr/bin/env python3
 """Assemble a prebuilt/ payload directory from the current build outputs.
 
-The result is exactly what tools/install.py expects: six payloads plus a
+The result is exactly what tools/persist.py install expects: six payloads plus a
 manifest.json holding each file's byte count, SHA-256 and the release
 generation shared by releases/<gen>/ and the boot image.
 
@@ -26,6 +27,25 @@ SOURCES = {
     "zvc_boot.elf": ROOT / "src" / "zvc_boot" / "build" / "zvc_boot.elf",
     "libzvc_preload.so": ROOT / "src" / "zvc_boot" / "build" / "libzvc_preload.so",
 }
+BOOT_MANIFEST = ROOT / "src" / "zvc_boot" / "build" / "boot_manifest.json"
+
+
+def check_boot_release(payloads):
+    """Refuse to package payloads the boot image was not linked against."""
+    if not BOOT_MANIFEST.is_file():
+        raise SystemExit(f"missing {BOOT_MANIFEST.relative_to(ROOT)}; build zvc_boot first")
+    boot = json.loads(BOOT_MANIFEST.read_text(encoding="utf-8"))
+    elf = SOURCES["zvc_boot.elf"]
+    if hashlib.sha256(elf.read_bytes()).hexdigest() != boot.get("sha256"):
+        raise SystemExit("boot_manifest.json does not describe the current zvc_boot.elf; rebuild")
+    expected = release_of(payloads)
+    if not boot.get("payload_ready"):
+        raise SystemExit("zvc_boot.elf was linked without payloads; rebuild the chain")
+    if boot.get("release") != expected:
+        raise SystemExit(
+            f"stale zvc_boot.elf: it embeds generation {boot.get('release')} "
+            f"but the current payloads hash to {expected}.\n"
+            "Run python tools/build_all.py")
 
 
 def main():
@@ -39,15 +59,16 @@ def main():
         raise SystemExit("missing build outputs:\n  " + "\n  ".join(missing))
 
     payloads = {}
-    args.out.mkdir(parents=True, exist_ok=True)
     for name, source in SOURCES.items():
-        data = source.read_bytes()
-        (args.out / name).write_bytes(data)
-        payloads[name] = data
+        payloads[name] = source.read_bytes()
 
     bundle = args.bundle.read_bytes()
-    (args.out / "a7c_looks.bin").write_bytes(bundle)
     payloads["a7c_looks.bin"] = bundle
+    check_boot_release(payloads)
+
+    args.out.mkdir(parents=True, exist_ok=True)
+    for name, data in payloads.items():
+        (args.out / name).write_bytes(data)
 
     manifest = {
         "generation": release_of(payloads),

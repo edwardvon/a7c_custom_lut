@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """Hot-import a ZVLOOK01 bundle over Wi-Fi or USB (M10 plan A).
 
 Pushes the bundle and the freestanding load_looks loader to /tmp, then the
@@ -6,33 +6,29 @@ loader re-validates the bundle and commits it to the resident zvc_fl4 module
 through the fd catalog channel (0x7E5C..0x7E5E). Three host channels:
 
 * wifi    TCP 7777 RUN/PUSH agent            (--ip or CAM_IP)
-* jiritsu USB JIRITSU CMD.new/OUT mailbox    (structured exit code)
 * svc     USB service-mode terminal shell    (pmca_control.py exec)
+* jiritsu USB JIRITSU CMD.new/OUT mailbox    (structured exit code, local dev only)
 
---transport auto (default) picks Wi-Fi when an IP is known and jiritsu
-otherwise. Both USB channels run in service mode; svc is the raw root shell
-from Sony-PMCA-RE, jiritsu is the file mailbox with exit-status replies.
+--transport auto (default) picks Wi-Fi when an IP is known and the USB
+service-mode terminal otherwise.
 
 Nothing outside /tmp is written (L2/L3 only). The catalog is sealed after the
 first commit per boot, so one import per cold boot; an identical bundle is
 accepted as a no-op by the loader.
 """
-import argparse
 import hashlib
-import base64
-import gzip
 import os
 import re
-import shlex
 import socket
 import struct
-import subprocess
 import sys
 import zlib
 from pathlib import Path
 from types import SimpleNamespace
 
-from camera_install import CameraError, JiritsuCamera, UnknownResult
+from camera_install import (
+    CameraError, JiritsuCamera, LOADER_NOISE, SvcShell, UnknownResult,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 MAGIC = b"ZVLOOK01"
@@ -139,90 +135,10 @@ class JiritsuShell:
             raise HotImportError(f"push {remote} failed: {exc}") from exc
 
 
-class SvcShell:
-    """Same surface over the USB service-mode terminal (pmca_control.py exec).
-
-    The terminal is a raw root shell with no pty: output is echoed with the
-    prompt and pmca_control decorations, so `_clean` strips both. Uploads are
-    gzip+base64 chunks written with printf, then decoded on the camera.
-    """
-
-    CHUNK = 96          # base64 chars per printf
-    BATCH = 4           # printf calls per exec round-trip
-    DECORATION = re.compile(r"^\[(switch|auth|term|mode)\].*$", re.MULTILINE)
-    PROMPT = re.compile(r"(?:^|\n)[^\n]*# ?")
-
-    def __init__(self, script=None, python=None, idle=2.0, exec_timeout=240):
-        self.script = Path(script or ROOT.parent / "Sony-PMCA-RE-master" / "pmca_control.py")
-        venv = self.script.parent / "venv" / "Scripts" / ("python.exe" if os.name == "nt" else "python")
-        self.python = Path(python) if python else (venv if venv.is_file() else Path(sys.executable))
-        self.idle = idle
-        self.exec_timeout = exec_timeout
-
-    def close(self):
-        pass
-
-    def _exec(self, command, idle=None):
-        argv = [str(self.python), str(self.script), "exec", command, "--idle", f"{idle or self.idle:g}"]
-        try:
-            result = subprocess.run(
-                argv, cwd=str(self.script.parent), capture_output=True, timeout=self.exec_timeout,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise HotImportError(f"service shell failed: {exc}") from exc
-        stdout, stderr = self._decode(result.stdout), self._decode(result.stderr)
-        output = self._clean(stdout, command)
-        if result.returncode != 0:
-            tail = (stderr or stdout).strip().splitlines()[-1:] or ["unknown error"]
-            raise HotImportError(f"service shell rejected {command.split()[0]}: {tail[0]}")
-        return output
-
-    @staticmethod
-    def _decode(data):
-        if isinstance(data, str):
-            return data
-        try:
-            return data.decode("utf-8")
-        except UnicodeDecodeError:
-            return data.decode("gbk", "replace")
-
-    def _clean(self, text, command):
-        text = self.DECORATION.sub("", text)
-        text = text.replace("\r", "")
-        text = self.PROMPT.sub("", text)
-        echo = command.strip()
-        kept, seen = [], False
-        for line in text.splitlines():
-            if not seen and line.strip() == echo:
-                seen = True  # the tty echoes the command; drop that one line
-                continue
-            if line.strip():
-                kept.append(line)
-        return "\n".join(kept)
-
-    def run(self, command):
-        return self._exec(command).encode("utf-8")
-
-    def push(self, remote, data):
-        blob = base64.b64encode(gzip.compress(data, mtime=0)).decode("ascii")
-        temporary, compressed = remote + ".b64", remote + ".gz"
-        quoted = shlex.quote
-        self._exec(f": > {quoted(temporary)}")
-        for start in range(0, len(blob), self.CHUNK * self.BATCH):
-            parts = [
-                f"printf %s {quoted(blob[i:i + self.CHUNK])} >> {quoted(temporary)}"
-                for i in range(start, min(start + self.CHUNK * self.BATCH, len(blob)), self.CHUNK)
-            ]
-            self._exec("; ".join(parts), idle=1.0)
-        self._exec(f"busybox base64 -d {quoted(temporary)} > {quoted(compressed)}")
-        self._exec(f"busybox gunzip -c {quoted(compressed)} > {quoted(remote)}")
-        self._exec(f"busybox rm -f {quoted(temporary)} {quoted(compressed)}")
-
-
 def resolve_transport(args):
     if args.transport != "auto":
         return args.transport
-    return "wifi" if (args.ip or os.environ.get("CAM_IP")) else "jiritsu"
+    return "wifi" if (args.ip or os.environ.get("CAM_IP")) else "svc"
 
 
 def build_shell(args):
@@ -308,58 +224,17 @@ def run_import(shell, bundle, loader, count, keep=False):
                 print(f"warning: cleanup failed ({exc}); remove {REMOTE_BUNDLE} manually", file=sys.stderr)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("bundle", type=Path, help="local ZVLOOK01 .bin to import")
-    parser.add_argument(
-        "--transport", choices=("auto", "wifi", "jiritsu", "svc"), default="auto",
-        help=(
-            "host channel: wifi = TCP 7777 agent, jiritsu = USB file mailbox, "
-            "svc = USB service-mode terminal shell, auto = wifi if an IP is set else jiritsu"
-        ),
-    )
-    parser.add_argument("--ip", default="", help="camera IP for Wi-Fi (or CAM_IP)")
-    parser.add_argument("--port", type=int, default=7777)
-    parser.add_argument("--timeout", type=float, default=30.0, help="socket timeout in seconds")
-    parser.add_argument(
-        "--jiritsu-root", type=Path, default=ROOT.parent,
-        help="directory containing the a7c_jiritsu package (default: project parent)",
-    )
-    parser.add_argument(
-        "--pmca-script", type=Path, default=ROOT.parent / "Sony-PMCA-RE-master" / "pmca_control.py",
-        help="pmca_control.py used by --transport svc (default: project parent)",
-    )
-    parser.add_argument(
-        "--loader", type=Path, default=ROOT / "src" / "fl4_kmod" / "build" / "load_looks.elf",
-        help="freestanding loader pushed to the camera",
-    )
-    parser.add_argument("--keep", action="store_true", help="leave both /tmp files on the camera")
-    args = parser.parse_args()
-
-    try:
-        bundle = args.bundle.read_bytes()
-        loader = args.loader.read_bytes()
-        count, digest = check_bundle(bundle)
-    except (OSError, HotImportError) as exc:
-        parser.error(str(exc))
+def import_bundle(args):
+    """Read, push, verify, commit and clean up; return the committed look count."""
+    bundle = args.bundle.read_bytes()
+    loader = args.loader.read_bytes()
+    count, digest = check_bundle(bundle)
     print(f"{args.bundle.name}: {len(bundle)} bytes, {count} looks, CRC32 {digest:08x}")
-
-    try:
-        shell = build_shell(args)
-    except HotImportError as exc:
-        parser.error(str(exc))
+    shell = build_shell(args)
     try:
         loaded = run_import(shell, bundle, loader, count, args.keep)
         if loaded is not None:
             print(f"imported {loaded} looks into the running module")
     finally:
         shell.close()
-    return 0
-
-
-if __name__ == "__main__":
-    try:
-        sys.exit(main())
-    except (HotImportError, OSError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        sys.exit(1)
+    return loaded
