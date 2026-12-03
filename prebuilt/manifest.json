@@ -1,0 +1,29 @@
+{
+  "generation": "642a1c91d2848886f056e669",
+  "files": {
+    "zvc_fl4.ko": {
+      "bytes": 14636,
+      "sha256": "56b1d45e9103176cbcd4e814ea314457065a279615a24ef802c1416cd2cf1dcf"
+    },
+    "style_menu.bin": {
+      "bytes": 1216,
+      "sha256": "dfea09d48f3e2768fde300e30d18daf6933a988eac1b04fe2a28fd529711e581"
+    },
+    "lut_view.bin": {
+      "bytes": 7216,
+      "sha256": "ab5b5e177b753dd7b2a462caac315c67bf4192f3f947f4bd3aeb0c044fe48b07"
+    },
+    "zvc_boot.elf": {
+      "bytes": 17880,
+      "sha256": "72d83a4fc26ac4f0b037da2293aab90f14d0bc1cd3e990c8bd03d3d6747d970c"
+    },
+    "libzvc_preload.so": {
+      "bytes": 2852,
+      "sha256": "8f8175abb6950bcce4cf0d059ecdbf5a2872d0c160899f5cd8c339af14d95bc0"
+    },
+    "a7c_looks.bin": {
+      "bytes": 38832,
+      "sha256": "b6138155ade7b5b78b352f7682290c8bf2f08f6e13b4e6c13ad548700cf919ac"
+    }
+  }
+}

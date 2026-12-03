@@ -2,7 +2,6 @@
 tmp/
 baseline/
 reports/
-prebuilt/
 looks/a-18.bin
 
 # 离线标定与拟合（内部研究资料，不随仓库发布）
