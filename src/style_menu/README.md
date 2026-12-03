@@ -93,7 +93,7 @@ M7 的静态反汇编，构建时用 `replay +0x1000` 再验证一次：只有�
 python src/style_menu/build.py
 ```
 
-构建依赖工作区里的 `a7c_fw/.../viewUnified2.so` 与
+构建依赖项目根目录 `source/` 下自备的 `viewUnified2.so` 与
 `string_simplifiedchinese.uxc`；缺失时资源反查会失败。
 
 `build.py` 依次：

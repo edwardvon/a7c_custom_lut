@@ -101,7 +101,7 @@ python src/zvc_boot/build_boot.py      # 生成 boot_cfg.h / ui_plan.h -> zvc_bo
 
 依赖 `src/fl4_kmod/build/fl4_manifest.json`、`src/style_menu/build/menu_manifest.json`、
 `src/lut_view_v2/build/lut_view_v2_manifest.json`，以及 `src/sites/av-cam-sites.tsv` 和
-工作区 `a7c_fw/.../av-cam.bin`、`viewUnified2.so`（用于逐字节复核门窗口）。
+项目根目录 `source/` 下自备的 `av-cam.bin`、`viewUnified2.so`（用于逐字节复核门窗口）。
 payload 不全时仍可编译，但只生成侦察形态。
 
 ## 验证与回退

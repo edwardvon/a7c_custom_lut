@@ -28,6 +28,7 @@ from elftools.elf.elffile import ELFFile
 from elftools.elf.sections import SymbolTableSection
 
 HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
 WORKSPACE = HERE.parents[2]
 OUT = HERE / "build"
 ELF = OUT / "lut_view_v2.elf"
@@ -74,8 +75,7 @@ def resume_va(s: dict) -> int:
     return (VU2_BASE + s["resume_off"]) | 1
 
 
-FW = (WORKSPACE / "a7c_fw" / "firmware.tar_unpacked" / "0700_part_image"
-      / "dev" / "nflasha15_unpacked" / "lib" / "viewUnified2.so")
+FW = ROOT / "source" / "viewUnified2.so"
 
 REQUIRED_SYMS = ({"g_lv", "g_dbg", "lv_on_action", "lv_on_exit", "lv_on_cursor",
                   "lv_on_render", "lv_patch_rows"}

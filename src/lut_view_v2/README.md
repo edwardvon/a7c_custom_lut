@@ -102,7 +102,7 @@
 python src/lut_view_v2/build.py
 ```
 
-构建读取工作区的 `a7c_fw/.../viewUnified2.so`，并断言：`VU2=0x16529000`、cave 在 lib 中为零、5 站点原字节唯一、blob 能放入 cave、
+构建读取项目根目录 `source/` 下自备的 `viewUnified2.so`，并断言：`VU2=0x16529000`、cave 在 lib 中为零、5 站点原字节唯一、blob 能放入 cave、
 重定位全为 `ABS32` 且 4 字节对齐、`state_size ≤ 2048`、重建字节一致。
 
 ## 部署与调试

@@ -9,7 +9,7 @@
 ## 1. 硬约束（先读，违反会砖机或破坏仓库）
 
 1. **固件锁定 2.02**。`src/` 中的站点地址、SO 偏移、hook 签名只对该版本成立。任何"顺手升级/适配"都必须从对应的 `av-cam.bin` / `viewUnified2.so` 重新推导并逐字节校验，不得手抄或估算。
-2. **仓库不含固件**。构建要求固件解包在 `../a7c_fw/firmware.tar_unpacked/0700_part_image/` 下（`dev/nflasha3_unpacked/av-cam.bin`、`dev/nflasha15_unpacked/lib/viewUnified2.so`、`dev/nflasha15_unpacked/share/app/string_simplifiedchinese.uxc`）。构建失败先确认镜像，而不是改代码绕过校验。
+2. **仓库不含固件**。构建输入（`av-cam.bin`、`viewUnified2.so`、`string_simplifiedchinese.uxc`）由开发者自备，放在项目根目录 `source/` 下（`.gitignore` 已忽略）。构建失败先确认这三个文件，而不是改代码绕过校验。
 3. **设备写入分级**：只读侦察 < 临时文件（`/tmp`） < 运行期内存补丁 < flash 写入（L4）。L4 之前必须备份 + 校验 + 唯一性核对 + 可执行回退；不可逆操作需人工明确批准。
 4. **不要由自动化执行 `busybox reboot`**：它会等待 `im.elf` 退出并导致设备卡死，只能拔电池。需要重启时由人工关机再开机。
 5. **文件传输完成判定**：文件名出现 → 短间隔后同名仍在 → 文件结构/尾标校验（如 JPEG `FFD9`）→ 能解码。**不要**用文件大小或 mtime 判断完成。
@@ -37,18 +37,27 @@
 | `src/sd_import/` | SD 热导入源码 | **预留，未接入任何构建**；改动前先确认是否要正式接线 |
 | `src/sites/av-cam-sites.tsv` | 站点表（VA/长度/原始字节/门禁签名） | 构建期唯一真源，boot 与模块共享 |
 | `src/zvc_cfg.h` | 微调持久化 ABI | magic `ZVCA`、268 B、19 槽、CRC32 |
-| `tools/look_schema.py` | `.zvelook`/`ZVLOOK01` 编解码与校验 | 所有配方字段的合法区间都在这里 |
+| `tools/look/look_schema.py` | `.zvelook`/`ZVLOOK01` 编解码与校验 | 所有配方字段的合法区间都在这里 |
 | `tools/camera_install.py` | 设备布局、三种传输、原子安装/清理 | `FILES`、`DEVICE_DIR`、`release_of()` 的定义处 |
-| `tools/install.py` / `uninstall.py` / `cleanup.py` / `diagnose.py` | 安装、卸载、失联清理、诊断 | 都用 `install.json`（`zvc-install/1`）做增量/回滚依据 |
-| `tools/hot_import.py` | 热导入滤镜包 | 支持 wifi / jiritsu / PMCA |
-| `tools/pack_bundle.py` | 1..18 个 `.zvelook` → `ZVLOOK01` | 输出 CRC32/MD5 |
-| `tools/make_prebuilt.py` | 把 `src/*/build/` 组装成 `prebuilt/` | 生成 `manifest.json` 与代际指纹 |
+| `tools/persist.py` | 持久化流程：install / uninstall / verify / status | 修改 `/setting/zvc` 与 preload；用 `install.json`（`zvc-install/1`）做增量/回滚；`verify` 只读设备 `/version.txt`（可选 `--expect-version` 子串），`--device` 追加运行期检查 |
+| `tools/runtime.py` | 运行期流程：activate / recon / import | 不改持久化安装；默认 Wi-Fi，USB 走 `svc` 服务模式终端（`jiritsu` 仅供本地开发显式指定） |
+| `tools/setup.py` | 交互式一键向导 | 启动时先选择 USB（默认）/ Wi-Fi 通道，再只读扫描残留（版本/条目/releases/preload/模块/锁），然后执行持久化安装、运行期激活、体检或一键清理；默认载荷 `prebuilt/`，`--yes` 可无人值守 |
+| `tools/look/pack_bundle.py` | 1..18 个 `.zvelook` → `ZVLOOK01` | 输出 CRC32/MD5 |
+| `tools/make_prebuilt.py` | 把 `src/*/build/` 组装成 `prebuilt/` | 生成 `manifest.json` 与代际指纹；拒绝 boot 代际不一致的载荷 |
+| `tools/build_all.py` | 清空 `src/*/build/` 后全链重建并校验代际 | 发布前唯一推荐入口；`--prebuilt` 顺带刷新 `prebuilt/` |
 
 ## 3. 构建链
 
 ```bash
 pip install -r requirements.txt
 export ZVC_ZIG=/path/to/zig          # 或 ZVC_ARM_TOOLCHAIN=/path/to/arm-none-eabi
+python tools/build_all.py             # 清空 src/*/build，全链重建 + 代际一致性校验
+python tools/build_all.py --prebuilt  # 校验通过后组装 prebuilt/ + manifest.json
+```
+
+单独构建时的依赖顺序（仅用于调单个模块；发布仍须走 `build_all.py`）：
+
+```bash
 python src/style_menu/build.py        # → style_menu.bin + menu_manifest.json
 python src/lut_view_v2/build.py       # → lut_view_v2.bin + manifest
 python src/fl4_kmod/build_fl4.py      # → zvc_fl4.ko + fl4_sites.h（校验 av-cam.bin）
@@ -56,6 +65,8 @@ python src/zvc_boot/build_preload.py  # → libzvc_preload.so
 python src/zvc_boot/build_boot.py     # → zvc_boot.elf（消费上面所有 manifest + 固件门禁）
 python tools/make_prebuilt.py         # → prebuilt/ + manifest.json
 ```
+
+`make_prebuilt.py` 现在会校验 `boot_manifest.json` 的 `release` 与当前三个载荷的指纹；不一致说明 boot 是旧的，直接失败。
 
 顺序不能乱：`build_boot.py` 会把菜单/面板/模块的字节数与 CRC 烧进 `boot_cfg.h`，任何上游产物变化都必须重跑它。所有构建都会对固件做门禁校验，校验失败即中止。
 
@@ -116,10 +127,10 @@ python tools/make_prebuilt.py         # → prebuilt/ + manifest.json
 ## 6. 常见修改路线
 
 - **新增一个配方字段**：`look_schema.py`（校验 + 规范化 + 指纹）→ 条目布局（偏移表与 2156 尺寸）→ `dyn_look.h`（槽包/快照）→ `module_fl4.c`（下发给管道）→ 面板与 `zvc.cfg`（持久化）→ `tools/test_zvc_cfg.py` / `test_install.py` → 重建全链（含 boot，因 CRC 变）。
-- **改面板 UI**：只动 `src/lut_view_v2/`，重建面板与 boot；`tools/install.py` 会因代际变化整体替换 release。
+- **改面板 UI**：只动 `src/lut_view_v2/`，重建面板与 boot；`tools/persist.py install` 会因代际变化整体替换 release。
 - **开放更多槽位**：当前可见 18、动态 24、`zvc.cfg` 19（含关闭）。三处常量必须一起改，并检查面板布局与 `look_id` 表长度。
-- **提升配方精度**：离线标定与拟合管线不随仓库发布；改机内参数时不要假设 `405` 顺序、9/32 轴采样、`/256` 缩放、limited601 半格偏移等常量一定成立，必须用实拍复核。
-- **新增传输方式**：在 `camera_install.py` 的 `camera_for()` 与传输类里实现最小接口（`shell`/`digest`/`put`/`get`/`ls`），并让 `install.py` 的 `--transport` 接受新值。
+- **提升配方精度**：离线拟合管线在 `training/`（`training/output/` 为本地产物，不跟踪）；改机内参数时不要假设 `405` 顺序、9/32 轴采样、`/256` 缩放、limited601 半格偏移等常量一定成立，必须用实拍复核。
+- **新增传输方式**：在 `camera_install.py` 的 `camera_for()` 与传输类里实现最小接口（`shell`/`digest`/`put`/`get`/`ls`），并让 `persist.py` 各子命令的 `--transport` 接受新值（`runtime.py import` 的传输另在 `hot_import.build_shell()`）。
 
 ## 7. 测试
 
@@ -142,7 +153,7 @@ python -m unittest discover -s tools -p "test_*.py"   # 安装器/ABI/包格式�
 
 ## 9. 已知缺口
 
-- 拟合精度：内置 18 条为蓝本数值（功能基线）；A7C 自拟合与机内实测仍有偏差，需实体色卡复测、anchor 加密与高饱和段修正。
+- 拟合精度：内置 18 条已于 2026-12-03 按 `training/` 管线用重解 seed 全量重训（离线 ΔE00 0.57–1.94，真实 ARW 物理域均值 16.78 → 5.06）；FL2/FL3/IN/SH 等原厂强交叉曲线款仍偏高，机内实拍复核与高饱和段修正待补。
 - 机内 PP（Picture Profile）互斥尚未处理。
 - 离线前向模型对机内结果仍有系统性偏差，尚未定位。
 - `src/sd_import/` 尚未接入构建与启动链。

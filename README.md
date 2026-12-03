@@ -1,190 +1,148 @@
-# A7C Custom LUT
+<h1 align="center">A7C Custom LUT</h1>
 
-> ## 声明
+<p align="center">
+  <strong>把 ZV-E10-Custom-LUT 移植到 Sony A7C（ILCE-7C，固件 2.02）</strong><br>
+  <strong>开发中 · 未完成</strong><br>
+  原生创意风格菜单 · 实时取景预览 · JPEG 直出 · 18 槽独立微调
+</p>
+
+<p align="center">
+  <img alt="支持机型" src="https://img.shields.io/badge/Camera-A7C-2563eb?style=flat-square">
+  <img alt="固件" src="https://img.shields.io/badge/Firmware-2.02-f59e0b?style=flat-square">
+  <a href="LICENSE"><img alt="GPLv3" src="https://img.shields.io/badge/License-GPLv3-16a34a?style=flat-square"></a>
+  <a href="https://github.com/edwardvon/a7c_custom_lut/stargazers"><img alt="GitHub Stars" src="https://img.shields.io/github/stars/edwardvon/a7c_custom_lut?style=flat-square"></a>
+  <a href="https://github.com/edwardvon/a7c_custom_lut/issues"><img alt="GitHub Issues" src="https://img.shields.io/github/issues/edwardvon/a7c_custom_lut?style=flat-square"></a>
+</p>
+
+
+
+> [!WARNING]
+> **开发中，未完成。** 本项目是把 **ZV-E10-Custom-LUT** 移植到 Sony A7C（ILCE-7C，固件 2.02）的实验项目，功能、稳定性与色彩还原度都可能随时变化，仅供学习研究测试。
 >
-> - 本项目是**个人研究与技术验证**项目，仅供学习研究，按现状提供，不构成任何产品，也不提供任何形式的担保。
-> - 安装会修改相机的开机加载配置并在运行期改写内存，异常时可能导致相机重启或无法正常启动，风险自负。
-> - 仓库**不包含**索尼固件、厂商二进制，也不提供获取设备侧命令通道的方法。请仅在自有设备上使用，风险自负。
+> 安装会向相机 `/setting/zvc` 写入载荷，并向 `/etc/ld.so.preload` 追加开机入口；运行期还会改写成像进程内存。异常时可能导致相机重启、菜单异常甚至无法正常启动。请仅在自己拥有或经机主同意的相机上安装，风险自负。完整步骤见 [安装指南](INSTALL.md)，完整免责条款见文末[免责声明](#免责声明)。
 
-## 功能
+## 核心特性
 
-- **18 个可见槽位**，命名随滤镜包自动更新
-- **原生菜单集成**：在相机「创意风格」菜单中新增「创意风格 / 微调量」两行入口与槽位列表
-- **微调面板**：对比度 / 高光 / 阴影 / 褪色 / 饱和度 / 锐度，另加强度，按槽持久化
-- **四条成像管道**：坐标重排、预览 Gamma、照片 Gamma、405 节点色彩网格
-- **持久化与回滚**：安装清单、代际校验、启动守卫、失败自动回退；支持卸载与热导入
+- **原生菜单集成**：在 `MENU` 第一组菜单第 14 页的原生「创意风格」页追加「创意风格 / 微调量」两行，不替换系统 UI。
+- **18 个可见槽位**：面板为「关闭 + 18 款」，槽名随滤镜包更新，支持 UTF-8 名称与稳定的 `look_id`。
+- **七项独立微调**：对比度、高光、阴影、褪色、饱和度、锐度、强度；每槽独立保存。
+- **相机原生 ISP 处理**：3×3 矩阵、8 项色度系数、96 点预览／照片 Gamma、405 节点色彩网格共同作用，机内不运行 `.cube`。
+- **持久化与运行期双流程**：持久化安装写开机预加载；运行期激活只对本次开机生效，重启即恢复原厂。
+- **Wi-Fi / USB 热导入**：不重启即可换滤镜包，只写 `/tmp`，重启后回到已安装的滤镜包。
+- **安全与回滚**：安装清单、代际校验、启动门禁、启动守卫、逐文件回滚、`a7c.disable` 软禁用与完整卸载。
 
-## 注入后的菜单结果
+## 当前状态
 
-开机注入成功后，原生MENU菜单（第 1 组标签页，第 14 页）会在原厂 3 行之后追加 2 行：
+- **默认滤镜包为 `a7c_retrained18_v3`**：18 款全量重训，包含 Sony Creative Look 8 款、富士 8 款、理光 GR III 2 款；`looks/default-18.bin` 已指向该版本。
+- **v3 仅完成离线验证**，尚未上机；机内观感仍需实拍复核。
+- **仅支持固件 2.02**；2.03 尚未完成整链实机验证。
+- **一键安装入口**：`tools/setup.py` 提供只读体检、持久化安装、运行期激活与清理。
 
-```text
-MENU菜单
-└─ 第 1 组标签页 / 第 14 页
-   ├─ 原厂行 ×3
-   ├─ 创意风格    [关 / 开]
-   └─ 微调量      [调整 / 取消]
-```
+## 测试安装
+### - 本项目因涉及设备内部储存写入及开机配置修改，异常时可能导致重启或无法正常启动，仅建议有备份恢复能力再尝试测试，风险自负。
 
-| 菜单入口 | 行为                                                         | 实现情况                             |
-| ---- | ---------------------------------------------------------- | -------------------------------- |
-| 创意风格 | 显示自定义 look 的关 / 开状态                                        | 菜单项已注入；开关尚未接入成像逻辑，当前仅做展示         |
-| 微调量  | 确认后武装面板，直接打开原生 `ViewCreativeStyle`（view `0x20`），由 LUT 面板接管 | 已实现一步直达                          |
-| 面板槽位 | 「关闭」+ 18 个 look 槽，滚动选择、实时预览                                | 已实现，槽名随滤镜包更新                     |
-| 面板微调 | 对比度 / 高光 / 阴影 / 褪色 / 饱和度 / 锐度，另加强度                         | 已实现，确认后写入 `/setting/zvc/zvc.cfg` |
+完整的前置条件、构建、安装、冷启动验收、换滤镜、恢复与 AI 安装说明见 **[INSTALL.md](INSTALL.md)**。若已有匹配固件 2.02 的 `prebuilt/`，可直接按其中的快速安装开始；没有则先按构建章节准备固件。
 
-整体状态：启动注入、菜单两行、面板接管、4 个成像站点接管、持久化与失败回滚均已打通；
-「创意风格」行的关 / 开开关、SD 卡热导入仍是预留项，机内 PP 互斥尚未处理。
 
-## 架构（示意）
+- 完整安装 ——写 `/setting/zvc` 与 `/etc/ld.so.preload`，需手动关机再开机 
+- **测试安装** —— 只写 `/setting/zvc`，不写 preload，仅当前这次开机生效（拔电池就失效） 
+- 清理恢复 —— 删除安装载荷与 preload 行，回到原厂状态 |
 
-```mermaid
-flowchart LR
-    A[预加载器] --> B[启动器]
-    B --> C[内核模块]
-    B --> D[菜单载荷]
-    B --> E[面板载荷]
-    C --> F[成像链路 4 个接管点]
-    D --> G[原生菜单]
-    E --> H[微调面板]
-    F --> I[取景 / 照片输出]
-```
+开始前请确认：
 
-| 组件   | 产物                  | 作用                      |
-| ---- | ------------------- | ----------------------- |
-| 预加载器 | `libzvc_preload.so` | 开机入口，转入启动器              |
-| 启动器  | `zvc_boot.elf`      | 校验载荷完整性，加载模块与菜单/面板，失败回滚 |
-| 内核模块 | `zvc_fl4.ko`        | 在四个调用点接管成像参数            |
-| 菜单载荷 | `style_menu.bin`    | 向原生菜单注入自定义标签与槽位列表       |
-| 面板载荷 | `lut_view.bin`      | 微调面板，提交后持久化到 `zvc.cfg`  |
-| 滤镜包  | `a7c_looks.bin`     | `ZVLOOK01` 容器，内置 18 条配方 |
+- 机型为 **ILCE-7C**，固件为 **2.02**（`/version.txt` 含 `39119_07.2025061901`）。
+- 已有 Wi-Fi（TCP 7777）或 USB 服务模式命令通道；USB 首次使用需先处理 libusb 驱动，见 [INSTALL 第 1 节](INSTALL.md#1-前置条件)。
+- **PP 互斥尚未实现**：使用自定义 LUT 时请手动将「图片配置文件（PP）」设为关。
 
-## 仓库结构
+持久化安装不刷写固件，也不修改只读分区；完整写入清单与回滚语义见 [INSTALL 的写入位置说明](INSTALL.md#持久化安装写入哪些位置)。
 
-```
-a7c_custom_lut/
-├─ src/
-│  ├─ zvc_boot/       预加载器 + freestanding 启动器（ARM）
-│  ├─ fl4_kmod/       内核模块、站点表生成、设备侧控制工具
-│  ├─ style_menu/     原生菜单载荷
-│  ├─ lut_view_v2/    微调面板 v2
-│  ├─ sd_import/      SD 热导入源码（预留，未接入构建）
-│  ├─ sites/          构建期站点表
-│  └─ zvc_cfg.h       微调持久化 ABI
-├─ tools/             编译产物组装、安装/卸载/诊断/热导入/打包与单元测试
-├─ looks/             内置滤镜包
-├─ AGENTS.md          面向 AI 代理的二次开发指南
-└─ README.md          本文件
-```
+## 机内使用
 
-## 组件文档
+<p align="center">
+  <img src="picture/menu1.jpg" alt="在 MENU 第一组菜单第 14 页选择微调量" width="48%">
+  <img src="picture/menu2.jpg" alt="进入后选择滤镜并查看预览" width="48%">
+</p>
+<p align="center"><sub>左：原生「创意风格」页的「微调量」入口；右：进入后选择滤镜并查看预览（示例）</sub></p>
 
-每个组件目录内附有独立说明，包含实现路径、关键参数与来源、构建/验证方式和已知雷区：
+- **打开面板**：`MENU` → 第一组菜单第 14 页 → 「微调量」→ 进入菜单。（左图“创意风格”行无实际功能，仅测试遗留。）
+- （一个小问题）无法选到“微调量”？按MENU关闭菜单重新打开就会正常。
+- **选择滤镜**：面板第 1 项为「关闭」，其后为 18 款滤镜；滚动选择时实时下发预览。按「确定」才生效。
+- **七项微调**：按「确定」提交并保存；按 `MENU`、半按快门或左键取消本次修改并回滚到已保存值。锐度目前只保存、不参与成像。
 
-| 文档                                                       | 组件          | 主要内容                                   |
-| -------------------------------------------------------- | ----------- | -------------------------------------- |
-| [src/zvc\_boot/README.md](src/zvc_boot/README.md)        | 预加载器 + 启动器  | 45 秒门控、guard/journal、菜单与面板注入、look 数据喂入 |
-| [src/fl4\_kmod/README.md](src/fl4_kmod/README.md)        | 内核模块 + 控制工具 | 4 个色彩站点、双缓冲发布、FD 通道、色彩合成参数             |
-| [src/style\_menu/README.md](src/style_menu/README.md)    | 菜单载荷        | 菜单两行注入、钩子与恢复点、资源校验、安装/撤销顺序             |
-| [src/lut\_view\_v2/README.md](src/lut_view_v2/README.md) | 微调面板 v2     | 原生面板接管、5 个站点、LvState 布局、提交/取消语义        |
-| [src/sd\_import/README.md](src/sd_import/README.md)      | SD 热导入（预留）  | FAT32 只读数据层、ZVLOOK01 包格式、未接入构建的缺口      |
 
-## 前置条件
+## 滤镜与色彩
 
-- Python 3.9+，`python -m pip install -r requirements.txt`
-- ARM 交叉工具链：设置 `ZVC_ZIG` 指向 `zig`（推荐），或设置 `ZVC_ARM_TOOLCHAIN` 指向 `arm-none-eabi-*`
-- **自备固件镜像**并解包到项目根目录上一级的固定相对路径（仓库不附带）：
+相机不在机内加载 `.cube`。电脑端先标定 A7C 的前向色彩模型，再把目标风格拟合为 ISP 可直接读取的参数，打包为 `ZVLOOK01`，开机时灌入 catalog，由内核模块在四个站点接管。
 
-```
-../a7c_fw/firmware.tar_unpacked/0700_part_image/
-├─ dev/nflasha3_unpacked/av-cam.bin
-└─ dev/nflasha15_unpacked/
-   ├─ lib/viewUnified2.so
-   └─ share/app/string_simplifiedchinese.uxc
-```
+请合理预期还原度：
 
-构建脚本会逐字节校验站点表与固件镜像；镜像不匹配会直接失败，不会产出可疑产物。
+- **硬件上限**：A7C 属于 BIONZ X 三代机，只有一组静态 3×3 矩阵，表达能力主要依赖 Gamma 与 405 节点网格，整体弱于四代机（BIONZ XR）的分区扩展矩阵。
+- **拟合近似**：默认 18 款只是对目标风格的近似；传感器、测光、白平衡与图像管线差异都会带来偏差，无法与真正的富士、理光相机或目标 LUT 完全一致。
 
-## 编译
 
-按依赖顺序执行：
+### 默认 18 款
 
-```bash
-python src/style_menu/build.py
-python src/lut_view_v2/build.py
-python src/fl4_kmod/build_fl4.py
-python src/zvc_boot/build_preload.py
-python src/zvc_boot/build_boot.py
-```
+| 组 | 槽位 | 名称 |
+| --- | --- | --- |
+| Sony Creative Look | 1–8 | ST / PT / NT / FL / FL2 / FL3 / IN / SH |
+| Fujifilm | 9–16 | ClassicChrome / ClassicNeg / NostalgicNeg / Astia / Velvia / ProNegHi / ProNegStd / Provia |
+| Ricoh GR III | 17–18 | GR_Positive / GR_Negative |
 
-随后把构建产物组装成安装载荷：
+### 关于训练
 
-```bash
-python tools/make_prebuilt.py            # 输出到 prebuilt/
-```
-
-`prebuilt/` 结构（`tools/install.py` 直接消费）：
-
-| 文件                  | 来源                                          |
-| ------------------- | ------------------------------------------- |
-| `zvc_fl4.ko`        | `src/fl4_kmod/build/zvc_fl4.ko`             |
-| `style_menu.bin`    | `src/style_menu/build/style_menu.bin`       |
-| `lut_view.bin`      | `src/lut_view_v2/build/lut_view_v2.bin`（改名） |
-| `zvc_boot.elf`      | `src/zvc_boot/build/zvc_boot.elf`           |
-| `libzvc_preload.so` | `src/zvc_boot/build/libzvc_preload.so`      |
-| `a7c_looks.bin`     | `looks/default-18.bin`（可用 `--bundle` 指定）    |
-| `manifest.json`     | 每个文件的字节数 + SHA-256 + 代际指纹                   |
-
-## 安装与运维
-
-设备侧命令通道不随仓库提供（Wi-Fi 命令代理、USB 文件邮箱或索尼服务模式终端皆可）。以下命令均通过已有通道执行。
-
-```bash
-# 安装（首次会写入开机预加载入口）；完成后手动关机再开机生效
-python tools/install.py --payload-dir prebuilt --transport wifi --ip <相机IP>
-python tools/install.py --payload-dir prebuilt --transport jiritsu --jiritsu-root ..
-
-# 诊断 / 清理 / 卸载
-python tools/diagnose.py --output diag.json
-python tools/cleanup.py --dry-run          # 相机已无法启动时按 install.json 清理
-python tools/uninstall.py --remove-preload # 移除载荷与预加载行
-python tools/uninstall.py --purge          # 连同 /setting/zvc 全部内容
-
-# 热导入滤镜包（不重启）
-python tools/hot_import.py looks/default-18.bin --transport wifi --ip <相机IP>
-
-# 打包自定义配方（1..18 个 .zvelook）
-python tools/pack_bundle.py my-look.zvelook -o a7c_looks.bin
-```
-
-`install.py` 会比较设备现状，已一致时不做任何写入。升级后指纹变化见 `src/*/build/*_manifest.json` 与设备上的 `install.json`。
-
-## 测试
-
-```bash
-python -m unittest discover -s tools -p "test_*.py"
-```
-
-测试覆盖配方格式、ABI 与安装逻辑，全部离线执行，不接触设备。
+默认 18 款由 A7C 四段拟合流水线生成。训练目录、目标 cube、白点约定与 v3 指标只在本地开发分支维护，不随发布同步；需要重训时请参看本地 `training/README.md`。
 
 ## 兼容性与已知限制
 
-- **只针对 A7C 固件 2.02**：其他固件会被启动守卫拒绝，请勿尝试套用。
-- 配方为参考实现的数值，仅作功能基线；实际观感需实拍复核。
-- 可见槽位 18 个，动态槽上限 24。
-- 预览与照片链路共用同一组参数，极强参数下存在画质取舍。
-- `src/sd_import/` 为预留代码，尚未接入构建与启动链。
+- **仅支持 A7C 固件 2.02**（`39119_07.2025061901`）。2.03 的 `libObj.so` 中项目使用的 7 个入口已核对为字节一致，但整链尚未实机验证，请勿直接套用 2.02 的地址与字节。
+- **菜单标题暂沿用原厂「微调量」**，尚未改名为「自定义 LUT」。
+- **仓库不含索尼固件、厂商二进制和设备命令通道**；构建需要你自行准备 `source/` 下的固件文件。
 
-## 来源与致谢
+## 文档
 
-- 架构、配方格式与部分算法参考自 **dino2048/ZV-E10-Custom-LUT**：<https://github.com/dino2048/ZV-E10-Custom-LUT>。本项目只复用其思路与容器格式（`zve10-look/1`），A7C 的地址、站点、ABI 与数值均在本机重新核定。
-- `looks/default-18.bin` 为参考实现 18 条配方的重新打包结果，仅作功能基线。
-- 感谢上述项目的作者公开研究与实现，为本项目提供了对照与起点。
+| 文档 | 说明 |
+| --- | --- |
+| [INSTALL.md](INSTALL.md) | 安装、构建、冷启动验收、热导入、停用恢复与 AI 安装 |
+| [AGENTS.md](AGENTS.md) | 面向 AI 代理与开发者的仓库地图、构建链、ABI 与不变量 |
 
-## 许可
+组件级说明在源码目录内：
+
+| 文档 | 组件 |
+| --- | --- |
+| [src/zvc_boot/README.md](src/zvc_boot/README.md) | 预加载器 + 启动器：门控、guard / journal、菜单与面板注入 |
+| [src/fl4_kmod/README.md](src/fl4_kmod/README.md) | 内核模块 + 控制工具：四个色彩站点、双缓冲发布、FD 通道 |
+| [src/style_menu/README.md](src/style_menu/README.md) | 菜单载荷：两行注入、钩子与恢复点、资源校验 |
+| [src/lut_view_v2/README.md](src/lut_view_v2/README.md) | 面板载荷：原生面板接管、提交 / 取消语义 |
+| [src/sd_import/README.md](src/sd_import/README.md) | SD 热导入（预留）：FAT32 只读层与 ZVLOOK01 校验 |
+
+## 仓库结构
+
+- `src/`：预加载器、启动器、内核模块、菜单与面板载荷、SD 导入预留层、构建期站点表。
+- `tools/`：`setup.py` 交互式安装、`persist.py` 持久化、`runtime.py` 运行期、热导入、构建与打包。
+- `looks/`：默认滤镜包与历史版本。
+- `training/`：A7C 四段拟合与重训流水线，仅本地维护，不随发布同步。
+- `docs/`：原理、站点、验收与训练笔记，仅本地维护，不随发布同步。
+- `INSTALL.md` / `AGENTS.md` / `README.md`：安装、开发与项目说明。
+
+## 致谢与许可证
+
+| 类别 | 项目 / 贡献者 | 参考与贡献 |
+| --- | --- | --- |
+| 架构与容器格式 | [dino2048/ZV-E10-Custom-LUT](https://github.com/dino2048/ZV-E10-Custom-LUT) | `ld.so.preload` → boot → 内核模块的常驻链思路、`ZVLOOK01` 容器、四管道算法与安装 / 回滚语义 |
+| 色彩科学与目标源 | [751K/sony-look-bridge](https://github.com/751K/sony-look-bridge) | Sony Creative Look DXO cube 目标源、成像管线步骤与色彩域对照 |
+| USB 服务模式协议 | [ma1co/Sony-PMCA-RE](https://github.com/ma1co/Sony-PMCA-RE) | 索尼固件与 USB 服务协议研究；`pmca_control.py` 作为 `svc` 传输的参考实现 |
+| 默认滤镜来源 | 项目内 `training/` 管线 | Sony 8 款对齐 Creative Look DXO cube，富士 8 款对齐 sRGB cube，理光 2 款对齐 GR III DCP |
 
 本项目以 **GNU General Public License v3.0（GPL-3.0）** 发布，全文见 [LICENSE](LICENSE)。第三方固件、厂商二进制与商标归其各自权利人所有。
 
-***
-
 二次开发（AI 代理或自动化工具）请先读 [AGENTS.md](AGENTS.md)：仓库地图、构建链、运行期拓扑、ABI 与不变量都在那里。
+
+## 免责声明
+
+> **本项目为非官方研究项目，与索尼（Sony）无任何隶属、授权或合作关系。使用本项目的全部风险由使用者自行承担。**
+>
+> - 本项目按 **GPL-3.0** 许可“按原样”提供，不附带任何明示或暗示的担保，包括但不限于适销性、特定用途适用性与不侵权担保。
+> - 安装会向相机 `/setting/zvc` 写入载荷，并向 `/etc/ld.so.preload` 追加开机入口；运行期还会改写成像进程内存。异常时可能导致相机重启、菜单异常、功能故障甚至无法正常启动。
+> - 请仅在自己拥有或已获得机主明确同意的相机上安装。因使用本项目造成的设备损坏、数据丢失、保修失效或其他损失，作者不承担责任。
+> - 仓库**不包含**索尼固件、厂商二进制，也**不提供**获取设备侧命令通道的方法。请遵守当地法律法规与索尼的软件许可条款。
+> - 安装前请阅读 [INSTALL.md](INSTALL.md)，并确认你已有可用的 Wi-Fi 或 USB 服务模式通道。

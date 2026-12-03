@@ -30,11 +30,8 @@ OUT = HERE / "build"
 ELF = OUT / "style_menu.elf"
 BLOB = OUT / "style_menu.bin"
 HEADER = OUT / "menu_blob.h"
-VIEW = (WORKSPACE / "a7c_fw" / "firmware.tar_unpacked" / "0700_part_image" /
-        "dev" / "nflasha15_unpacked" / "lib" / "viewUnified2.so")
-UXC = (WORKSPACE / "a7c_fw" / "firmware.tar_unpacked" / "0700_part_image" /
-       "dev" / "nflasha15_unpacked" / "share" / "app" /
-       "string_simplifiedchinese.uxc")
+VIEW = ROOT / "source" / "viewUnified2.so"
+UXC = ROOT / "source" / "string_simplifiedchinese.uxc"
 
 # Every text id the payload references, with the exact string the shipped
 # table must hold.  A wrong slot silently renders another menu's label, so the

@@ -25,12 +25,10 @@ OUT = HERE / "build"
 SRC = HERE / "zvc_boot.c"
 ELF = OUT / "zvc_boot.elf"
 SITES = ROOT / "src" / "sites" / "av-cam-sites.tsv"
-IMAGE = (WORKSPACE / "a7c_fw" / "firmware.tar_unpacked" / "0700_part_image" /
-         "dev" / "nflasha3_unpacked" / "av-cam.bin")
+IMAGE = ROOT / "source" / "av-cam.bin"
 MENU_MANIFEST = ROOT / "src" / "style_menu" / "build" / "menu_manifest.json"
 VIEW_MANIFEST = ROOT / "src" / "lut_view_v2" / "build" / "lut_view_v2_manifest.json"
-VIEW_LIB = (WORKSPACE / "a7c_fw" / "firmware.tar_unpacked" / "0700_part_image" /
-            "dev" / "nflasha15_unpacked" / "lib" / "viewUnified2.so")
+VIEW_LIB = ROOT / "source" / "viewUnified2.so"
 
 IMG_VA_BASE = 0x635C6000
 IMG_PHYS_DELTA = 0x60000000
@@ -452,6 +450,9 @@ def main():
         "ui_gates": [{"name": g["name"], "off": hex(g["off"]), "n": g["n"],
                       "occurrences": g["occurrences"]} for g in ui_gates],
         "payload_ready": ready,
+        "payloads": {key: {"bytes": len(data) if data else 0,
+                           "crc32": f"{zlib.crc32(data) & 0xFFFFFFFF:08x}" if data else None}
+                     for key, data in payloads.items()},
         "release": release,
         "ui_plan": plan_info if ready else None,
         "elf": info,

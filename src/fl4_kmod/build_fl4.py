@@ -27,8 +27,7 @@ ROOT = HERE.parents[1]
 WORKSPACE = HERE.parents[2]
 OUT = HERE / "build"
 SITES = ROOT / "src" / "sites" / "av-cam-sites.tsv"
-IMAGE = (WORKSPACE / "a7c_fw" / "firmware.tar_unpacked" / "0700_part_image" /
-         "dev" / "nflasha3_unpacked" / "av-cam.bin")
+IMAGE = ROOT / "source" / "av-cam.bin"
 KO = OUT / "zvc_fl4.ko"
 TOOL = OUT / "fl4_ctl.elf"
 LOADER = OUT / "load_looks.elf"

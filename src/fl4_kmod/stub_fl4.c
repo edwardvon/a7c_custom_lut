@@ -88,18 +88,6 @@ static uint32_t tone10(uint32_t x, int low, int high, uint32_t floor10)
     return floor10 + ((n + 1u + (n >> 10)) >> 10);
 }
 
-/* Only a monotonic 0..1023 ramp can receive the 10-bit look curve. */
-static int curve10_ok(const uint32_t *native)
-{
-    uint32_t prev = 0;
-    for (unsigned int i = 0; i < 96; i++) {
-        if (native[i] < prev || native[i] > 1023u)
-            return 0;
-        prev = native[i];
-    }
-    return native[0] != native[95];
-}
-
 /* Recipe curves are authored on the blueprint's FL_SEG 96-point basis, but
  * A7C's own preview/photo descriptors carry six different 9-segment axes
  * (offline check 2026-12-02: none equals FL_SEG). Resample the composed curve
@@ -322,7 +310,7 @@ const uint32_t *photo_gamma_curve(const uint32_t *native, const uint32_t *segmen
     ZvcGammaSnapshot live;
     zvc_hits[ZVC_PHOTO_GAMMA]++;
     if (!native || !zvc_read_gamma(&live) || !live.sel ||
-        !(live.mask & 4u) || !curve10_ok(native))
+        !(live.mask & 4u))
         return native;
     if (known_segments(segment)) {
         zvc_gamma_stat[0]++;
@@ -337,10 +325,8 @@ const uint32_t *photo_gamma_curve(const uint32_t *native, const uint32_t *segmen
         return photo_curve;
     }
     zvc_gamma_stat[2]++;
-    /* Invalid axis metadata: keep the published FL_SEG composition. */
-    for (unsigned int i = 0; i < 96; i++)
-        photo_curve[i] = live.gamma[i];
-    return photo_curve;
+    /* Invalid axis metadata: keep the native curve, as the reference does. */
+    return native;
 }
 
 /* Replay the stock prologue, then swap r6 (ordinates) for the composed curve
@@ -418,8 +404,7 @@ void preview_gamma_copy(uint32_t *dest, const uint32_t *native)
     if (!dest || !native)
         return;
 
-    if (zvc_read_gamma(&live) && live.sel && (live.mask & 4u) &&
-        curve10_ok(native)) {
+    if (zvc_read_gamma(&live) && live.sel && (live.mask & 4u)) {
         /* The stock descriptor holds the 96-point curve at +0x180 bytes and
          * its 9-segment axis right after it (verified at 0x63e2f25e). */
         const uint32_t *segment = native + 96;
@@ -436,9 +421,6 @@ void preview_gamma_copy(uint32_t *dest, const uint32_t *native)
             return;
         }
         zvc_gamma_stat[5]++;
-        for (unsigned int i = 0; i < 96; i++)
-            dest[i] = live.gamma[i];
-        return;
     }
     volatile uint32_t *d = dest;
     for (unsigned int i = 0; i < 96; i++)

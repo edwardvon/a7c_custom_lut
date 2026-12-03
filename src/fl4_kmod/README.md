@@ -71,7 +71,7 @@
 | `PGAMMA` | 发布好的 10-bit 合成曲线 | 入口 `0x63E2F24C`，按需重采样到预览段表 |
 
 `zvc_compose_gamma10()` 在 `publish()` 内一次完成：以 `STOCK_GAMMA` 为基线混合 look、应用 `tone10`
-（中灰 `471`、对比/高光/阴影/褪色），hook 只做门禁、拷贝与轴重采样；`curve10_ok` 仍用于判断原厂曲线是否可信。
+（中灰 `471`、对比/高光/阴影/褪色），hook 只做门禁、拷贝与轴重采样；重采样失败时回退原厂曲线。
 
 ## 色彩合成参数与来源
 
@@ -112,9 +112,8 @@ python src/fl4_kmod/build_fl4.py
 ```
 
 输出模块、`fl4_ctl.elf`、`load_looks.elf` 与 manifest。构建还要求两样输入：
-`src/sites/av-cam-sites.tsv`（站点真源）与工作区的
-`a7c_fw/firmware.tar_unpacked/0700_part_image/dev/nflasha3_unpacked/av-cam.bin`
-（用于逐字节复核站点与门窗口）。缺任一项都会在 `read_sites()` 处失败。
+`src/sites/av-cam-sites.tsv`（站点真源）与项目根目录 `source/` 下自备的
+`av-cam.bin`（用于逐字节复核站点与门窗口）。缺任一项都会在 `read_sites()` 处失败。
 
 设备侧（由 `zvc_boot` 自动完成，或手工）：
 
