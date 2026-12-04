@@ -63,7 +63,7 @@ python tools/setup.py --mode install --ip <相机IP>  # Wi-Fi
 | `/setting/zvc/releases/<gen>/zvc_fl4.ko` | 成像模块：在四个调用点接管矩阵／色度、预览 Gamma、照片 Gamma、色彩网格 |
 | `/setting/zvc/releases/<gen>/style_menu.bin` | 菜单载荷：在原生创意风格页追加两行入口 |
 | `/setting/zvc/releases/<gen>/lut_view.bin` | 面板载荷：18 槽选择、实时预览与七项微调 |
-| `/setting/zvc/a7c_looks.bin` | 滤镜包：默认 `a7c_retrained18_v3`（18 款），升级默认保留 |
+| `/setting/zvc/a7c_looks.bin` | 滤镜包：默认 `a7c_retrained18_v5`（18 款），升级默认保留 |
 | `/setting/zvc/zvc.cfg` | 微调配置：`ZVCA` v1，268 B，逐槽持久化，升级默认保留 |
 | `/setting/zvc/install.json` | 安装清单：代际、文件列表、备份与回滚信息 |
 | `/setting/zvc/a7c.disable` | 软禁用标记：存在时预加载器直接放行，不注入 |

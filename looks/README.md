@@ -7,11 +7,11 @@
 
 | 项 | 值 |
 |---|---|
-| 文件 | `a7c_retrained18_v4.bin` |
+| 文件 | `a7c_retrained18_v5.bin` |
 | 大小 | 38832 B |
-| MD5 | `155a72dc055d8d77cb32b44299d08161` |
-| 版本 | v4（2026-12-04，修正富士 cube / 理光 DCP 输入域） |
-| 状态 | **当前唯一正确**；Sony 8 款与 v3 逐字节一致；**尚未写入相机** |
+| MD5 | `9f091a030fbcfe376127f4968d6293d4` |
+| 版本 | v5（2026-12-04，第 4 段网格加入非线性色度压扩） |
+| 状态 | **当前默认**，即 `prebuilt/a7c_looks.bin`；前 3 段 18 款与 v4 逐字节一致；**尚未写入相机** |
 
 ## 版本表
 
@@ -20,7 +20,8 @@
 | v1 | 2026-12-02 | `zve10_seed/a7c_retrained18_v1.bin` | `4d9b3aa47805a38e4cfae9b8f873a216` | ZV-E10 seed 代，偏色，仅归档/回退 |
 | v2 | 2026-12-03 | `zve10_seed/a7c_retrained18_v2.bin` | `4a3284f1f4584c20fab349a8525c3526` | ZV-E10 seed + cube 白点修正，仍偏色，仅归档/回退 |
 | v3 | 2026-12-03 | `a7c_retrained18_v3.bin` | `b29a49dc8023e6427b66d4ea3c3eb7a2` | 富士/理光目标域错误（偏暗），仅归档/回退 |
-| v4 | 2026-12-04 | `a7c_retrained18_v4.bin` | `155a72dc055d8d77cb32b44299d08161` | **当前唯一正确**，未上机 |
+| v4 | 2026-12-04 | `a7c_retrained18_v4.bin` | `155a72dc055d8d77cb32b44299d08161` | 修正富士/理光输入域，精度次优，可回退 |
+| v5 | 2026-12-04 | `a7c_retrained18_v5.bin` | `9f091a030fbcfe376127f4968d6293d4` | **当前默认**，第 4 段网格加色度压扩，未上机 |
 
 v1/v2 已移入 `zve10_seed/`，只作回退档案，不要作为默认包。
 
@@ -56,7 +57,7 @@ base 白点 0.504414），再用新 seed 全量重训 18 款：
   `python -B training/retrain_18.py --calibration training/data/seed_solved.json`
   然后 `--pack --pack-name a7c_retrained18_seed.bin`。
 - **名称提醒**：「seed 包」= `a7c_retrained18_seed.bin` = v3 本身（同 MD5 `b29a49dc…`），
-  `prebuilt/a7c_looks.bin` 亦为同一内容；三者不是不同版本，不要再混为一谈。
+  二者不是不同版本，不要再混为一谈；`prebuilt/a7c_looks.bin` 已升级到 v5，不再是 v3。
 
 ### v4（2026-12-04）
 
@@ -94,9 +95,23 @@ python -B training/retrain_18.py --pack --out <dir> --pack-name a7c_retrained18_
 ```
 - 离线 ΔE00：富士 8 款 + 理光 2 款 0.28–0.58；`validate_bundle` 18 槽全通过。
 
+### v5（2026-12-04）
+
+只在 v4 基础上重拟合第 4 段 405 节点网格，前 3 段（3×3 矩阵、96 点 Gamma、
+8 项色度系数）18 款与 v4 逐字节一致。改动是给网格查表补上相机原生的
+**非线性色度压扩**（上游 Issue #4）：在 YCbCr 域先按固定参数
+`a≈0.2601 / 0.2539`、`k≈2.7235 / 2.7382` 压缩色度，查完表再对称膨胀回来，
+用于抑制高饱和段的色度过冲。
+
+- 白点约定不变（`base_white` 仍为 0.504414），目标源与 v4 相同。
+- 离线 ΔE00 均值：18 款 0.569 → **0.484**。
+  分组：Sony 0.50–0.88 / 富士 0.30–0.51 / 理光 0.40 / 0.41。
+- `validate_bundle` 18 槽全通过（`crc=OK recipe=OK`）；尚未实拍复核。
+- 复现须用默认参数（不加 `--fast`）；`--fast` 会得到近似网格与不同的包。
+
 ## 上机与回退
 
-- v4 替换 `/setting/zvc/a7c_looks.bin` 属 L4，写入前必须备份 + sha256 校验并获批。
-- 回退：直接用 `a7c_retrained18_v3.bin` 覆盖即可回到上一版；再往前用 `zve10_seed/` 下的 v2/v1。
+- v5 替换 `/setting/zvc/a7c_looks.bin` 属 L4，写入前必须备份 + sha256 校验并获批。
+- 回退：用 `a7c_retrained18_v4.bin` 覆盖即回到上一版，再往前依次 `a7c_retrained18_v3.bin`、`zve10_seed/` 下的 v2/v1。
 - 换包后重启，boot 的 `feed_names()` 会按包内 name 更新面板槽名。
 - 校验方式（dev 环境）：`python -B training/validate_bundle.py <包> --recipes <配方目录>`。
