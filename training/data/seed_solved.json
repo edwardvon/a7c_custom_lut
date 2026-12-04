@@ -1,0 +1,100 @@
+{
+ "schema": "a7c-forward-calibration/1",
+ "description": "A7C front-end 3x3 calibrated from A7C ARW + same-frame Standard JPG",
+ "raw_sha256": "f1806532f460c89831df381654535cf7b506e120f369d65a45ffe7a99d39531d",
+ "st_image_sha256": "8746c5fd2589ef83ba05958308b13422164f376186948f0193d9761098ff286b",
+ "st_image_kind": "camera Standard JPG (8-bit sRGB)",
+ "alignment_offset_xy": [
+  12,
+  12
+ ],
+ "raw_meta": {
+  "black_level_cfa": [
+   512,
+   512,
+   512,
+   512
+  ],
+  "white_level": 16383,
+  "backend": "arw2",
+  "full_size_xy": [
+   6048,
+   4024
+  ]
+ },
+ "combined_sensor_to_pre_style": [
+  [
+   1.6671984282810672,
+   -0.14593058111753443,
+   -0.022065943905886242
+  ],
+  [
+   -0.4325327708365222,
+   0.7012178010374518,
+   -0.040418205696754334
+  ],
+  [
+   -0.2330883156422658,
+   -0.07248227830449336,
+   1.0461453863156704
+  ]
+ ],
+ "exposure_gain": 0.5039537692847903,
+ "st_seed_matrix_q10": [
+  855,
+  -326,
+  -26,
+  -136,
+  784,
+  -135,
+  -51,
+  -270,
+  849
+ ],
+ "st_seed_coef": [
+  -42,
+  -86,
+  -42,
+  -86,
+  64,
+  64,
+  64,
+  64
+ ],
+ "chroma_luma_weights": [
+  19.25,
+  37.5,
+  7.25
+ ],
+ "gamma_axis_exponents": [
+  2,
+  2,
+  3,
+  4,
+  4,
+  4,
+  4,
+  3,
+  3
+ ],
+ "holdout_metrics": {
+  "count": 5051,
+  "rgb_mae": 0.005334212772261008,
+  "rgb_p95": 0.016917984005810596,
+  "rgb_max": 0.06842450850495033,
+  "de00_mean": 1.130913572470464,
+  "de00_p95": 2.346902997278053,
+  "de00_shadow_mean": 1.0418077322114914,
+  "de00_neutral_mean": 0.9498765020794578,
+  "unit": "RGB in 0..1; CIEDE2000 on sRGB D65 Lab",
+  "physical_camera_test": false
+ },
+ "caveats": "单帧标定；combined_sensor_to_pre_style 会吸收当次白平衡/照明（09196 与 09146 矩阵不同），通用矩阵需固定白平衡的专门采集。",
+ "provenance": {
+  "gamma_axis_exponents": "默认参考轴；A7C look 模块 fl_seg 另测（同一张 dE00 1.13 vs 2.82）",
+  "chroma_luma_weights": "A7C av-cam static 8xint16 @0x9268D0 first 3 = [77,150,29] (/4)",
+  "st_seed_matrix_q10": "solved from DSC09196.ARW with rawpy camera-WB anchor (see st_seed_source); supersedes the ZV-E10 borrowed seed",
+  "st_seed_coef": "BT.601 identity in ZV-E10 8-coef parametrization"
+ },
+ "st_seed_source": "solved from DSC09196.ARW (paper) with rawpy camera WB anchor"
+}
