@@ -46,8 +46,8 @@ python tools/setup.py --mode install               # USB 服务模式
 python tools/setup.py --mode install --ip <相机IP>  # Wi-Fi
 ```
 
-5. **手动关机再开机**，不要使用 `busybox reboot`。
-6. 进入 `MENU` 第一组菜单第 14 页，确认「微调量 → 调整」能打开面板。
+5. **重启相机**：使用 `busybox reboot -f`（强制重启，不等待 `im.elf` 退出），或手动关机再开机。
+6. 进入 `MENU` 第一组菜单第 14 页，确认「LUT选择」能打开面板。
 
 后续换滤镜、临时试用与恢复见第 6、7 节。
 
@@ -60,12 +60,12 @@ python tools/setup.py --mode install --ip <相机IP>  # Wi-Fi
 | `/etc/ld.so.preload` | 追加本项目一行开机入口，保留已有其他行 |
 | `/setting/zvc/libzvc_preload.so` | 开机入口：45 秒门控、单次 claim、在 `/setting/zvc` 拉起启动器 |
 | `/setting/zvc/zvc_boot.elf` | 启动器：校验载荷长度与 CRC、门禁、守卫、journal 回滚、注入菜单与面板 |
-| `/setting/zvc/releases/<gen>/zvc_fl4.ko` | 成像模块：在四个调用点接管矩阵／色度、预览 Gamma、照片 Gamma、色彩网格 |
-| `/setting/zvc/releases/<gen>/style_menu.bin` | 菜单载荷：在原生创意风格页追加两行入口 |
-| `/setting/zvc/releases/<gen>/lut_view.bin` | 面板载荷：18 槽选择、实时预览与七项微调 |
-| `/setting/zvc/a7c_looks.bin` | 滤镜包：默认 `a7c_retrained18_v5`（18 款），升级默认保留 |
+| `/setting/zvc/zvc_fl4.ko` | 成像模块：在四个调用点接管矩阵／色度、预览 Gamma、照片 Gamma、色彩网格 |
+| `/setting/zvc/style_menu.bin` | 菜单载荷：在原生创意风格页追加两行入口 |
+| `/setting/zvc/lut_view.bin` | 面板载荷：18 槽选择、实时预览与七项微调 |
+| `/setting/zvc/a7c_looks.bin` | 滤镜包：默认 `a7c_retrained18_newV3.2-gr4-v2`（18 款，v2 容器），升级默认保留 |
 | `/setting/zvc/zvc.cfg` | 微调配置：`ZVCA` v1，268 B，逐槽持久化，升级默认保留 |
-| `/setting/zvc/install.json` | 安装清单：代际、文件列表、备份与回滚信息 |
+| `/setting/zvc/install.json` | 安装清单：文件列表（逐文件 md5）、备份与回滚信息 |
 | `/setting/zvc/a7c.disable` | 软禁用标记：存在时预加载器直接放行，不注入 |
 
 冷启动后若 boot 连续两次进入启用阶段但未完成，启动守卫会在后续启动跳过激活。停用、卸载与恢复步骤见第 7 节。
@@ -123,7 +123,7 @@ a7c_custom_lut/source/
 python tools/build_all.py --prebuilt
 ```
 
-`build_all.py` 会按依赖顺序清空并重建 5 个模块，再校验 `zvc_boot.elf` 内嵌代际与三个运行载荷的指纹是否一致。某个模块在 boot 之后被单独重建时，代际校验会直接报错，不会产出“能装但会被设备守卫拒绝”的包。
+`build_all.py` 会按依赖顺序清空并重建 5 个模块，再校验 `zvc_boot.elf` 内嵌的 bytes+CRC 与三个运行载荷是否一致。某个模块在 boot 之后被单独重建时，门禁校验会直接报错，不会产出“能装但会被设备守卫拒绝”的包。
 
 ## 3. 只读体检
 
@@ -153,41 +153,42 @@ python tools/setup.py --mode install --ip <相机IP>  # Wi-Fi
 | `--ip <IP>` / `CAM_IP`        | Wi-Fi 命令代理地址                                     |
 | `--payload-dir <dir>`         | 载荷目录，默认 `prebuilt/`                              |
 | `--replace-bundle`            | 用随附滤镜包覆盖机内 `a7c_looks.bin`；默认保留用户包               |
-| `--reinstall`                 | 同代际已安装时仍强制重写                                     |
 | `--yes`                       | 跳过输入 `yes` 的人工确认                                 |
 
-持久化安装会先打印风险提示，要求输入 `yes` 才继续；`--yes` 仅用于你已完全确认的自动化场景。安装会先卸载旧代际再写入新代；同一代际且已自启动时默认跳过。写入失败会按备份逐文件回滚。
+持久化安装会先打印风险提示，要求输入 `yes` 才继续；`--yes` 仅用于你已完全确认的自动化场景。安装会逐文件比对后只改写有差异的载荷；全部一致时不做任何写入。写入失败会按备份逐文件回滚。
 
 USB 服务模式写入时会打印逐文件进度条；相机在此期间反复在相册（MTP）与服务模式之间切换属正常现象，请勿拔线或断电。`/setting/zvc/backup-<tx>` 只保存本次被覆盖文件的旧版本用于回滚，下一次安装或清理会删除。
 
-安装完成后**手动关机再开机**，不要使用 `busybox reboot`。
+安装完成后**重启相机**（`busybox reboot -f` 或手动关机再开机）。
 
 ## 5. 冷启动验收
 
 开机后进入 `MENU` 第一组菜单第 14 页，应看到原厂 3 行之后新增：
 
 ```text
-创意风格    [关 / 开]
-微调量      [调整 / 取消]
+LUT选择     [调整 / 取消]
+LUT刷新     [执行，标题显示结果]
 ```
 
-确认「微调量 → 调整」能打开 LUT 面板，且第 1 项为「关闭」、其后 18 款名称正常，即表示启动链、菜单注入与面板接管均已生效。
+确认「LUT选择」能打开 LUT 面板，且第 1 项为「关闭」、其后 18 款名称正常，即表示启动链、菜单注入与面板接管均已生效。
+（更早的版本这里还有一行「LUT包」，因无实际功能已停用。）
 
 ## 6. 换滤镜与临时试用
 
-热导入只写 `/tmp`，不修改持久化安装；重启后自动回到机内已安装的滤镜包。Wi-Fi 通道：
+热导入只写 `/tmp`，不修改持久化安装；重启后自动回到机内已安装的滤镜包。推送完成后到 `MENU`
+第一组菜单第 14 页选「LUT刷新」，行标题会显示「刷新成功 / 已是最新 / 未找到」；同一开机周期只接受一次导入。Wi-Fi 通道：
 
 ```bash
-python tools/runtime.py import looks/default-18.bin --transport wifi --ip <相机IP>
+python tools/runtime.py import looks/a7c_retrained18_newV3.2-gr4-v2-1209-18b3efbf.bin --transport wifi --ip <相机IP>
 ```
 
 USB 服务模式（需要本机已有 `pmca_control.py`）：
 
 ```bash
-python tools/runtime.py import looks/default-18.bin --transport svc
+python tools/runtime.py import looks/a7c_retrained18_newV3.2-gr4-v2-1209-18b3efbf.bin --transport svc
 ```
 
-运行期激活适合临时试用：它会把 release 写入 `/setting/zvc`，但不写 `/etc/ld.so.preload`，仅当前这次开机生效；要求当前不存在 zvc preload 行，重启后恢复原厂 UI。
+运行期激活适合临时试用：它会把载荷写入 `/setting/zvc`，但不写 `/etc/ld.so.preload`，仅当前这次开机生效；要求当前不存在 zvc preload 行，重启后恢复原厂 UI。
 
 ```bash
 python tools/setup.py --mode runtime --ip <相机IP>
@@ -220,7 +221,7 @@ python tools/persist.py uninstall --purge --transport wifi --ip <IP>
 
 ## 8. 故障处理
 
-- 若相机已无法正常启动，不要反复尝试 `busybox reboot`。启动守卫会在连续两次未完成后跳过激活。
+- 若相机已无法正常启动，避免反复重启。启动守卫会在连续两次未完成后跳过激活。
 - 相机能连上时，先执行 `status` 或 `uninstall --purge --dry-run` 核对现状，再决定清理步骤。
 - 需要重启时请手动关机再开机。
 - 卸载或移除预加载行后，冷启动即可恢复原厂菜单与成像行为。
@@ -252,9 +253,9 @@ python tools/persist.py uninstall --purge --transport wifi --ip <IP>
 
 写入前必须先向我说明：持久化安装会写 /setting/zvc 和 /etc/ld.so.preload，需要手动关机再开机；默认保留 zvc.cfg 与 a7c_looks.bin，只有 --replace-bundle 才会覆盖滤镜包；运行期激活只对本次开机生效，但仍会写 /setting/zvc；清理会删除整个 /setting/zvc，不可撤销。等我明确同意后，再执行 python tools/setup.py --mode install（或 --mode runtime），不要加 --yes。
 
-安装过程中如果我要插拔 USB、操作相机或冷启动，先停下来提示我。写入或回读异常时立即停写，运行 python tools/persist.py status 或 python tools/persist.py uninstall --purge --dry-run 核对现状，不要执行 busybox reboot。
+安装过程中如果我要插拔 USB、操作相机或冷启动，先停下来提示我。写入或回读异常时立即停写，运行 python tools/persist.py status 或 python tools/persist.py uninstall --purge --dry-run 核对现状，重启用 busybox reboot -f。
 
-安装完成后，告诉我如何手动关机再开机、如何在 MENU 第一组菜单第 14 页打开「微调量」，以及如何用 runtime.py import 换滤镜、用 a7c.disable 或 setup.py --mode cleanup 恢复原厂。
+安装完成后，告诉我如何手动关机再开机、如何在 MENU 第一组菜单第 14 页打开「LUT选择」，以及如何用 runtime.py import 换滤镜、用 a7c.disable 或 setup.py --mode cleanup 恢复原厂。
 ```
 
 ### 9.3 Agent 必须遵守的边界
@@ -264,7 +265,7 @@ python tools/persist.py uninstall --purge --transport wifi --ip <IP>
 - **不刷固件**：不得下载、解包或刷写索尼固件，不得修改只读分区；只允许使用仓库工具写入 `/setting/zvc` 与 `/etc/ld.so.preload`。
 - **不提供命令通道**：不得协助获取或绕过设备侧命令通道；用户必须自备 Wi-Fi 或 USB 服务模式通道。
 - **不自动安装 USB 驱动**：Zadig / `libusb-win32` 的安装与替换必须由用户手动完成；AI 只提供步骤、核对设备是否被识别，不得下载或静默安装驱动。
-- **不执行 `busybox reboot`**：需要重启时提示用户手动关机再开机。
+- **重启**：使用 `busybox reboot -f`，或提示用户手动关机再开机。
 - **出错立即停写**：写入或回读异常时先保存现场，运行 `python tools/persist.py status` 或 `python tools/persist.py uninstall --purge --dry-run`，不要连续重试。
 - **不擅自覆盖用户数据**：除非用户明确要求，不得使用 `--replace-bundle` 覆盖 `a7c_looks.bin`，也不得使用 `--reinstall` 强制重写。
 - **清理前先预览**：`cleanup` 或 `uninstall --purge` 前必须先执行 dry-run 并列出将删除的内容。

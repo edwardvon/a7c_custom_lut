@@ -5,7 +5,7 @@ The result is exactly what tools/persist.py install expects: six payloads plus a
 manifest.json holding each file's byte count and SHA-256.
 
 Usage:
-    python tools/make_prebuilt.py [--out prebuilt] [--bundle looks/default-18.bin]
+    python tools/make_prebuilt.py [--out prebuilt] [--bundle <look 包>]
     python tools/make_prebuilt.py --refresh   # re-seal manifest.json in place
 
 --refresh never touches the payload files or needs src/*/build outputs. Use it
@@ -101,7 +101,8 @@ def refresh(out):
 def main():
     p = argparse.ArgumentParser(description="assemble prebuilt/ from build outputs")
     p.add_argument("--out", type=Path, default=ROOT / "prebuilt")
-    p.add_argument("--bundle", type=Path, default=ROOT / "looks" / "default-18.bin")
+    p.add_argument("--bundle", type=Path,
+                   default=ROOT / "looks" / "a7c_retrained18_newV3.2-gr4-v2-1209-18b3efbf.bin")
     p.add_argument("--refresh", action="store_true",
                    help="re-seal manifest.json from the files already in --out (no rebuild)")
     args = p.parse_args()
