@@ -1,0 +1,3 @@
+string_simplifiedchinese.uxc
+av-cam.bin
+viewUnified2.so
