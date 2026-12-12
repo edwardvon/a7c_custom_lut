@@ -2,8 +2,7 @@
 """Interactive one-click installer for A7C Custom LUT.
 
 Defaults to the payloads in prebuilt/. Every action starts with a read-only
-residue scan so a repeated install of the same generation is skipped and
-leftovers are surfaced before anything is written.
+residue scan so leftovers are surfaced before anything is written.
 
     python tools/setup.py                    # interactive menu (choose USB / Wi-Fi first)
     python tools/setup.py --mode install     # persistent install
@@ -22,9 +21,9 @@ import time
 import traceback
 
 from camera_install import (
-    CameraError, PRELOAD, PRELOAD_LINE, ROOT, UnknownResult, Progress,
+    CameraError, FILES, PRELOAD, PRELOAD_LINE, ROOT, UnknownResult, Progress,
     add_transport_args, camera_for, cleanup, cli_errors, close_log, log, open_log,
-    read_payloads, release_of, result_banner, trace,
+    read_payloads, result_banner, trace,
 )
 import persist
 import runtime
@@ -35,7 +34,6 @@ import runtime
 SCAN = (
     "(echo @VER; cat /version.txt; echo; "
     "echo @ENTRIES; busybox ls -1A /setting/zvc; echo; "
-    "echo @RELEASES; busybox ls -1A /setting/zvc/releases; echo; "
     "echo @PRELOAD; cat /etc/ld.so.preload; echo; "
     "echo @MODULE; grep '^zvc_fl4 ' /proc/modules; echo; "
     "echo @FLAGS; ls -d /setting/zvc/.maintenance-lock /setting/zvc/a7c_boot.guard "
@@ -43,7 +41,7 @@ SCAN = (
     "echo @TMP; ls -d /tmp/zvc_boot.log /tmp/zvc.boot.lock"
     ") 2>/dev/null; echo @END"
 )
-MARKERS = ("@VER", "@ENTRIES", "@RELEASES", "@PRELOAD", "@MODULE", "@FLAGS", "@TMP", "@END")
+MARKERS = ("@VER", "@ENTRIES", "@PRELOAD", "@MODULE", "@FLAGS", "@TMP", "@END")
 
 
 def resolved_transport(args):
@@ -60,7 +58,6 @@ def scan_device(camera, batched):
     sections = {
         "@VER": _lines(lambda: camera.cat("/version.txt")),
         "@ENTRIES": _lines(lambda: camera.shell("busybox ls -1A /setting/zvc 2>/dev/null || true")),
-        "@RELEASES": _lines(lambda: camera.shell("busybox ls -1A /setting/zvc/releases 2>/dev/null || true")),
         "@PRELOAD": _lines(lambda: camera.shell("cat /etc/ld.so.preload 2>/dev/null || true")),
         "@MODULE": _lines(lambda: camera.shell("grep '^zvc_fl4 ' /proc/modules 2>/dev/null || true")),
         "@FLAGS": _lines(lambda: camera.shell(
@@ -95,7 +92,6 @@ def _normalize(sections):
     return {
         "version": (sections.get("@VER") or [""])[0],
         "entries": sections.get("@ENTRIES", []),
-        "releases": sections.get("@RELEASES", []),
         "preload": sections.get("@PRELOAD", []),
         "module": bool(sections.get("@MODULE")),
         "flags": [path.rsplit("/", 1)[-1] for path in sections.get("@FLAGS", [])],
@@ -103,19 +99,19 @@ def _normalize(sections):
     }
 
 
-def analyze(state, generation):
+def analyze(state):
     auto_start = any(line.strip() == PRELOAD_LINE.decode() for line in state["preload"])
     leftovers = [
         entry for entry in state["entries"]
-        if entry.startswith(("backup-", "stage-", ".install-")) or entry == ".maintenance-lock"
+        if entry.startswith(("backup-", "stage-", ".install-")) or entry in (".maintenance-lock", "releases")
     ]
+    installed = any(name in state["entries"] for name in FILES)
     return {
-        "installed": bool(state["entries"]),
-        "same_generation": bool(generation) and generation in state["releases"],
+        "installed": installed,
         "auto_start": auto_start,
         "module_loaded": state["module"],
         "leftovers": leftovers,
-        "residue": (auto_start and not state["releases"]) or bool(leftovers),
+        "residue": (auto_start and not installed) or bool(leftovers),
         "runtime_residue": bool(state["tmp"]),
     }
 
@@ -123,7 +119,6 @@ def analyze(state, generation):
 def report(state, found):
     log(f"/version.txt = {state['version'] or '(读不到)'}")
     log(f"/setting/zvc 条目: {', '.join(state['entries']) or '(无)'}")
-    log(f"releases: {', '.join(state['releases']) or '(无)'}")
     log("preload zvc 行: " + ("存在（开机自动启动）" if found["auto_start"] else "不存在（手动/未安装）"))
     if found["module_loaded"]:
         log("zvc_fl4: 当前已加载（运行期状态，重启即消失）")
@@ -140,7 +135,7 @@ def report(state, found):
 RISK_INSTALL = """
 风险提示（持久化安装）：
   * 会写入相机 /setting 分区与 /etc/ld.so.preload，属于持久化改动；
-  * 安装前会删除 /setting/zvc 下的旧代际、备份与临时目录（保留 zvc.cfg 与 a7c_looks.bin）；
+  * 安装前会删除 /setting/zvc 下的旧版本文件、备份与临时目录（保留 zvc.cfg 与 a7c_looks.bin）；
   * 中途失败会尝试回滚，但请保持 USB/Wi-Fi 连接稳定，不要断电；
   * 安装完成后需手动关机再开机生效，不要用 busybox reboot。
 """.strip()
@@ -148,7 +143,7 @@ RISK_INSTALL = """
 RISK_RUNTIME = """
 风险提示（测试安装--拔电池恢复）：
   * 不写 preload，仅对当前这次开机生效，重启后恢复原厂 UI；
-  * 仍会把 release 文件写入 /setting/zvc（--skip-preload），属于持久化写入；
+  * 仍会把载荷写入 /setting/zvc（--skip-preload），属于持久化写入；
   * 激活会清掉 a7c.disable、启动守卫等标记；
   * 若 preload 已有 zvc 行，请改用持久化安装或先执行清理。
 """.strip()
@@ -247,9 +242,8 @@ def choose_mode():
 
 
 def install_flow(camera, args, payloads, found, runtime_only):
-    local = release_of(payloads)
     total = sum(len(data) for data in payloads.values())
-    log(f"构建包代际 {local}，{len(payloads)} 个文件共 {total} 字节")
+    log(f"构建包 {len(payloads)} 个文件共 {total} 字节")
 
     if runtime_only:
         if found["auto_start"]:
@@ -270,11 +264,8 @@ def install_flow(camera, args, payloads, found, runtime_only):
         ))
         return 0
 
-    if found["same_generation"] and found["auto_start"] and not args.reinstall:
-        log("设备已是相同代际且开机自启动，跳过安装。需要强制重写请加 --reinstall。")
-        return 0
-    if found["installed"] and not found["same_generation"]:
-        log("[!] 设备上是不同代际的安装，本次会替换为本地构建包。")
+    if found["installed"]:
+        log("设备上已有安装，本次会逐文件比对，只改写有差异的内容。")
     if found["residue"]:
         log("[!] 检测到安装残留，安装过程会顺带清掉旧条目与失效 preload 行。")
     if resolved_transport(args) != "wifi":
@@ -284,7 +275,7 @@ def install_flow(camera, args, payloads, found, runtime_only):
     if not confirm(args, RISK_INSTALL):
         return 0
 
-    log("写入 release 与 /etc/ld.so.preload（持久化）")
+    log("写入载荷与 /etc/ld.so.preload（持久化）")
     status = persist.install(camera, payloads, args.replace_bundle, skip_preload=False,
                              progress=Progress(persist.DEFAULT_STEPS))
     if status == "unchanged":
@@ -321,8 +312,7 @@ def cleanup_flow(camera, args, state, found):
     preview = cleanup(camera, dry_run=True)
     manifest = preview["manifest"]
     if manifest:
-        log(f"安装清单: schema={manifest.get('schema')} generation={manifest.get('generation')} "
-            f"created={manifest.get('created')}")
+        log(f"安装清单: schema={manifest.get('schema')} created={manifest.get('created')}")
     elif found["installed"]:
         log("未找到可用安装清单；/setting/zvc 下的全部条目都会被当作残留。")
     if preview["removed"]:
@@ -357,8 +347,6 @@ def build_parser():
                    default="menu", help="skip the menu and run one action")
     p.add_argument("--payload-dir", type=Path, default=ROOT / "prebuilt",
                    help="payload directory with manifest.json (default: prebuilt/)")
-    p.add_argument("--reinstall", action="store_true",
-                   help="rewrite the payloads even when the same generation is installed")
     p.add_argument("--replace-bundle", action="store_true",
                    help="overwrite the resident a7c_looks.bin with the bundled copy")
     p.add_argument("--yes", action="store_true", help="skip the typed confirmation")
@@ -410,7 +398,7 @@ def main(argv=None):
                 data = load_payloads() if mode in ("install", "runtime") else None
                 camera = camera_for(args)
                 state = scan_device(camera, batched=transport != "jiritsu")
-                found = analyze(state, release_of(data) if data else "")
+                found = analyze(state)
                 report(state, found)
                 if mode == "check":
                     code = check_flow(camera, args, state)

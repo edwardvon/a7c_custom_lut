@@ -2,7 +2,7 @@
  *
  * M4 scope (no injection yet):
  *   M4.1  boot.guard: 28-byte record, pending_cnt >= 2 fuse, last_stage
- *   M4.2  per-artifact exact length + CRC32, releases/<gen>/ preferred
+ *   M4.2  per-artifact exact length + CRC32, flat /setting/zvc/ install
  *   M4.3  poll /proc for im.elf, viewUnified2.so, libObj.so bases
  *   M4.4  gate_sites(): factory bytes in the av-cam image (4 windows)
  *         gate_ui():     factory bytes in viewUnified2.so (7 windows)
@@ -80,6 +80,7 @@ static inline long pwrite64_(long fd, const void *buf, u32 n, u32 off)
 #define SYS_INIT_MODULE 128
 #define SYS_NANOSLEEP   162
 #define SYS_GETDENTS64  217
+#define SYS_CLOCK_GETTIME 263
 
 /* M10.4: persist the look bundle across boots by feeding it to zvc_fl4's fd
  * catalog channel right after the module is resident. Same envelope as the
@@ -91,8 +92,22 @@ static inline long pwrite64_(long fd, const void *buf, u32 n, u32 off)
 #define ZVC_CATALOG_ABORT  0x101u
 #define ZVC_CATALOG_MATCH  0x102u
 #define ZVC_LOOK_ENTRY    2156u
+/* v2 entries append base/Δ1/Δ2 (48 B) after the v1 body and are fed to the
+ * module as the 2096-byte ZvcLookSlotPacket24. v1 stays supported so old
+ * bundles keep working. */
+#define ZVC_LOOK_ENTRY_V2 2204u
 #define ZVC_LOOK_MAX      18u
 #define ZVC_LOOK_PKT      2048u
+#define ZVC_LOOK_PKT_V2   2096u
+
+/* v2 bundles carry base/Δ1/Δ2, so the loader also enables the module's
+ * tri-group mode. This is the persistent switch: zvc_boot re-applies it on
+ * every boot, and /setting/zvc/a7c.notri opts out (keeps the plain 4-route
+ * mask) when the file exists. */
+#define ZVC_FD_MASK       0x7E58u
+#define ZVC_MASK_ROUTES   0x0Fu
+#define ZVC_MASK_TRIGROUP 0x20u
+#define ZVC_NOTRI_PATH    "/setting/zvc/a7c.notri"
 
 #define ZVC_SIGSTOP 19
 #define ZVC_SIGCONT 18
@@ -119,6 +134,36 @@ static void log_hex(u32 v)
     }
     b[10] = 0;
     log_s(b);
+}
+
+static void log_dec(u32 v)
+{
+    char rev[10];
+    char out[11];
+    int n = 0, m = 0;
+    if (v == 0)
+        rev[n++] = '0';
+    while (v) {
+        rev[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    }
+    while (n)
+        out[m++] = rev[--n];
+    out[m] = 0;
+    log_s(out);
+}
+
+/* P3: CLOCK_MONOTONIC in ms since kernel boot. Both the absolute start stamp
+ * and the elapsed time are logged so a cold boot can be attributed to the
+ * preload stall without a second (bypassed) baseline boot. */
+static u32 now_ms(void)
+{
+    struct { long sec; long nsec; } ts;
+    ts.sec = 0;
+    ts.nsec = 0;
+    if (sc6(SYS_CLOCK_GETTIME, 1 /* CLOCK_MONOTONIC */, (long)&ts, 0, 0, 0, 0))
+        return 0;
+    return (u32)(ts.sec * 1000 + ts.nsec / 1000000L);
 }
 
 static void msleep(u32 ms)
@@ -299,13 +344,22 @@ static int mem_rd(long mfd, u32 addr, u8 *buf, u32 n)
     return pread64_(mfd, buf, n, addr) == (long)n ? 0 : -1;
 }
 
+/* Chunked so any payload size works: the panel blob is 8600 B and an 8 KiB
+ * read-back buffer used to reject it with -2, which also made rollback of the
+ * journaled copy fail and left the UI frozen. */
 static int mem_wr_verify(long mfd, u32 addr, const u8 *buf, u32 n)
 {
-    static u8 back[8192];
-    if (n > sizeof(back)) return -2;
-    if (pwrite64_(mfd, buf, n, addr) != (long)n) return -1;
-    if (pread64_(mfd, back, n, addr) != (long)n) return -3;
-    return memeq(back, buf, n) ? 0 : -4;
+    static u8 back[1024];
+    for (u32 done = 0; done < n; ) {
+        u32 m = n - done;
+        if (m > sizeof(back))
+            m = sizeof(back);
+        if (pwrite64_(mfd, buf + done, m, addr + done) != (long)m) return -1;
+        if (pread64_(mfd, back, m, addr + done) != (long)m) return -3;
+        if (!memeq(back, buf + done, m)) return -4;
+        done += m;
+    }
+    return 0;
 }
 
 /* ---- M4.2: artifact validation (exact length + CRC32) ---- */
@@ -338,11 +392,11 @@ static int check_image(const char *path, u8 *buf, u32 len, u32 crc)
     return -22;
 }
 
-static int load_images(int release)
+static int load_images(void)
 {
-    const char *module = release ? ZVC_RELEASE_DIR "zvc_fl4.ko" : "/setting/zvc/zvc_fl4.ko";
-    const char *menu = release ? ZVC_RELEASE_DIR "style_menu.bin" : "/setting/zvc/style_menu.bin";
-    const char *view = release ? ZVC_RELEASE_DIR "lut_view.bin" : "/setting/zvc/lut_view.bin";
+    const char *module = "/setting/zvc/zvc_fl4.ko";
+    const char *menu = "/setting/zvc/style_menu.bin";
+    const char *view = "/setting/zvc/lut_view.bin";
 
     if (!ZVC_PAYLOAD_READY) {
         log_s("M4: no release payload linked\n");
@@ -534,8 +588,22 @@ static int inject_ui(long fd, u32 view, u32 libobj)
     }
     u32 mbase = view + ZVC_UI_CAVE_MENU;
     u32 vbase = view + ZVC_UI_CAVE_VIEW;
+    u32 sbase = view + ZVC_UI_SETTEXT_CAVE_OFF;
+    u32 ebase = libobj + ZVC_UI_SETTEXT_ENTRY_OFF;
+    /* Private row-title resids only render through the setText entry stub, so
+     * a non-stock entry (or a dirty cave B) must skip the whole UI injection
+     * instead of installing a menu whose titles would come out blank. */
+    {
+        u8 entry8[8];
+        if (mem_rd(fd, ebase, entry8, sizeof(entry8)) ||
+            !memeq(entry8, zvc_ui_settext_orig, sizeof(entry8))) {
+            log_s("ui inject: setText entry is not stock, skipped\n");
+            return 1;
+        }
+    }
     if (region_zero(fd, mbase, ZVC_UI_MENU_LEN) != 1 ||
-        region_zero(fd, vbase, ZVC_UI_VIEW_LEN) != 1) {
+        region_zero(fd, vbase, ZVC_UI_VIEW_LEN) != 1 ||
+        region_zero(fd, sbase, ZVC_UI_SETTEXT_LEN) != 1) {
         log_s("ui inject: caves are not zero, skipped\n");
         return 1;
     }
@@ -562,6 +630,10 @@ static int inject_ui(long fd, u32 view, u32 libobj)
          vbase + ZVC_UI_PANEL_PATCH_ROWS_OFF);
     wr32(imgbuf, ZVC_UI_MENU_OFF_CTX + ZVC_UI_MENU_CTX_ARMED_OFF,
          ZVC_UI_PANEL_ARMED_OFF);
+    /* LUT 热加载：菜单第三行确认时调用面板 lv_reload_bundle。符号自带 Thumb
+     * 位，故直接写 vbase+off（不再置位），blob 内的调用点只做间接调用。 */
+    wr32(imgbuf, ZVC_UI_MENU_OFF_CTX + ZVC_UI_MENU_CTX_RELOAD,
+         vbase + ZVC_UI_PANEL_RELOAD_OFF);
 
     g_ui_cave_menu = mbase;
     g_ui_cave_view = vbase;
@@ -572,7 +644,9 @@ static int inject_ui(long fd, u32 view, u32 libobj)
                       sizeof(zvc_ui_menu_hook)) ||
         journal_write(fd, view + ZVC_UI_MENU_ENTER_OFF, zvc_ui_menu_enter,
                       sizeof(zvc_ui_menu_enter)) ||
-        journal_write(fd, vbase, view_img, ZVC_UI_VIEW_LEN))
+        journal_write(fd, vbase, view_img, ZVC_UI_VIEW_LEN) ||
+        journal_write(fd, sbase, zvc_ui_settext_stub,
+                      sizeof(zvc_ui_settext_stub)))
         return -1;
     for (u32 i = 0; i < ZVC_UI_VIEW_PATCH_COUNT; i++) {
         const ZvcUiViewPatch *p = &zvc_ui_view_patches[i];
@@ -585,7 +659,11 @@ static int inject_ui(long fd, u32 view, u32 libobj)
     wr32(word, 0, ZVC_UI_LV_NUM_SLOTS);
     if (journal_write(fd, vbase + ZVC_UI_LV_NUM_SLOTS_OFF, word, 4))
         return -1;
-    log_s("ui inject: menu + panel blobs installed\n");
+    /* Last write: only now can setText resolve the private title resids. */
+    if (journal_write(fd, ebase, zvc_ui_settext_patch,
+                      sizeof(zvc_ui_settext_patch)))
+        return -1;
+    log_s("ui inject: menu + panel blobs + setText stub installed\n");
     return 0;
 }
 #endif
@@ -810,10 +888,46 @@ static void feed_names(long mfd, u32 view, u32 cnt, u32 esz, const u8 *bundle)
 }
 #endif
 
+/* Persist the v2 tri-group mode across boots: the module starts with the
+ * four route bits only, so after a v2 catalog is live we set the extra bit
+ * through the fd channel.  /setting/zvc/a7c.notri turns the tri-group off
+ * without downgrading the bundle (the base look still renders). */
+static void apply_trigroup_switch(int v2)
+{
+    if (!v2)
+        return;
+    u8 probe;
+    int opt_out = read_file_all(ZVC_NOTRI_PATH, &probe, 1) >= 0;
+    u32 mask = opt_out ? ZVC_MASK_ROUTES
+                       : (ZVC_MASK_ROUTES | ZVC_MASK_TRIGROUP);
+    if (sc6(SYS_WRITE, ZVC_FD_MASK, 0, (long)mask, 0, 0, 0)) {
+        log_s("catalog: mask write failed\n");
+        return;
+    }
+    log_s("catalog: mask=");
+    log_hex(mask);
+    log_s(opt_out ? " (trigroup off)\n" : " (trigroup on)\n");
+}
+
+/* Catalog identity. The bundle's trailing CRC32 is content independent: every
+ * entry ends with its own CRC, so the CRC residue only depends on the header
+ * (v1/18 slots -> 0x5c6715ff, v2/18 -> 0xbf02c312, regardless of content).
+ * Derive the digest from the header fields plus each entry's stored CRC word
+ * instead, so a repacked look set no longer MATCHes the committed one.
+ * Extra cost per import: 12 + 4*cnt bytes of CRC (84 B for 18 slots). */
+static u32 looks_digest(const u8 *looks, u32 cnt, u32 esz)
+{
+    u8 buf[12u + 4u * ZVC_LOOK_MAX];
+    memcp(buf, looks + 8u, 12u);
+    for (u32 i = 0; i < cnt; i++)
+        memcp(buf + 12u + 4u * i, looks + 20u + i * esz + esz - 4u, 4u);
+    return zvc_crc32(buf, 12u + 4u * cnt);
+}
+
 static void feed_catalog(long mfd, u32 view, int ui_injected)
 {
     static u8 looks[65536];
-    static u8 pkt[ZVC_LOOK_PKT];
+    static u8 pkt[ZVC_LOOK_PKT_V2];
     static const char magic[8] = {'Z','V','L','O','O','K','0','1'};
 #if !ZVC_HAVE_INJECT
     (void)mfd; (void)view; (void)ui_injected;
@@ -839,8 +953,9 @@ static void feed_catalog(long mfd, u32 view, int ui_injected)
         }
     }
     u32 ver = rd32(looks, 8), cnt = rd32(looks, 12), esz = rd32(looks, 16);
-    if (ver != 1u || cnt == 0u || cnt > ZVC_LOOK_MAX || esz != ZVC_LOOK_ENTRY ||
-        (u32)n != 20u + cnt * esz + 4u) {
+    int v2 = (ver == 2u && esz == ZVC_LOOK_ENTRY_V2);
+    if (!((ver == 1u && esz == ZVC_LOOK_ENTRY) || v2) ||
+        cnt == 0u || cnt > ZVC_LOOK_MAX || (u32)n != 20u + cnt * esz + 4u) {
         log_s("catalog: bad header\n");
 #if ZVC_HAVE_INJECT
         if (ui_injected)
@@ -865,9 +980,10 @@ static void feed_catalog(long mfd, u32 view, int ui_injected)
         feed_names(mfd, view, cnt, esz, looks);
     }
 #endif
-    u32 digest = rd32(looks, (u32)n - 4u);
+    u32 digest = looks_digest(looks, cnt, esz);
     if (!sc6(SYS_WRITE, ZVC_FD_CATALOG, (long)digest, ZVC_CATALOG_MATCH, 0, 0, 0)) {
         log_s("catalog: already matches\n");
+        apply_trigroup_switch(v2);
         return;
     }
     if (sc6(SYS_WRITE, ZVC_FD_CATALOG, 0, (long)cnt, 0, 0, 0)) {
@@ -875,11 +991,12 @@ static void feed_catalog(long mfd, u32 view, int ui_injected)
         return;
     }
     u32 loaded = 0;
+    u32 plen = v2 ? ZVC_LOOK_PKT_V2 : ZVC_LOOK_PKT;
     for (u32 i = 0; i < cnt; i++) {
         const u8 *e = looks + 20u + i * esz;
         if (zvc_crc32(e, esz - 4u) != rd32(e, esz - 4u))
             continue;
-        for (u32 k = 0; k < ZVC_LOOK_PKT; k++)
+        for (u32 k = 0; k < plen; k++)
             pkt[k] = 0;
         wr32(pkt, 0, i);                                   /* slot_idx */
         wr32(pkt, 4, (rd32(e, 100u) & 1u) ? 1u : 0u);      /* grid_enabled */
@@ -887,14 +1004,18 @@ static void feed_catalog(long mfd, u32 view, int ui_injected)
         memcp(pkt + 26, e + 132u, 16u);                     /* coef */
         memcp(pkt + 44, e + 148u, 384u);                    /* gamma96 */
         memcp(pkt + 428, e + 532u, 1620u);                  /* grid1620 */
-        if (sc6(SYS_WRITE, ZVC_FD_LOAD, (long)pkt, ZVC_LOOK_PKT, 0, 0, 0))
+        if (v2)
+            memcp(pkt + 2048u, e + 2152u, 48u);             /* base/Δ1/Δ2 */
+        if (sc6(SYS_WRITE, ZVC_FD_LOAD, (long)pkt, (long)plen, 0, 0, 0))
             break;
         loaded++;
     }
     log_s("catalog loaded="); log_hex(loaded); log_s("\n");
     if (loaded == cnt &&
-        !sc6(SYS_WRITE, ZVC_FD_CATALOG, (long)digest, ZVC_CATALOG_COMMIT, 0, 0, 0))
+        !sc6(SYS_WRITE, ZVC_FD_CATALOG, (long)digest, ZVC_CATALOG_COMMIT, 0, 0, 0)) {
+        apply_trigroup_switch(v2);
         return;
+    }
     sc6(SYS_WRITE, ZVC_FD_CATALOG, 0, ZVC_CATALOG_ABORT, 0, 0, 0);
     log_s("catalog: commit failed\n");
 }
@@ -1064,6 +1185,9 @@ int main(int argc, char **argv)
     if (selftest)
         return run_selftest();
 
+    u32 t0 = now_ms();
+    log_s("boot start t="); log_dec(t0); log_s("ms\n");
+
     if (!recon && file_exists(ZVC_DISABLE_PATH)) {
         log_s("disabled by " ZVC_DISABLE_PATH "\n");
         return 0;
@@ -1079,11 +1203,8 @@ int main(int argc, char **argv)
 
     int have_images = 0;
     if (ZVC_PAYLOAD_READY) {
-        if (!load_images(1)) {
-            log_s("verified generation " ZVC_RELEASE_DIR "\n");
-            have_images = 1;
-        } else if (!load_images(0)) {
-            log_s("verified flat install /setting/zvc/\n");
+        if (!load_images()) {
+            log_s("verified install /setting/zvc/\n");
             have_images = 1;
         } else {
             log_s("payload set present but failed validation\n");
@@ -1162,7 +1283,11 @@ int main(int argc, char **argv)
         log_s("M4: read-only checks passed; activation path disabled\n");
         return 0;
     }
-    return activate(pid, view, libobj, &guard);
+    int rc = activate(pid, view, libobj, &guard);
+    u32 t1 = now_ms();
+    log_s("boot done t="); log_dec(t1); log_s("ms dt=");
+    log_dec(t1 - t0); log_s("ms rc="); log_dec((u32)rc); log_s("\n");
+    return rc;
 }
 
 __attribute__((used)) void zvc_start(long *sp)

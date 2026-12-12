@@ -98,7 +98,8 @@ gamma 反向拟合确认；改动前先看 [色彩拟合-验收-回滚](../../do
 - 内核 FD 家族：`0x7E57..0x7E5E`，`CAP_SYS_ADMIN`。
 - 写语义：只允许 `NR_write`，没有读接口；参数经 `fl4_ctl` 编码成二进制结构写入。
 - 支持的控制：mask、ADJ、TONE、选择 look、原始 FD 透传、应用打包参数。
-- `FD_CATALOG` 用于 look 包：`MATCH` 校验、`LOAD` 写入 2048 B 槽、`COMMIT` 以 CRC32 摘要提交；
+- `FD_CATALOG` 用于 look 包：`MATCH` 校验、`LOAD` 写入 2048 B 槽、`COMMIT` 以内容摘要提交
+  （`crc32(头 12 B + 各 entry 尾 CRC 字)`，由 `load_looks.c:bundle_digest()` 计算）；
   catalog 一旦提交即密封，不能半包生效。
 - 双缓冲快照在 `FD_GETSTAT`（或等价只读状态）中返回 generation/active/look 计数。
 

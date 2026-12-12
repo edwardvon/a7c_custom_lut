@@ -2,11 +2,12 @@
 tmp/
 baseline/
 reports/
+new_training/real_frames/
 looks/a-18.bin
-
+=======
 # 离线标定与拟合（内部研究资料，不随仓库发布）
-training/
 
+.gitignore
 # 构建产物（全部可由源码重建：目标文件、ELF、.ko、载荷 bin、manifest、生成的 .h）
 src/*/build/
 *.o

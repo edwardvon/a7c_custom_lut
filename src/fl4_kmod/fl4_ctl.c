@@ -1,4 +1,4 @@
-/* Freestanding writer for the zvc_fl4 fd control channel (M5.6/M5.7 probe).
+/* Freestanding writer for the zvc_fl4 fd control channel (M5.6).
  *
  * Uses raw write(2) on fd 0x7E57..0x7E5E; the count carries the packed payload
  * for the setters and is unused by "stat". Prints the syscall return value so

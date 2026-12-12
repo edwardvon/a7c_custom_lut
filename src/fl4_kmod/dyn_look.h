@@ -28,12 +28,27 @@
 #define ZVC_CATALOG_COMMIT 0x100u
 #define ZVC_CATALOG_ABORT  0x101u
 #define ZVC_CATALOG_MATCH  0x102u
-#define ZVC_CATALOG_PEEK   0x103u  /* dump T8 probe, does not change state */
-#define ZVC_CATALOG_GSTAT  0x104u  /* dump T3 gamma-axis telemetry */
 
-/* Mask bits: 1 matrix, 2 coef, 4 gamma, 8 grid, 0x10 adaptive coef (T8.4).
- * Adaptive coef is A7C-only and defaults off. */
+/* Mask bits: 1 matrix, 2 coef, 4 gamma, 8 grid, 0x10 adaptive coef (T8.4),
+ * 0x20 three-group coef (P3). Adaptive and three-group are mutually exclusive:
+ * both add state correction to the look coef, so stacking them double-corrects
+ * (docs/19 X3). */
 #define ZVC_MASK_ADAPTIVE  0x10u
+#define ZVC_MASK_TRIGROUP  0x20u
+
+/* P3: how the coord hook derives the final 8 coefs. */
+#define ZVC_COEF_MODE_NONE     0u  /* plain look coef */
+#define ZVC_COEF_MODE_ADAPTIVE 1u  /* look + (native - ref), continuous */
+#define ZVC_COEF_MODE_TRIGROUP 2u  /* base / +Δ1 / +Δ2 by live native state */
+
+/* A7C P2 calibration, device domain (post R_{+1}); keep byte-for-byte in sync
+ * with tools/look/a7c_calibration.json (guarded by tools/test_look_v2.py).
+ * reference_t is the native vector at Standard/PP off/AWB/ISO100; d_ref is
+ * reference_t - neutral. v2 stored base + d_ref reproduces the v1 device coef. */
+static const int16_t zvc_a7c_reference_t[8] =
+    { -64, -95, -82, -58, 96, 118, 134, 92 };
+static const int16_t zvc_a7c_d_ref[8] =
+    { -64, -95, -82, -58, -32, -10, 6, -36 };
 
 typedef struct {
     uint32_t slot_idx;      /* 0..17 (maps to sel 1..18) */
@@ -44,6 +59,33 @@ typedef struct {
     uint32_t gamma96[96];
     uint32_t grid1620[405];
 } ZvcLookSlotPacket;
+
+/* v2 (2204 B entry) carries 24 int16 chroma coefficients as
+ * base[8] + delta1[8] + delta2[8].  The wire packet appends them after the
+ * unchanged 2048-byte v1 packet, so the v1 LOAD path stays byte-identical. */
+typedef struct {
+    ZvcLookSlotPacket fixed;
+    int16_t coef24[24];
+} ZvcLookSlotPacket24;
+
+/* Endpoint rule shared with tools/look/look_schema.py: base / base+Δ1 / base+Δ2
+ * must survive the camera correction without int16 overflow.  The first four
+ * entries keep +/-256 of headroom; the unsigned four can only go down. */
+static inline int zvc_coef24_valid(const int16_t *coef24)
+{
+    for (unsigned int i = 0; i < 8; i++) {
+        int base = coef24[i];
+        int low = (i < 4) ? -32640 : -32768;
+        int high = (i < 4) ? 32640 : 32512;
+        if (base < low || base > high)
+            return 0;
+        if (base + coef24[8 + i] < low || base + coef24[8 + i] > high)
+            return 0;
+        if (base + coef24[16 + i] < low || base + coef24[16 + i] > high)
+            return 0;
+    }
+    return 1;
+}
 
 typedef struct {
     int8_t contrast, saturation, highlights, shadows;
@@ -87,13 +129,17 @@ typedef struct {
     uint16_t pad;
     uint32_t gamma[96];
     const uint32_t *grid;
+    /* P3: v2 base/Δ1/Δ2 (device domain, as stored) and the selected mode. */
+    int16_t coef24[24];
+    uint32_t coef_mode;
 } ZvcLiveSnapshot;
 
 /* Narrow per-hook views (T6): the coord and grid hooks no longer drag the
  * 384-byte gamma table through the seqlock copy. */
 typedef struct {
-    uint32_t generation, sel, mask;
+    uint32_t generation, sel, mask, coef_mode;
     int16_t matrix[9], coef[8];
+    int16_t coef24[24];
 } ZvcCoordSnapshot;
 
 typedef struct {
@@ -106,25 +152,10 @@ typedef struct {
     const uint32_t *grid;
 } ZvcGridSnapshot;
 
-enum ZvcHook {
-    ZVC_COORD, ZVC_PHOTO_GAMMA, ZVC_PREVIEW_GAMMA, ZVC_GRID, ZVC_HOOK_COUNT
-};
-
-/* Hit counters for M5.7: only prove the four sites are reached. */
-extern volatile uint32_t zvc_hits[ZVC_HOOK_COUNT];
 /* Exported for the zero-stack preview entry (T7). */
 extern volatile uint32_t generation;
 extern volatile ZvcLiveSnapshot snapshots[2];
 extern volatile uint32_t zvc_photo_gamma_active;
-/* T8 probe: coord-hook sample of b3+0x36 while sel==0. */
-extern volatile uint32_t zvc_probe_count;
-extern volatile uint16_t zvc_probe_coef[8];
-/* T3 telemetry: photo[0..2] = known/resampled/fallback,
- * preview[3..5] = known/resampled/fallback; seg[0]=photo, seg[1]=preview. */
-extern volatile uint32_t zvc_gamma_stat[6];
-extern volatile uint32_t zvc_gamma_seg[2][9];
-extern volatile uint32_t zvc_gamma_seg_seen;
-void zvc_note_hook(unsigned int idx);
 /* All readers are seqlock-protected and give up after 8 retries (0 = stale). */
 int zvc_read_snapshot(ZvcLiveSnapshot *snapshot);
 int zvc_read_coord(ZvcCoordSnapshot *snapshot);
@@ -134,12 +165,14 @@ int zvc_read_grid(ZvcGridSnapshot *snapshot);
 void zvc_compose_gamma10(const ZvcLiveSnapshot *live, uint32_t *out);
 
 _Static_assert(offsetof(ZvcLiveSnapshot, gamma) == 68, "gamma offset for preview asm");
-_Static_assert(sizeof(ZvcLiveSnapshot) == 456, "snapshot stride for preview asm");
-_Static_assert(sizeof(ZvcCoordSnapshot) == 48, "coord snapshot size");
+_Static_assert(sizeof(ZvcLiveSnapshot) == 508, "snapshot stride for preview asm");
+_Static_assert(sizeof(ZvcCoordSnapshot) == 100, "coord snapshot size");
 _Static_assert(sizeof(ZvcGammaSnapshot) == 396, "gamma snapshot size");
 _Static_assert(sizeof(ZvcGridSnapshot) == 16, "grid snapshot size");
 _Static_assert(sizeof(ZvcLookSlotPacket) == 2048, "slot packet size");
 _Static_assert(offsetof(ZvcLookSlotPacket, coef) == 26, "slot coef offset");
 _Static_assert(offsetof(ZvcLookSlotPacket, gamma96) == 44, "slot gamma offset");
 _Static_assert(offsetof(ZvcLookSlotPacket, grid1620) == 428, "slot grid offset");
+_Static_assert(offsetof(ZvcLookSlotPacket24, coef24) == 2048, "v2 coef24 offset");
+_Static_assert(sizeof(ZvcLookSlotPacket24) == 2096, "v2 slot packet size");
 _Static_assert(sizeof(ZvcLookAdjust) == 6, "adjust layout");

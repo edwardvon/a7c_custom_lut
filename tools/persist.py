@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Persistent install flow: install / uninstall / verify / status.
 
-install   write a verified release to /setting/zvc/releases/<generation> and
-          (unless --skip-preload) add the ld.so.preload line. One generation
-          stays resident: the previous install is removed before the new one
-          is written. User state survives: zvc.cfg, a7c_looks.bin (unless
-          --replace-bundle) and a7c.disable.
+install   write verified payloads flat into /setting/zvc/ and (unless
+          --skip-preload) add the ld.so.preload line. A legacy releases/ tree
+          is removed after the new files are verified. User state survives:
+          zvc.cfg, a7c_looks.bin (unless --replace-bundle) and a7c.disable.
 uninstall disable auto-start, remove the preload line, or purge /setting/zvc
           entirely (--purge [--dry-run]).
 verify    read /version.txt on the camera (optionally require a substring, --device
@@ -23,10 +22,10 @@ import sys
 
 from camera_install import (
     BUNDLE, CONFIG, CameraError, DEVICE_DIR, DISABLED, FILES, GUARD, LOCK, MANIFEST,
-    PRELOAD, PRELOAD_LINE, RELEASES, ROOT, SvcCamera, UnknownResult, Progress,
+    PRELOAD, PRELOAD_LINE, ROOT, SvcCamera, UnknownResult, Progress,
     add_transport_args, camera_for, check_space, cleanup, cli_errors, device_entries,
     device_path, installed_matches, log, maintenance_lock, md5, prune_after_install,
-    quote, read_payloads, release_of, remove_leftovers, remove_preload_entry,
+    quote, read_payloads, remove_leftovers, remove_preload_entry,
     result_banner, write_manifest,
 )
 
@@ -77,8 +76,7 @@ def install(camera, payloads, replace_bundle=False, skip_preload=False, progress
     clean_previous_backups()
     camera.shell(f"busybox mkdir -p {DEVICE_DIR}")
     with maintenance_lock(camera):
-        release = release_of(payloads)
-        paths = {name: device_path(name, release) for name in FILES}
+        paths = {name: device_path(name) for name in FILES}
         progress.step("读取相机现有文件（比对与回滚备份）",
                       hint=f"一次会话读取 {len(paths) + 3} 个文件，服务模式通常 10–30 s")
         snapshot = pull_snapshot(camera, [CONFIG, MANIFEST, PRELOAD, *paths.values()])
@@ -100,7 +98,7 @@ def install(camera, payloads, replace_bundle=False, skip_preload=False, progress
             return "unchanged"
         digests = install_locked(camera, payloads, replace_bundle, skip_preload, snapshot, progress)
         progress.step("写入安装清单并清理旧残留")
-        write_manifest(camera, release, digests)
+        write_manifest(camera, digests)
     progress.done()
     return "installed"
 
@@ -117,8 +115,7 @@ def install_locked(camera, payloads, replace_bundle, skip_preload, snapshot, pro
     verified in place.
     """
     progress = progress or Progress(DEFAULT_STEPS)
-    release = release_of(payloads)
-    paths = {name: device_path(name, release) for name in FILES}
+    paths = {name: device_path(name) for name in FILES}
     config = f"{DEVICE_DIR}/zvc.cfg"
 
     def stored(path):
@@ -190,7 +187,7 @@ def install_locked(camera, payloads, replace_bundle, skip_preload, snapshot, pro
         progress.step("上传临时文件到设备",
                       hint=f"{len(pending)} 个文件、共 {total_bytes} B；"
                            "USB 服务模式先整批上传到 /tmp，期间请勿拔线")
-        camera.shell(f"busybox mkdir -p {RELEASES}/{release}; busybox mkdir {stage}")
+        camera.shell(f"busybox mkdir {stage}")
         camera.write_stages(pending)
         camera.shell("sync")
         progress.step("校验旧文件并写入旁路标志")
@@ -298,8 +295,7 @@ def install_locked(camera, payloads, replace_bundle, skip_preload, snapshot, pro
             )
         try:
             camera.shell(
-                f"busybox rm -rf {stage}; busybox rm -f {preload_stage} {preload_stage}.old; "
-                f"busybox rmdir {quote(f'{RELEASES}/{release}')} 2>/dev/null; sync"
+                f"busybox rm -rf {stage}; busybox rm -f {preload_stage} {preload_stage}.old; sync"
             )
         except (CameraError, UnknownResult):
             pass
@@ -315,7 +311,7 @@ def install_locked(camera, payloads, replace_bundle, skip_preload, snapshot, pro
     if was_disabled:
         log("原有的 a7c.disable 标志仍然存在，本次安装没有删除它。")
     try:
-        removed = prune_after_install(camera, release)
+        removed = prune_after_install(camera)
     except (CameraError, UnknownResult) as exc:
         print(f"Warning: 安装已完成，但清理旧残留失败（{exc}）", file=sys.stderr)
         removed = []
@@ -345,7 +341,7 @@ def disable(camera, remove_preload=False, purge=False, dry_run=False):
         if manifest is None:
             print("No usable install manifest; treating every entry under the device directory as residue.")
         else:
-            print(f"Manifest {manifest.get('schema')} generation {manifest.get('generation')}")
+            print(f"Manifest {manifest.get('schema')} created {manifest.get('created')}")
         for path in report["removed"]:
             print(f"{verb} {path}", flush=True)
         if report["preload"]:
@@ -507,7 +503,7 @@ def cmd_install(args):
         ))
     elif args.skip_preload:
         result_banner("写入完成（未启用开机自启动）", (
-            "release 已写入 /setting/zvc，但没有修改 /etc/ld.so.preload。",
+            "载荷已写入 /setting/zvc，但没有修改 /etc/ld.so.preload。",
             "下一步：运行 python tools/runtime.py activate --transport ... "
             "才会在本次开机生效。",
         ))
@@ -549,7 +545,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     subs = p.add_subparsers(dest="command", required=True)
 
-    sp = subs.add_parser("install", help="Write a verified release and the preload line")
+    sp = subs.add_parser("install", help="Write verified payloads and the preload line")
     add_transport_args(sp)
     sp.add_argument("--payload-dir", type=Path, default=ROOT / "prebuilt")
     sp.add_argument("--skip-preload", action="store_true",

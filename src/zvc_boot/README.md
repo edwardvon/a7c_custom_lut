@@ -12,10 +12,10 @@
 |---|---:|---|---|
 | `build/libzvc_preload.so` | 2852 B | `5b2e0824dc29183c89a9abf9f284f026` | 伪装 resolver，`DT_INIT=0x244` |
 | `build/zvc_boot.elf` | 17664 B | `4262d542c7265fd1dadf72c6015984e8` | 注入主体，`ZVC_HAVE_INJECT=1` |
-| `build/boot_manifest.json` | — | — | 门址、payload 大小/CRC、release id 与校验结果 |
+| `build/boot_manifest.json` | — | — | 门址、payload 大小/CRC 与校验结果 |
 
-发布目录固定为 `/setting/zvc/releases/<release>/`，`<release>` 是
-`sha256(KO ‖ MENU ‖ VIEW)[:24]`；payload 不齐时 `ZVC_PAYLOAD_READY=0`，release 退化为 `000000000000`。
+安装目录固定为 `/setting/zvc/`，模块、菜单与面板三个载荷都平铺在这里；
+payload 不齐时 `ZVC_PAYLOAD_READY=0`，启动器不进入注入流程。
 
 ## 实现路径
 
@@ -47,7 +47,7 @@ guard/log/disable 路径在 `boot_cfg.h` 编译期固定（`/setting/zvc/a7c_boo
 
 1. 读 guard（28 B，magic `ZVCG`+`RD01`，version=1，带 CRC32）。`pending_cnt >= 2` 或 `disabled`
    则跳过本次激活；未完成记录只用于熔断，不参与回滚（重启后补丁本就不存在）。
-2. 从 release 目录读 `zvc_fl4.ko`/`style_menu.bin`/`lut_view_v2.bin`，大小与 CRC 必须匹配；缺失时回退到扁平路径。
+2. 从 `/setting/zvc/` 读 `zvc_fl4.ko`/`style_menu.bin`/`lut_view.bin`，大小与 CRC 必须匹配。
 3. 找 `im.elf` 的 pid 与 `viewUnified2.so` 映射基址（`/proc/<pid>/maps`），校验 view 基址 = `0x16529000`。
 4. 首次截停：`SIGSTOP` 后轮询 `/proc/<pid>/task/*/status` 的 `State:T`，直到进程真正停住。只停一次，停住后不再改状态。
 5. 校验两批补丁窗口：
@@ -66,11 +66,16 @@ guard/log/disable 路径在 `boot_cfg.h` 编译期固定（`/setting/zvc/a7c_boo
   `fn_open_view = libObj + 0x140DDC`（置 Thumb 位），并把面板 cave 地址写进 ctx。
 - 菜单 cave：`0x9E217C`，usable `0x530`；面板 cave：`0x9E40A8`，usable 不小于 7216 B。
 - `feed_catalog()`：解析 `a7c_looks.bin`（`ZVLOOK01`）。头部 20 B（magic/version/count/entry size），
-  末尾 4 B CRC32，单条 2156 B。逐条校验 entry 尾部 CRC 后装 2048 B 包：
+  末尾 4 B CRC32。v1 单条 2156 B，装 2048 B 包；v2（version 2 / 2204 B）在尾部追加
+  48 B `base/Δ1/Δ2`，装 2096 B 包。逐条校验 entry 尾部 CRC 后装包：
   `slot_idx`=序号、`grid_enabled`=entry+100 的 bit0、`matrix`=entry+112（18 B）、
   `coef`=entry+132（16 B）、`gamma96`=entry+148（384 B）、`grid1620`=entry+532（1620 B）。
   通道顺序是 `MATCH(digest)` → `count` 封包 → 逐槽 `LOAD` → `COMMIT(digest)`；
-  任一步失败或槽数不足都 `ABORT`。
+  任一步失败或槽数不足都 `ABORT`。`digest` 不是末尾 CRC32（那是残差常数），
+  而是 `crc32(头 12 B + 每条 entry 尾 CRC 字)`，见 `looks_digest()` 与
+  `docs/archive/60-M8M10-热加载与刷新/26-LUT热加载-菜单刷新与结果弹层-方案与验收.md` §12。
+- v2 包 `COMMIT`（或 `MATCH`）成功后额外写 `MASK=0x2f`（四路 + 三组色度），这就是
+  跨重启的持久开关；`/setting/zvc/a7c.notri` 存在时只写 `0x0f`。v1 包不写，保持默认。
 - `feed_names()`：把每条 entry+32 的名字写进 LvState `+0x2F4` 起的 19×32 B 名字槽，
   从槽 1 开始，按整 UTF-8 字符截断到 31 B。
 

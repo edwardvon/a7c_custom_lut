@@ -16,6 +16,7 @@ import subprocess
 import sys
 import time
 import traceback
+import zlib
 from secrets import token_hex
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -25,15 +26,15 @@ LOCK = f"{DEVICE_DIR}/.maintenance-lock"
 PRELOAD_LINE = b"/setting/zvc/libzvc_preload.so"
 DISABLED = f"{DEVICE_DIR}/a7c.disable"
 BUNDLE = "a7c_looks.bin"
-# Release payloads, in the same order as PAYLOADS in src/zvc_boot/build_boot.py.
-# boot hashes their concatenation to pick ZVC_RELEASE_DIR.
+# Companion payloads boot loads and verifies (byte count + CRC32) on start.
 COMPANIONS = ("zvc_fl4.ko", "style_menu.bin", "lut_view.bin")
+# boot_manifest.json keys these payloads by role, not by file name.
+BOOT_KEYS = {"KO": "zvc_fl4.ko", "MENU": "style_menu.bin", "VIEW": "lut_view.bin"}
 FLAT = (BUNDLE, "zvc_boot.elf", "libzvc_preload.so")
 FILES = (*COMPANIONS, *FLAT)
-RELEASES = f"{DEVICE_DIR}/releases"
 CONFIG = f"{DEVICE_DIR}/zvc.cfg"
 MANIFEST = f"{DEVICE_DIR}/install.json"
-MANIFEST_SCHEMA = "zvc-install/1"
+MANIFEST_SCHEMA = "zvc-install/2"
 GUARD = f"{DEVICE_DIR}/a7c_boot.guard"
 GUARD_TMP = f"{DEVICE_DIR}/a7c_boot.guard.new"
 # Files a manual boot-loader run leaves outside /setting/zvc. /tmp is a
@@ -134,11 +135,6 @@ def md5(data):
     return hashlib.md5(data).hexdigest()
 
 
-def release_of(payloads):
-    """generation name: the same digest boot bakes into ZVC_RELEASE_DIR."""
-    return hashlib.sha256(b"".join(payloads[n] for n in COMPANIONS)).hexdigest()[:24]
-
-
 def result_banner(title, lines):
     """Print an unmissable completion block: what happened and what to do next."""
     width = 64
@@ -165,9 +161,7 @@ def _progress(label, done, total, started):
     sys.stdout.flush()
 
 
-def device_path(name, release):
-    if name in COMPANIONS:
-        return f"{RELEASES}/{release}/{name}"
+def device_path(name):
     return f"{DEVICE_DIR}/{name}"
 
 
@@ -175,25 +169,30 @@ def read_payloads(directory, allow_boot_mismatch=False):
     manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
     entries = manifest["files"]
     if set(entries) != set(FILES):
-        raise ValueError("manifest must contain exactly the release files")
+        raise ValueError("manifest must contain exactly the install files")
     payloads = {}
     for name in FILES:
         data = (directory / name).read_bytes()
         actual = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
         if entries[name] != actual:
-            raise ValueError(f"payload SHA-256 or length mismatch: {name}")
+            hint = (
+                "; if you replaced prebuilt/a7c_looks.bin by hand, re-seal with "
+                "python tools/make_prebuilt.py --refresh"
+            ) if name == BUNDLE else ""
+            raise ValueError(f"payload SHA-256 or length mismatch: {name}{hint}")
         payloads[name] = data
-    if manifest["generation"] != release_of(payloads):
-        raise ValueError("manifest generation does not match the payloads")
-    marker = f"{RELEASES}/{manifest['generation']}/".encode()
-    if marker not in payloads["zvc_boot.elf"]:
-        message = ("zvc_boot.elf does not embed this generation; "
-                   "rebuild with tools/build_all.py")
-        if allow_boot_mismatch:
-            print(f"Warning: {message}. Continuing because the boot check was overridden.",
-                  file=sys.stderr)
-        else:
-            raise ValueError(message)
+    if allow_boot_mismatch:
+        return payloads
+    boot = json.loads((ROOT / "src" / "zvc_boot" / "build" / "boot_manifest.json")
+                      .read_text(encoding="utf-8"))
+    for key, name in BOOT_KEYS.items():
+        data = payloads[name]
+        recorded = boot.get("payloads", {}).get(key)
+        expected = {"bytes": len(data),
+                    "crc32": f"{zlib.crc32(data) & 0xFFFFFFFF:08x}"}
+        if recorded != expected:
+            raise ValueError(
+                f"zvc_boot.elf is stale for {name}; rebuild with tools/build_all.py")
     return payloads
 
 
@@ -341,14 +340,12 @@ def read_manifest(camera):
     return manifest if isinstance(manifest, dict) else None
 
 
-def write_manifest(camera, release, digests):
+def write_manifest(camera, digests):
     """Atomically publish the list of files this install left on the camera."""
     manifest = {
         "schema": MANIFEST_SCHEMA,
-        "generation": release,
         "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "device_dir": DEVICE_DIR,
-        "release_dir": f"{RELEASES}/{release}",
         "files": {path: {"md5": digest} for path, digest in sorted(digests.items())},
         "preload": {"path": PRELOAD, "line": PRELOAD_LINE.decode("ascii")},
     }
@@ -413,25 +410,21 @@ def remove_paths(camera, paths):
         raise CameraError(f"failed to remove {output.splitlines()[0].split(' ', 1)[-1]}")
 
 
-def prune_after_install(camera, release):
-    """Delete old generations and leftovers once the new install is verified.
+def prune_after_install(camera):
+    """Delete legacy release dirs and leftovers once the new install is verified.
 
     Only called after promotion, so a failed install never loses the previous
-    release. User state (zvc.cfg, a7c.disable, install.json, the look bundle)
-    and the live flat files survive; older release directories, backup/staging
+    files. User state (zvc.cfg, a7c.disable, install.json, the look bundle)
+    and the live flat files survive; the legacy releases/ tree, backup/staging
     leftovers and the boot fuse are removed.
     """
     keep = {posixpath.basename(p) for p in (CONFIG, DISABLED, MANIFEST, LOCK)}
-    keep |= set(FLAT)
-    keep.add(posixpath.basename(RELEASES))
+    keep |= set(FILES)
     stale = [
         f"{DEVICE_DIR}/{entry}"
         for entry in device_entries(camera) or ()
         if entry not in keep
     ]
-    for generation in list_dir(camera, RELEASES) or ():
-        if generation != release:
-            stale.append(f"{RELEASES}/{generation}")
     if stale:
         remove_paths(camera, stale)
         camera.shell("sync")
@@ -453,9 +446,8 @@ def remove_leftovers(camera):
 
 def installed_matches(camera, payloads, replace_bundle=False, skip_preload=False,
                       snapshot=None, entries=None):
-    """True when the manifest and the device already describe exactly this release."""
-    release = release_of(payloads)
-    paths = {name: device_path(name, release) for name in FILES}
+    """True when the manifest and the device already describe this install."""
+    paths = {name: device_path(name) for name in FILES}
     if snapshot is None:
         snapshot = camera.pull_files([MANIFEST, PRELOAD, *paths.values()])
     raw = snapshot.get(MANIFEST)
@@ -467,9 +459,7 @@ def installed_matches(camera, payloads, replace_bundle=False, skip_preload=False
         return False
     if not isinstance(manifest, dict) or manifest.get("schema") != MANIFEST_SCHEMA:
         return False
-    if manifest.get("generation") != release or manifest.get("device_dir") != DEVICE_DIR:
-        return False
-    if manifest.get("release_dir") != f"{RELEASES}/{release}":
+    if manifest.get("device_dir") != DEVICE_DIR:
         return False
     files = manifest.get("files")
     if not isinstance(files, dict) or set(files) != set(paths.values()):
@@ -478,11 +468,8 @@ def installed_matches(camera, payloads, replace_bundle=False, skip_preload=False
         entries = device_entries(camera)
     if entries is None:
         return False
-    allowed = set(FLAT) | {posixpath.basename(p) for p in (CONFIG, DISABLED, MANIFEST, LOCK, GUARD, GUARD_TMP)}
-    allowed.add(posixpath.basename(RELEASES))
+    allowed = set(FILES) | {posixpath.basename(p) for p in (CONFIG, DISABLED, MANIFEST, LOCK, GUARD, GUARD_TMP)}
     if any(e not in allowed and not e.startswith(("backup-", "stage-")) for e in entries):
-        return False
-    if list_dir(camera, RELEASES) != [release]:
         return False
     preload = snapshot.get(PRELOAD) or b""
     if not skip_preload and PRELOAD_LINE not in {line.strip() for line in preload.splitlines()}:

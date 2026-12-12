@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import shutil
+import struct
 import subprocess
 from pathlib import Path
 
@@ -32,6 +33,10 @@ KO = OUT / "zvc_fl4.ko"
 TOOL = OUT / "fl4_ctl.elf"
 LOADER = OUT / "load_looks.elf"
 HEADER = OUT / "fl4_sites.h"
+GRID_PERM_HEADER = OUT / "grid_perm.h"
+GRID_PERM_OFFSET = 0x927012
+GRID_PERM_COUNT = 405
+GRID_PERM_MD5 = "4e704a05a07e1e3d8458a2a8741991e1"
 IMG_VA_BASE = 0x635C6000
 VERMAGIC = "vermagic=3.0.27_nl-rt106+ SMP preempt mod_unload ARMv7 "
 ALLOWED_RELOCS = {2: "R_ARM_ABS32", 28: "R_ARM_CALL", 29: "R_ARM_JUMP24"}
@@ -83,6 +88,31 @@ def read_sites(image: bytes):
 def c_array(name: str, data: bytes) -> str:
     body = ", ".join(f"0x{b:02x}" for b in data)
     return f"static const uint8_t {name}[{len(data)}] = {{ {body} }};\n"
+
+
+def read_grid_perm(image: bytes):
+    """Read the 405x u16 logical->physical table at av-cam 0x927012.
+
+    The host packer stores logical node i at physical word perm[i]; the module
+    and firmware then read those words in physical order. Assert the window is
+    the verified A7C table and a true bijection before emitting it.
+    """
+    raw = image[GRID_PERM_OFFSET:GRID_PERM_OFFSET + GRID_PERM_COUNT * 2]
+    assert len(raw) == GRID_PERM_COUNT * 2, "grid permutation window truncated"
+    perm = list(struct.unpack(f"<{GRID_PERM_COUNT}H", raw))
+    assert max(perm) < GRID_PERM_COUNT, f"grid perm out of range: {max(perm)}"
+    assert sorted(perm) == list(range(GRID_PERM_COUNT)), "grid perm is not a bijection"
+    digest = hashlib.md5(raw).hexdigest()
+    assert digest == GRID_PERM_MD5, f"grid perm md5 {digest} != {GRID_PERM_MD5}"
+    return perm, digest
+
+
+def generate_grid_perm_header(perm):
+    body = ", ".join(str(v) for v in perm)
+    return ("#pragma once\n#include <stdint.h>\n\n"
+            "/* Generated from av-cam 0x927012 (405x u16 logical->physical); do not edit. */\n"
+            f"#define ZVC_GRID_PERM_COUNT {len(perm)}u\n"
+            f"static const uint16_t zvc_grid_perm[{len(perm)}] = {{ {body} }};\n")
 
 
 def generate_header(sites):
@@ -201,6 +231,8 @@ def main():
     sites = read_sites(image)
     header = generate_header(sites)
     HEADER.write_text(header, encoding="utf-8")
+    perm, perm_md5 = read_grid_perm(image)
+    GRID_PERM_HEADER.write_text(generate_grid_perm_header(perm), encoding="utf-8")
 
     for cmd in compile_commands(zig):
         print("+", " ".join(cmd))
@@ -236,7 +268,11 @@ def main():
         },
         "sites": [{"name": s["name"], "va": hex(s["va"]), "len": s["len"]}
                   for s in sites.values()],
+        "grid_permutation": {"offset": hex(GRID_PERM_OFFSET),
+                             "count": len(perm), "md5": perm_md5,
+                             "bijection": True},
         "assertions": ["ET_REL/EM_ARM/EABI5", "vermagic byte-identical to stock",
+                       "grid perm 0x927012: 405-entry bijection (module self-check)",
                        "this_module 0x13c, name@0x0c, init@0xbc, exit=0",
                        "relocs subset {ABS32,CALL,JUMP24}",
                        "undefined subset {printk,stop_machine,on_each_cpu,"

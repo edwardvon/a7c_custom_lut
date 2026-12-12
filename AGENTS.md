@@ -11,7 +11,7 @@
 1. **固件锁定 2.02**。`src/` 中的站点地址、SO 偏移、hook 签名只对该版本成立。任何"顺手升级/适配"都必须从对应的 `av-cam.bin` / `viewUnified2.so` 重新推导并逐字节校验，不得手抄或估算。
 2. **仓库不含固件**。构建输入（`av-cam.bin`、`viewUnified2.so`、`string_simplifiedchinese.uxc`）由开发者自备，放在项目根目录 `source/` 下（`.gitignore` 已忽略）。构建失败先确认这三个文件，而不是改代码绕过校验。
 3. **设备写入分级**：只读侦察 < 临时文件（`/tmp`） < 运行期内存补丁 < flash 写入（L4）。L4 之前必须备份 + 校验 + 唯一性核对 + 可执行回退；不可逆操作需人工明确批准。
-4. **不要由自动化执行 `busybox reboot`**：它会等待 `im.elf` 退出并导致设备卡死，只能拔电池。需要重启时由人工关机再开机。
+4. **重启用 `busybox reboot -f`**：普通 `busybox reboot` 会等待 `im.elf` 退出并导致卡死；`-f` 强制重启，不会等待进程退出。
 5. **文件传输完成判定**：文件名出现 → 短间隔后同名仍在 → 文件结构/尾标校验（如 JPEG `FFD9`）→ 能解码。**不要**用文件大小或 mtime 判断完成。
 6. **测试残留**：`/tmp` 是持久 vfat，写过的测试文件必须显式删除并用只读复读确认；"每个 boot 唯一"的标记只能放 tmpfs。
 7. **不要把蓝本（ZV-E10）数值当 A7C 结论**：算法可以复用，标定必须在本机重做；不同固件/机型间只共享格式，不共享常量。
@@ -29,7 +29,7 @@
 | `src/fl4_kmod/stub_fl4.c` | 站点旁路桩 | 站点原始字节的二次断言，漂移即编译失败 |
 | `src/fl4_kmod/build_fl4.py` | 生成 `fl4_sites.h` + `zvc_fl4.ko` | 站点表与 `av-cam.bin` 逐字节比对；唯一性检查 |
 | `src/fl4_kmod/build/fl4_sites.h` | 生成的站点常量 | 不要手改，由构建重写 |
-| `src/fl4_kmod/dyn_look.h` | 运行期 ABI | fd 码、`ZvcLookSlotPacket`、`ZvcLookAdjust`、`ZvcLiveSnapshot`、hook 计数 |
+| `src/fl4_kmod/dyn_look.h` | 运行期 ABI | fd 码、`ZvcLookSlotPacket`、`ZvcLookAdjust`、`ZvcLiveSnapshot` |
 | `src/fl4_kmod/fl4_ctl.c` | 设备侧控制 CLI | `sel N` / `stat` / `mask` / `adj` / `tone` / `load` / `apply` / `catalog` |
 | `src/fl4_kmod/load_looks.c` | 设备侧滤镜包加载器 | 解码 `ZVLOOK01` 并与 `catalog` 控制码交互 |
 | `src/style_menu/` | 原生菜单载荷 | 注入 `viewUnified2.so`；菜单文本 id 必须能在 `.uxc` 中解析，图标 id 必须存在于 SO |
@@ -38,20 +38,20 @@
 | `src/sites/av-cam-sites.tsv` | 站点表（VA/长度/原始字节/门禁签名） | 构建期唯一真源，boot 与模块共享 |
 | `src/zvc_cfg.h` | 微调持久化 ABI | magic `ZVCA`、268 B、19 槽、CRC32 |
 | `tools/look/look_schema.py` | `.zvelook`/`ZVLOOK01` 编解码与校验 | 所有配方字段的合法区间都在这里 |
-| `tools/camera_install.py` | 设备布局、三种传输、原子安装/清理 | `FILES`、`DEVICE_DIR`、`release_of()` 的定义处 |
-| `tools/persist.py` | 持久化流程：install / uninstall / verify / status | 修改 `/setting/zvc` 与 preload；用 `install.json`（`zvc-install/1`）做增量/回滚；`verify` 只读设备 `/version.txt`（可选 `--expect-version` 子串），`--device` 追加运行期检查 |
+| `tools/camera_install.py` | 设备布局、三种传输、原子安装/清理 | `FILES`、`DEVICE_DIR`、`device_path()` 的定义处（全部扁平写在 `/setting/zvc/`） |
+| `tools/persist.py` | 持久化流程：install / uninstall / verify / status | 修改 `/setting/zvc` 与 preload；用 `install.json`（`zvc-install/2`）做增量/回滚；`verify` 只读设备 `/version.txt`（可选 `--expect-version` 子串），`--device` 追加运行期检查 |
 | `tools/runtime.py` | 运行期流程：activate / recon / import | 不改持久化安装；默认 Wi-Fi，USB 走 `svc` 服务模式终端（`jiritsu` 仅供本地开发显式指定） |
-| `tools/setup.py` | 交互式一键向导 | 启动时先选择 USB（默认）/ Wi-Fi 通道，再只读扫描残留（版本/条目/releases/preload/模块/锁），然后执行持久化安装、运行期激活、体检或一键清理；默认载荷 `prebuilt/`，`--yes` 可无人值守 |
+| `tools/setup.py` | 交互式一键向导 | 启动时先选择 USB（默认）/ Wi-Fi 通道，再只读扫描残留（版本/条目/preload/模块/锁），然后执行持久化安装、运行期激活、体检或一键清理；默认载荷 `prebuilt/`，`--yes` 可无人值守 |
 | `tools/look/pack_bundle.py` | 1..18 个 `.zvelook` → `ZVLOOK01` | 输出 CRC32/MD5 |
-| `tools/make_prebuilt.py` | 把 `src/*/build/` 组装成 `prebuilt/` | 生成 `manifest.json` 与代际指纹；拒绝 boot 代际不一致的载荷 |
-| `tools/build_all.py` | 清空 `src/*/build/` 后全链重建并校验代际 | 发布前唯一推荐入口；`--prebuilt` 顺带刷新 `prebuilt/` |
+| `tools/make_prebuilt.py` | 把 `src/*/build/` 组装成 `prebuilt/` | 生成 `manifest.json`；用 boot 内嵌的 bytes+CRC 拒绝过期载荷；换包后用 `--refresh` 就地重封 manifest（不重建、不改载荷） |
+| `tools/build_all.py` | 清空 `src/*/build/` 后全链重建并校验 boot 门禁 | 发布前唯一推荐入口；`--prebuilt` 顺带刷新 `prebuilt/` |
 
 ## 3. 构建链
 
 ```bash
 pip install -r requirements.txt
 export ZVC_ZIG=/path/to/zig          # 或 ZVC_ARM_TOOLCHAIN=/path/to/arm-none-eabi
-python tools/build_all.py             # 清空 src/*/build，全链重建 + 代际一致性校验
+python tools/build_all.py             # 清空 src/*/build，全链重建 + boot 门禁校验
 python tools/build_all.py --prebuilt  # 校验通过后组装 prebuilt/ + manifest.json
 ```
 
@@ -66,11 +66,11 @@ python src/zvc_boot/build_boot.py     # → zvc_boot.elf（消费上面所有 ma
 python tools/make_prebuilt.py         # → prebuilt/ + manifest.json
 ```
 
-`make_prebuilt.py` 现在会校验 `boot_manifest.json` 的 `release` 与当前三个载荷的指纹；不一致说明 boot 是旧的，直接失败。
+`make_prebuilt.py` 会用 `boot_manifest.json` 里三个伴生载荷的 bytes+CRC 反查当前载荷；不一致说明 boot 是旧的，直接失败。
 
 顺序不能乱：`build_boot.py` 会把菜单/面板/模块的字节数与 CRC 烧进 `boot_cfg.h`，任何上游产物变化都必须重跑它。所有构建都会对固件做门禁校验，校验失败即中止。
 
-**代际指纹**：`release_of(payloads) = sha256(zvc_fl4.ko ‖ style_menu.bin ‖ lut_view.bin)[:24]`。指纹进入 `/setting/zvc/releases/<gen>/` 与 boot 的烧录常量，三者必须一致，否则启动守卫拒绝加载。
+**载荷门禁**：boot 把 `zvc_fl4.ko` / `style_menu.bin` / `lut_view.bin` 的字节数与 CRC32 烧进 `boot_cfg.h`，启动时逐个比对；任何一项不符就拒绝加载并回滚。所有载荷与启动器都平铺在 `/setting/zvc/`，没有代际子目录。
 
 ## 4. 运行期拓扑
 
@@ -82,14 +82,14 @@ python tools/make_prebuilt.py         # → prebuilt/ + manifest.json
 ├─ libzvc_preload.so  zvc_boot.elf
 ├─ a7c_looks.bin                       # ZVLOOK01 滤镜包（热导入替换的就是它）
 ├─ zvc.cfg                             # 微调持久化（268 B）
-├─ install.json                        # 安装清单 zvc-install/1
+├─ install.json                        # 安装清单 zvc-install/2
 ├─ a7c_boot.guard                      # 28 B 启动守卫记录
 ├─ a7c.disable                         # 存在即整体旁路
-└─ releases/<generation>/
-   ├─ zvc_fl4.ko  style_menu.bin  lut_view.bin
+├─ a7c.notri                           # 存在则 v2 包只开四路（不启用三组色度）
+├─ zvc_fl4.ko  style_menu.bin  lut_view.bin
 ```
 
-启动序列：`ld.so` 读 preload → `libzvc_preload.so` 在 `im.elf` 早期入口停住主进程 → 执行 `zvc_boot.elf` → 校验守卫/长度/CRC/站点 → `releases/<gen>/` 优先 → `insmod` 模块并注入菜单与面板 → 恢复进程。任一步失败：反向回滚已写项，保持冻结，不继续启动。成功一轮后清除守卫。
+启动序列：`ld.so` 读 preload → `libzvc_preload.so` 在 `im.elf` 早期入口停住主进程 → 执行 `zvc_boot.elf` → 校验守卫/长度/CRC/站点 → 读取 `/setting/zvc/` 下的模块/菜单/面板 → `insmod` 模块并注入菜单与面板 → 恢复进程。任一步失败：反向回滚已写项，保持冻结，不继续启动。成功一轮后清除守卫。
 
 **fd 控制通道**（`dyn_look.h`）：`0x7E57 SEL`、`0x7E58 MASK`、`0x7E59 STAT`、`0x7E5A ADJ`、`0x7E5B TONE`、`0x7E5C LOAD`、`0x7E5D APPLY`、`0x7E5E CATALOG`；catalog 控制码 `0x100 COMMIT` / `0x101 ABORT` / `0x102 MATCH`。
 
@@ -126,8 +126,8 @@ python tools/make_prebuilt.py         # → prebuilt/ + manifest.json
 
 ## 6. 常见修改路线
 
-- **新增一个配方字段**：`look_schema.py`（校验 + 规范化 + 指纹）→ 条目布局（偏移表与 2156 尺寸）→ `dyn_look.h`（槽包/快照）→ `module_fl4.c`（下发给管道）→ 面板与 `zvc.cfg`（持久化）→ `tools/test_zvc_cfg.py` / `test_install.py` → 重建全链（含 boot，因 CRC 变）。
-- **改面板 UI**：只动 `src/lut_view_v2/`，重建面板与 boot；`tools/persist.py install` 会因代际变化整体替换 release。
+- **新增一个配方字段**：`look_schema.py`（校验 + 规范化 + 指纹）→ 条目布局（偏移表与 2156 尺寸）→ `dyn_look.h`（槽包/快照）→ `module_fl4.c`（下发给管道）→ 面板与 `zvc.cfg`（持久化）→ `tools/test_look_v2.py` → 重建全链（含 boot，因 CRC 变）。
+- **改面板 UI**：只动 `src/lut_view_v2/`，重建面板与 boot；`tools/persist.py install` 会逐文件比对并替换 `/setting/zvc/` 下变化的载荷。
 - **开放更多槽位**：当前可见 18、动态 24、`zvc.cfg` 19（含关闭）。三处常量必须一起改，并检查面板布局与 `look_id` 表长度。
 - **提升配方精度**：离线拟合管线在 `training/`（`training/output/` 为本地产物，不跟踪）；改机内参数时不要假设 `405` 顺序、9/32 轴采样、`/256` 缩放、limited601 半格偏移等常量一定成立，必须用实拍复核。
 - **新增传输方式**：在 `camera_install.py` 的 `camera_for()` 与传输类里实现最小接口（`shell`/`digest`/`put`/`get`/`ls`），并让 `persist.py` 各子命令的 `--transport` 接受新值（`runtime.py import` 的传输另在 `hot_import.build_shell()`）。
@@ -135,10 +135,10 @@ python tools/make_prebuilt.py         # → prebuilt/ + manifest.json
 ## 7. 测试
 
 ```bash
-python -m unittest discover -s tools -p "test_*.py"   # 安装器/ABI/包格式（57 项）
+python -m unittest discover -s tools -p "test_*.py"   # 包格式/CRC/安装器静态检查（27 项）
 ```
 
-改 ABI 时优先跑 `tools/test_zvc_cfg.py`（静态断言对齐）与 `tools/test_install.py`（字节数/CRC/代际）；改站点时重建即会触发字节校验。
+改 ABI 时优先跑 `tools/test_look_v2.py`（包格式/CRC/字段对齐）；改站点时重建即会触发字节校验。
 
 ## 8. 已知陷阱
 
@@ -166,6 +166,5 @@ python -m unittest discover -s tools -p "test_*.py"   # 安装器/ABI/包格式�
 | 蓝本 | 上游 ZV-E10-Custom-LUT 工程；只复用算法与容器格式 |
 | 站点 | 需要在运行期改写的最小指令窗口（VA/长度/原始字节/签名） |
 | 门禁（gate） | 构建期/启动期对固件与产物字节的校验 |
-| 代际（generation） | release 目录名与 boot 常量共用的 24 位十六进制指纹 |
 | 槽（slot） | 一个滤镜配方的运行期编号，0 = 关闭，1..18 可见 |
 | anchor 网格 | 相机原生 405 节点色彩映射，标定时作为未知量估计 |

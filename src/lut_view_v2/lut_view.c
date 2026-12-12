@@ -14,6 +14,7 @@
 
 typedef int32_t i32;
 typedef uint32_t u32;
+typedef uint8_t u8;
 
 #define VU2             0x16529000u
 #define MENU_TABLE      (VU2 + 0xD0076Cu)          /* 组：+0 = 行数组 */
@@ -473,6 +474,258 @@ static int apply_slot(u32 sel, const ZvcLookAdjust *a)
         lv_sc3(158u, 0u, 0u, 0u); /* sched_yield */
     }
     return rc;
+}
+
+/* ================= 热加载：/setting/zvc/a7c_looks.bin → 模块 =================
+ * 菜单第三行确认时调用（boot 把本符号地址写进菜单 ctx）。流程与
+ * tools/load_looks.c 一致：整包 CRC → 逐条 CRC → STAGE/LOAD/COMMIT。
+ * 大对象全部放栈：blob 只映射 .lv_data，静态 .bss 跨次注入不清零。 */
+#define LV_RELOAD_PATH "/setting/zvc/a7c_looks.bin"
+#define LV_NOTRI_PATH  "/setting/zvc/a7c.notri"
+
+static __attribute__((noinline)) u32 lv_crc32(u32 c, const void *p, u32 n)
+{
+    const u8 *b = (const u8 *)p;
+    for (u32 i = 0; i < n; i++) {
+        c ^= b[i];
+        for (u32 k = 0; k < 8u; k++)
+            c = (c >> 1) ^ ((c & 1u) ? 0xEDB88320u : 0u);
+    }
+    return c;
+}
+
+static u32 lv_rd32(const u8 *p)
+{
+    return (u32)p[0] | (u32)p[1] << 8 | (u32)p[2] << 16 | (u32)p[3] << 24;
+}
+
+/* 0 = 读满；-2 = 提前 EOF（包被截断）；-6 = IO 错。 */
+static __attribute__((noinline)) int lv_read_exact(long fd, void *buf, u32 n)
+{
+    u32 done = 0;
+    while (done < n) {
+        long r = lv_sc3(3u, (u32)fd, (u32)buf + done, n - done);
+        if (r == -4) /* -EINTR */
+            continue;
+        if (r < 0)
+            return -6;
+        if (r == 0)
+            return -2;
+        done += (u32)r;
+    }
+    return 0;
+}
+
+/* 条目 name[64] → 槽名槽（31 B 上限，不切断 UTF-8 序列）。 */
+static void lv_copy_name(char *dst, const u8 *src)
+{
+    u32 n = 0;
+    while (n < 64u && src[n])
+        n++;
+    if (n > LV_NAME_SZ - 1u) {
+        n = LV_NAME_SZ - 1u;
+        while (n > 0u && (src[n] & 0xC0u) == 0x80u)
+            n--;
+    }
+    for (u32 i = 0; i < n; i++)
+        dst[i] = (char)src[i];
+    dst[n] = 0;
+}
+
+/* 返回码见 docs/archive/60-M8M10-热加载与刷新/26-LUT热加载-菜单刷新与结果弹层-方案与验收.md
+ * §6.4：0 成功 / 1 已是最新 / -1..-6 失败。 */
+u32 lv_reload_bundle(void)
+{
+    u8 hdr[96];
+    u8 mid[16];
+    u8 gap[2];
+    u8 tail[4];
+    char names[ZVC_VISIBLE_LOOKS][LV_NAME_SZ];
+    u32 ids[ZVC_VISIBLE_LOOKS];
+    ZvcLookSlotPacket24 pkt;
+    long fd;
+    u32 ver, cnt, esz, is_v2, bcrc, dcrc, digest;
+    int rc;
+
+    if (ensure_rw() < 0)
+        return (u32)-5;
+    fd = lv_sc3(5u, (u32)LV_RELOAD_PATH, 0u, 0u);
+    if (fd < 0)
+        return (u32)-1;
+
+    rc = lv_read_exact(fd, hdr, 20u);
+    if (rc)
+        goto out;
+    for (u32 i = 0; i < 8u; i++)
+        if (hdr[i] != (u8)"ZVLOOK01"[i]) {
+            rc = -2;
+            goto out;
+        }
+    ver = lv_rd32(hdr + 8);
+    cnt = lv_rd32(hdr + 12);
+    esz = lv_rd32(hdr + 16);
+    is_v2 = (ver == 2u && esz == 2204u) ? 1u : 0u;
+    if (!((ver == 1u && esz == 2156u) || is_v2) ||
+        cnt < 1u || cnt > ZVC_VISIBLE_LOOKS) {
+        rc = -2;
+        goto out;
+    }
+    bcrc = lv_crc32(0xFFFFFFFFu, hdr, 20u);
+    /* Catalog identity: header fields + each entry's stored CRC word. The
+     * trailing CRC32 alone is a constant (CRC residue), so it cannot tell two
+     * repacked look sets apart. Extra cost: 12 + 4*cnt bytes of CRC. */
+    dcrc = lv_crc32(0xFFFFFFFFu, hdr + 8u, 12u);
+    if (lv_sc3(4u, ZVC_FD_CATALOG, 0u, cnt) != 0) {
+        rc = -5;
+        goto out; /* STAGE 未建立，无需 ABORT */
+    }
+
+    for (u32 i = 0; i < cnt; i++) {
+        u32 ecrc = 0xFFFFFFFFu;
+
+        rc = lv_read_exact(fd, hdr, 96u); /* id32 + name64 */
+        if (rc)
+            goto abort;
+        ecrc = lv_crc32(ecrc, hdr, 96u);
+        bcrc = lv_crc32(bcrc, hdr, 96u);
+        lv_copy_name(names[i], hdr + 32);
+        ids[i] = lv_crc32(0xFFFFFFFFu, hdr, 32u) ^ 0xFFFFFFFFu;
+
+        rc = lv_read_exact(fd, mid, 16u); /* rev + flags + pad8 */
+        if (rc)
+            goto abort;
+        ecrc = lv_crc32(ecrc, mid, 16u);
+        bcrc = lv_crc32(bcrc, mid, 16u);
+        pkt.fixed.slot_idx = i;
+        pkt.fixed.grid_enabled = lv_rd32(mid + 4) & 1u;
+        pkt.fixed.pad0 = 0u;
+
+        rc = lv_read_exact(fd, pkt.fixed.matrix, 18u);
+        if (rc)
+            goto abort;
+        ecrc = lv_crc32(ecrc, pkt.fixed.matrix, 18u);
+        bcrc = lv_crc32(bcrc, pkt.fixed.matrix, 18u);
+
+        rc = lv_read_exact(fd, gap, 2u); /* 条目里 matrix/coef 之间 2 B 对齐空 */
+        if (rc)
+            goto abort;
+        ecrc = lv_crc32(ecrc, gap, 2u);
+        bcrc = lv_crc32(bcrc, gap, 2u);
+
+        rc = lv_read_exact(fd, pkt.fixed.coef, 16u);
+        if (rc)
+            goto abort;
+        ecrc = lv_crc32(ecrc, pkt.fixed.coef, 16u);
+        bcrc = lv_crc32(bcrc, pkt.fixed.coef, 16u);
+
+        rc = lv_read_exact(fd, pkt.fixed.gamma96, 384u);
+        if (rc)
+            goto abort;
+        ecrc = lv_crc32(ecrc, pkt.fixed.gamma96, 384u);
+        bcrc = lv_crc32(bcrc, pkt.fixed.gamma96, 384u);
+
+        rc = lv_read_exact(fd, pkt.fixed.grid1620, 1620u);
+        if (rc)
+            goto abort;
+        ecrc = lv_crc32(ecrc, pkt.fixed.grid1620, 1620u);
+        bcrc = lv_crc32(bcrc, pkt.fixed.grid1620, 1620u);
+
+        if (is_v2) {
+            rc = lv_read_exact(fd, pkt.coef24, 48u);
+            if (rc)
+                goto abort;
+            ecrc = lv_crc32(ecrc, pkt.coef24, 48u);
+            bcrc = lv_crc32(bcrc, pkt.coef24, 48u);
+        } else {
+            for (u32 j = 0; j < 24u; j++)
+                pkt.coef24[j] = 0;
+        }
+
+        rc = lv_read_exact(fd, tail, 4u);
+        if (rc)
+            goto abort;
+        if ((ecrc ^ 0xFFFFFFFFu) != lv_rd32(tail)) {
+            rc = -4;
+            goto abort;
+        }
+        bcrc = lv_crc32(bcrc, tail, 4u);
+        dcrc = lv_crc32(dcrc, tail, 4u);
+
+        if (lv_sc3(4u, ZVC_FD_LOAD, (u32)&pkt,
+                   is_v2 ? (u32)sizeof(ZvcLookSlotPacket24)
+                         : (u32)sizeof(ZvcLookSlotPacket)) != 0) {
+            rc = -5;
+            goto abort;
+        }
+    }
+
+    rc = lv_read_exact(fd, tail, 4u);
+    if (rc)
+        goto abort;
+    if ((bcrc ^ 0xFFFFFFFFu) != lv_rd32(tail)) {
+        rc = -3;
+        goto abort;
+    }
+    digest = dcrc ^ 0xFFFFFFFFu;
+    { /* 文件必须恰好在 tot 处结束 */
+        long r;
+        do {
+            r = lv_sc3(3u, (u32)fd, (u32)gap, 1u);
+        } while (r == -4);
+        if (r != 0) {
+            rc = -2;
+            goto abort;
+        }
+    }
+
+    if ((int)lv_sc3(4u, ZVC_FD_CATALOG, digest, ZVC_CATALOG_MATCH) == 0) {
+        lv_sc3(4u, ZVC_FD_CATALOG, 0u, ZVC_CATALOG_ABORT);
+        rc = 1; /* 内容一致：不重复提交，但仍同步 mask/apply/UI */
+    } else if (lv_sc3(4u, ZVC_FD_CATALOG, digest, ZVC_CATALOG_COMMIT) != 0) {
+        rc = -5;
+        goto abort;
+    } else {
+        rc = 0;
+    }
+
+    u32 mask = 0x0Fu;
+    if (is_v2) {
+        long nf = lv_sc3(5u, (u32)LV_NOTRI_PATH, 0u, 0u);
+        if (nf < 0) {
+            mask |= ZVC_MASK_TRIGROUP;
+        } else {
+            lv_sc3(6u, (u32)nf, 0u, 0u);
+        }
+    }
+    lv_sc3(4u, ZVC_FD_MASK, 0u, mask);
+
+    if (g_lv.saved_sel > cnt)
+        g_lv.saved_sel = cnt;
+    g_lv.preview_sel = g_lv.saved_sel;
+    if (apply_slot(g_lv.saved_sel, &g_lv.adjust[g_lv.saved_sel]) < 0)
+        rc = -5;
+
+    g_lv.num_slots = cnt + 1u;
+    for (u32 i = 0; i < cnt; i++) {
+        for (u32 j = 0; j < LV_NAME_SZ; j++)
+            g_lv.names[i + 1u][j] = names[i][j];
+        g_lv.look_id[i + 1u] = ids[i];
+    }
+    g_lv.look_id[0] = 0u;
+    for (u32 i = cnt + 1u; i < NUM_SLOTS; i++) {
+        g_lv.names[i][0] = 0;
+        g_lv.look_id[i] = 0u;
+    }
+    if (g_lv.focus_row >= g_lv.num_slots)
+        g_lv.focus_row = 0u;
+    lv_sc3(6u, (u32)fd, 0u, 0u);
+    return (u32)rc;
+
+abort:
+    lv_sc3(4u, ZVC_FD_CATALOG, 0u, ZVC_CATALOG_ABORT);
+out:
+    lv_sc3(6u, (u32)fd, 0u, 0u);
+    return (u32)rc;
 }
 
 /* E01/E02 持久化若在 UI 线程内做 /setting（vfat,sync）文件 I/O 会死机

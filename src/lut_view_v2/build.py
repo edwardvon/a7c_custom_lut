@@ -78,7 +78,7 @@ def resume_va(s: dict) -> int:
 FW = ROOT / "source" / "viewUnified2.so"
 
 REQUIRED_SYMS = ({"g_lv", "g_dbg", "lv_on_action", "lv_on_exit", "lv_on_cursor",
-                  "lv_on_render", "lv_patch_rows"}
+                  "lv_on_render", "lv_patch_rows", "lv_reload_bundle"}
                  | {s["sym"] for s in SITES})
 
 

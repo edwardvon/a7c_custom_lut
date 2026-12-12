@@ -32,7 +32,8 @@ from camera_install import (
 
 ROOT = Path(__file__).resolve().parent.parent
 MAGIC = b"ZVLOOK01"
-ENTRY_SIZE = 2156
+# version -> 条目尺寸：v1 为 2156 B，v2 在尾部追加 24 项 coef24（2204 B）
+ENTRY_SIZES = {1: 2156, 2: 2204}
 MAX_LOOKS = 18
 REMOTE_BUNDLE = "/tmp/zvc_import.bin"
 REMOTE_LOADER = "/tmp/zvc_import_load_looks"
@@ -49,13 +50,14 @@ def check_bundle(data):
     if data[:8] != MAGIC:
         raise HotImportError("bad magic: expected ZVLOOK01")
     version, count, entry_size = struct.unpack_from("<III", data, 8)
-    if version != 1:
+    if version not in ENTRY_SIZES:
         raise HotImportError(f"unsupported bundle version {version}")
+    if entry_size != ENTRY_SIZES[version]:
+        raise HotImportError(
+            f"entry size {entry_size} != {ENTRY_SIZES[version]} for version {version}")
     if not 1 <= count <= MAX_LOOKS:
         raise HotImportError(f"look count {count} outside 1..{MAX_LOOKS}")
-    if entry_size != ENTRY_SIZE:
-        raise HotImportError(f"entry size {entry_size} != {ENTRY_SIZE}")
-    expected = 20 + count * ENTRY_SIZE + 4
+    expected = 20 + count * entry_size + 4
     if len(data) != expected:
         raise HotImportError(f"bundle is {len(data)} bytes, expected {expected}")
     digest, = struct.unpack_from("<I", data, len(data) - 4)

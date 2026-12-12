@@ -2,8 +2,8 @@
  *
  * Every hook replays the instructions it displaced, then either returns to the
  * stock continuation or tail-jumps to the stock target. Each hook samples the
- * published snapshot and bumps its hit counter; COORD, GRID, PREVIEW_GAMMA and
- * PHOTO_GAMMA apply the selected recipe when sel != 0 and the mask bit is set.
+ * published snapshot; COORD, GRID, PREVIEW_GAMMA and PHOTO_GAMMA apply the
+ * selected recipe when sel != 0 and the mask bit is set.
  *
  * M9.6 (runtime evidence 2026-12-01): the curve handed to the gamma hook is a
  * 10-bit table (native[0..3] = 15,30,47,63; native[95] = 1023), not the 16-bit
@@ -104,18 +104,6 @@ static int known_segments(const uint32_t *segment)
     return 1;
 }
 
-/* Remember the first segment seen per path so `CATALOG 0x104` can prove which
- * axis the caller actually handed us. */
-static void note_segment(unsigned int which, const uint32_t *segment)
-{
-    uint32_t bit = 1u << which;
-    if (zvc_gamma_seg_seen & bit)
-        return;
-    for (unsigned int i = 0; i < 9; i++)
-        zvc_gamma_seg[which][i] = segment[i];
-    zvc_gamma_seg_seen |= bit;
-}
-
 static int build_gamma_axis(const uint32_t *segment, uint16_t x[96])
 {
     static const uint8_t order[9] = { 0, 1, 3, 2, 5, 4, 7, 6, 8 };
@@ -211,6 +199,40 @@ void zvc_compose_gamma10(const ZvcLiveSnapshot *live, uint32_t *out)
     }
 }
 
+/* P3 three-group templates (device domain). Δx = native(state) - reference_t;
+ * calibrated under tungsten / shade in tools/look/a7c_calibration.json. */
+static const int16_t a7c_delta1[8] = { 12, -12, 20, 2, -5, 12, -7, 4 };
+static const int16_t a7c_delta2[8] = { -21, 37, -66, 41, -3, -13, 19, 3 };
+
+/* A template must beat the reference by this much (L1, summed over 8 coefs)
+ * before it is selected, so small ISO/scene drift at the reference state does
+ * not flip a Δ on. */
+#define ZVC_TRIGROUP_MARGIN 16
+
+/* Nearest calibrated Δ to the live native vector, or NULL for the reference.
+ * b3+0x36 already holds this frame's committed state coefs at the hook. */
+static const int16_t *a7c_pick_delta(uint32_t b3)
+{
+    int d0 = 0, d1 = 0, d2 = 0;
+
+    for (unsigned int i = 0; i < 8; i++) {
+        int drift = (int)(int16_t)*(volatile uint16_t *)
+                        (uintptr_t)(b3 + 0x36 + 2u * i) -
+                    (int)zvc_a7c_reference_t[i];
+        int a = drift < 0 ? -drift : drift;
+        int b = drift - (int)a7c_delta1[i];
+        int c = drift - (int)a7c_delta2[i];
+        d0 += a;
+        d1 += b < 0 ? -b : b;
+        d2 += c < 0 ? -c : c;
+    }
+    if (d1 + ZVC_TRIGROUP_MARGIN < d0 && d1 <= d2)
+        return a7c_delta1;
+    if (d2 + ZVC_TRIGROUP_MARGIN < d0 && d2 < d1)
+        return a7c_delta2;
+    return 0;
+}
+
 /* Matrix (mask&1) and coef (mask&2), using the A7C context graph:
  * b3 = *(B+0xc) holds the 9x3 matrix at +0x50 (row-major) and the chroma
  * coefs at +0x36; the transposed copy lives at *(*(B))+0xae and the mirror
@@ -218,7 +240,6 @@ void zvc_compose_gamma10(const ZvcLiveSnapshot *live, uint32_t *out)
 void stub_coord_c(uint32_t C, uint32_t B)
 {
     ZvcCoordSnapshot live;
-    zvc_hits[ZVC_COORD]++;
     if (!B || !zvc_read_coord(&live))
         return;
 
@@ -233,10 +254,8 @@ void stub_coord_c(uint32_t C, uint32_t B)
         for (unsigned int i = 0; i < 8; i++) {
             uint16_t v = *(volatile uint16_t *)(uintptr_t)(b3 + 0x36 + 2u * i);
             native_coef_ref[i] = v;
-            zvc_probe_coef[i] = v;
         }
         native_coef_ref_valid = 1;
-        zvc_probe_count++;
         return;
     }
 
@@ -255,18 +274,34 @@ void stub_coord_c(uint32_t C, uint32_t B)
     if (live.mask & 2u) {
         uint32_t S = C ? *(volatile uint32_t *)(uintptr_t)C : 0;
         if (S && ld8(S + 0x4e) == 0 && ld8(S + 0xc4) == 0) {
-            int16_t adaptive[8];
+            int16_t stateful[8];
             const int16_t *out = live.coef;
-            if ((live.mask & ZVC_MASK_ADAPTIVE) && native_coef_ref_valid) {
+            if (live.coef_mode == ZVC_COEF_MODE_TRIGROUP) {
+                /* P3: pick the calibrated Δ whose template is closest to this
+                 * frame's native coefs. The reference state (drift 0) wins by
+                 * default, so base+d_ref stays bit-identical to v1. */
+                const int16_t *delta = a7c_pick_delta(b3);
+                if (delta) {
+                    for (int i = 0; i < 8; i++) {
+                        int v = (int)live.coef[i] + (int)delta[i];
+                        int low = (i < 4) ? -256 : 0;
+                        stateful[i] = (int16_t)(v < low ? low
+                                                        : (v > 255 ? 255 : v));
+                    }
+                    out = stateful;
+                }
+            } else if (live.coef_mode == ZVC_COEF_MODE_ADAPTIVE &&
+                       native_coef_ref_valid) {
                 for (int i = 0; i < 8; i++) {
                     int native = (int)(int16_t)*(volatile uint16_t *)
                         (uintptr_t)(b3 + 0x36 + 2u * (unsigned int)i);
                     int v = (int)live.coef[i] + native -
                             (int)(int16_t)native_coef_ref[i];
-                    adaptive[i] = (int16_t)(v < -255 ? -255 : (v > 255 ? 255 : v));
+                    stateful[i] = (int16_t)(v < -255 ? -255 : (v > 255 ? 255 : v));
                 }
-                out = adaptive;
-            } else if ((live.mask & ZVC_MASK_ADAPTIVE) && !native_coef_ref_valid) {
+                out = stateful;
+            } else if (live.coef_mode == ZVC_COEF_MODE_ADAPTIVE &&
+                       !native_coef_ref_valid) {
                 /* No sel==0 frame since boot: anchor at the first active frame. */
                 for (int i = 0; i < 8; i++)
                     native_coef_ref[i] = *(volatile uint16_t *)
@@ -304,29 +339,79 @@ __attribute__((naked, noinline)) void stub_entry(void)
 /* Photo submit runs on the capture path; the consumer copies the curve before
  * returning, so one module-static staging buffer is enough. */
 static uint32_t photo_curve[96];
+static uint32_t photo_warp[96];
+
+/* Below base ISO the camera keeps the exposure pull inside the native tone
+ * curve, and the still path consumes that curve directly (live view applies
+ * its gain elsewhere, which is why only stills drift with ISO).  Replacing the
+ * curve with the look drops the pull, so re-anchor the look on the camera's own
+ * table: q = stock^-1(native(x)), out = look(q).  At the ISO-100 reference the
+ * native table equals stock_gamma10 point by point (09 §6), so q == i and the
+ * output is bit-identical to the un-warped curve. */
+static int warp_to_native(uint32_t out[96], const uint32_t look[96],
+                          const uint32_t native[96])
+{
+    int changed = 0;
+    uint32_t prev = 0;
+    unsigned int j = 0;
+
+    for (unsigned int i = 0; i < 96u; i++) {
+        uint32_t y = native[i] > 1023u ? 1023u : native[i];
+        uint32_t q; /* 1/16 sample position on the stock curve */
+
+        if (y <= stock_gamma10[0]) {
+            q = 0;
+        } else if (y >= stock_gamma10[95]) {
+            q = 95u << 4;
+        } else {
+            while (j + 1u < 96u && stock_gamma10[j + 1u] < y)
+                j++;
+            uint32_t y0 = stock_gamma10[j], y1 = stock_gamma10[j + 1u];
+            if (y <= y0) {
+                q = j << 4;
+            } else if (y >= y1) {
+                q = (j + 1u) << 4;
+            } else {
+                uint32_t dy = y1 - y0;
+                q = (j << 4) + udiv32((y - y0) * 16u + (dy >> 1), dy);
+            }
+        }
+        if (q != (i << 4))
+            changed = 1;
+
+        unsigned int i0 = q >> 4, f = q & 15u;
+        uint32_t lo = look[i0];
+        uint32_t hi = look[i0 < 95u ? i0 + 1u : i0];
+        uint32_t v = lo + (((hi - lo) * f + 8u) >> 4);
+
+        if (v < prev)
+            v = prev;
+        if (v > 1023u)
+            v = 1023u;
+        out[i] = v;
+        prev = v;
+    }
+    return changed;
+}
 
 const uint32_t *photo_gamma_curve(const uint32_t *native, const uint32_t *segment)
 {
     ZvcGammaSnapshot live;
-    zvc_hits[ZVC_PHOTO_GAMMA]++;
     if (!native || !zvc_read_gamma(&live) || !live.sel ||
         !(live.mask & 4u))
         return native;
     if (known_segments(segment)) {
-        zvc_gamma_stat[0]++;
-        note_segment(0, segment);
         for (unsigned int i = 0; i < 96; i++)
             photo_curve[i] = live.gamma[i];
-        return photo_curve;
+    } else {
+        if (!resample_gamma(photo_curve, live.gamma, segment)) {
+            /* Invalid axis metadata: keep the native curve, as the reference does. */
+            return native;
+        }
     }
-    note_segment(0, segment);
-    if (resample_gamma(photo_curve, live.gamma, segment)) {
-        zvc_gamma_stat[1]++;
+    if (!warp_to_native(photo_warp, photo_curve, native))
         return photo_curve;
-    }
-    zvc_gamma_stat[2]++;
-    /* Invalid axis metadata: keep the native curve, as the reference does. */
-    return native;
+    return photo_warp;
 }
 
 /* Replay the stock prologue, then swap r6 (ordinates) for the composed curve
@@ -378,7 +463,6 @@ void grid_adapter_entry(uint8_t *dest, const uint8_t *compact)
 
     ZvcGridSnapshot live;
     int ok = zvc_read_grid(&live);
-    zvc_hits[ZVC_GRID]++;
 
     volatile uint8_t *d = dest;
     for (unsigned int i = 0; i < 18; i++)
@@ -400,7 +484,6 @@ void grid_adapter_entry(uint8_t *dest, const uint8_t *compact)
 void preview_gamma_copy(uint32_t *dest, const uint32_t *native)
 {
     ZvcGammaSnapshot live;
-    zvc_hits[ZVC_PREVIEW_GAMMA]++;
     if (!dest || !native)
         return;
 
@@ -409,18 +492,12 @@ void preview_gamma_copy(uint32_t *dest, const uint32_t *native)
          * its 9-segment axis right after it (verified at 0x63e2f25e). */
         const uint32_t *segment = native + 96;
         if (known_segments(segment)) {
-            zvc_gamma_stat[3]++;
-            note_segment(1, segment);
             for (unsigned int i = 0; i < 96; i++)
                 dest[i] = live.gamma[i];
             return;
         }
-        note_segment(1, segment);
-        if (resample_gamma(dest, live.gamma, segment)) {
-            zvc_gamma_stat[4]++;
+        if (resample_gamma(dest, live.gamma, segment))
             return;
-        }
-        zvc_gamma_stat[5]++;
     }
     volatile uint32_t *d = dest;
     for (unsigned int i = 0; i < 96; i++)

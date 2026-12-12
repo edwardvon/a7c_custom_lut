@@ -19,7 +19,10 @@
  */
 #include <stdint.h>
 #include "build/fl4_sites.h"
+#include "build/grid_perm.h"
 #include "dyn_look.h"
+
+_Static_assert(ZVC_GRID_PERM_COUNT == 405u, "grid permutation must cover 405 nodes");
 
 extern int printk(const char *fmt, ...);
 extern int stop_machine(int (*fn)(void *), void *data, const void *cpus);
@@ -32,13 +35,7 @@ extern unsigned long kallsyms_lookup_name(const char *name);
 volatile ZvcLiveSnapshot snapshots[2];
 volatile uint32_t generation;
 volatile uint32_t zvc_photo_gamma_active;
-volatile uint32_t zvc_probe_count;
-volatile uint16_t zvc_probe_coef[8];
-volatile uint32_t zvc_gamma_stat[6];
-volatile uint32_t zvc_gamma_seg[2][9];
-volatile uint32_t zvc_gamma_seg_seen;
 static volatile uint32_t load_busy;
-volatile uint32_t zvc_hits[ZVC_HOOK_COUNT];
 static ZvcLookAdjust adjust = { 0, 0, 0, 0, 0, 10 };
 static uint32_t *syscall_table;
 static uint32_t orig_write;
@@ -49,7 +46,16 @@ static unsigned long (*fn_copy_from_user)(void *, const void *, unsigned long);
  * with CATALOG(digest, COMMIT). Counts are zero until the first commit, so
  * every code path above stays pass-through on a cold boot. */
 static ZvcLookSlotPacket catalog[MAX_DYN_LOOKS];
+/* v2 LOAD payloads also carry base/Δ1/Δ2; stored per slot for P3 to consume.
+ * A v1 LOAD leaves these zeroed, so the 8-item runtime is unchanged. */
+static int16_t catalog_coef24[MAX_DYN_LOOKS][24];
+static uint8_t catalog_v2[MAX_DYN_LOOKS];
 static uint32_t catalog_count, catalog_digest, staging_count, staging_slots;
+/* Hot reload: LOAD writes a per-slot shadow, COMMIT copies it into the live
+ * catalog. Staging never touches live state, so a failed batch cannot leave a
+ * half-written slot behind. */
+static ZvcLookSlotPacket24 stage_pkt[MAX_DYN_LOOKS];
+static uint8_t stage_v2[MAX_DYN_LOOKS];
 
 /* M6.6 strength-scaled grids. A rendering task may keep the descriptor pointer
  * alive after the next APPLY, so each (look, strength) pair owns its own bank
@@ -67,9 +73,9 @@ static inline int scale_s7(int v, int s_q10)
     return (res < -64) ? -64 : ((res > 63) ? 63 : res);
 }
 
-static void scale_grid(uint32_t *dest, const uint32_t *src, int s_q10)
+static void scale_grid_n(uint32_t *dest, const uint32_t *src, int n, int s_q10)
 {
-    for (int i = 0; i < 405; i++) {
+    for (int i = 0; i < n; i++) {
         uint32_t w = src[i];
         int a = (int)((w >> 16) & 0x7Fu); if (a >= 64) a -= 128;
         int b = (int)((w >> 8)  & 0x7Fu); if (b >= 64) b -= 128;
@@ -81,6 +87,50 @@ static void scale_grid(uint32_t *dest, const uint32_t *src, int s_q10)
                          (((uint32_t)(bs & 0x7Fu)) << 8)  |
                           ((uint32_t)(cs & 0x7Fu));
     }
+}
+
+static void scale_grid(uint32_t *dest, const uint32_t *src, int s_q10)
+{
+    scale_grid_n(dest, src, 405, s_q10);
+}
+
+/* Packing-order self-check for grid1620. The host packer stores logical node i
+ * at physical word zvc_grid_perm[i] (av-cam 0x927012); this module and the
+ * firmware then consume those words in physical order, so scale_grid() must
+ * stay index-preserving. Verify the embedded table is a true bijection of
+ * 0..404 and that the full-strength path is a verbatim copy, before touching
+ * any site: a truncated or corrupt table breaks the logical->physical
+ * contract and the module must refuse to load. */
+static int grid_perm_selfcheck(void)
+{
+    uint32_t seen[13]; /* 13 * 32 = 416 bits >= 405 */
+
+    for (unsigned int i = 0; i < 13; i++)
+        seen[i] = 0;
+
+    for (unsigned int i = 0; i < ZVC_GRID_PERM_COUNT; i++) {
+        uint16_t p = zvc_grid_perm[i];
+        if (p >= ZVC_GRID_PERM_COUNT)
+            return -1;
+        if (seen[p >> 5] & (1u << (p & 31u)))
+            return -2;
+        seen[p >> 5] |= 1u << (p & 31u);
+    }
+    /* scale_s7(v, 1024) is the identity, so scale_grid() at full strength must
+     * reproduce the physical words verbatim (no reordering, no re-quantizing). */
+    {
+        /* 每分量按 (v & 0x7f) 打包，-64 就是 0x40；探针值必须是规范编码，
+         * 否则 & 0x7f 后重新编码必然与原值不等（0x4040C0 的 0xC0 会变成
+         * 0x40），自检会误报。 */
+        static const uint32_t probe[4] = { 0x3F3F3Fu, 0x404040u,
+                                           0x01017Fu, 0x3F0000u };
+        uint32_t got[4];
+        scale_grid_n(got, probe, 4, 1024);
+        for (unsigned int i = 0; i < 4; i++)
+            if (got[i] != probe[i])
+                return -3;
+    }
+    return 0;
 }
 
 /* Strength-blended 3x3 matrix and chroma coefs. A missing look degrades to the
@@ -317,10 +367,13 @@ int zvc_read_coord(ZvcCoordSnapshot *snapshot)
         snapshot->generation = observed;
         snapshot->sel = src->sel;
         snapshot->mask = src->mask;
+        snapshot->coef_mode = src->coef_mode;
         for (unsigned int i = 0; i < 9; i++)
             snapshot->matrix[i] = src->matrix[i];
         for (unsigned int i = 0; i < 8; i++)
             snapshot->coef[i] = src->coef[i];
+        for (unsigned int i = 0; i < 24; i++)
+            snapshot->coef24[i] = src->coef24[i];
         data_barrier();
         if (observed == generation)
             return 1;
@@ -363,15 +416,6 @@ int zvc_read_grid(ZvcGridSnapshot *snapshot)
     return 0;
 }
 
-/* M5.7 probe: every hook reads the current snapshot and bumps its counter.
- * The snapshot content is not consumed yet, so the stock path is untouched. */
-void zvc_note_hook(unsigned int idx)
-{
-    ZvcLiveSnapshot live;
-    zvc_read_snapshot(&live);
-    zvc_hits[idx]++;
-}
-
 static void publish(uint32_t sel, uint32_t mask)
 {
     uint32_t next = generation + 1u;
@@ -396,6 +440,23 @@ static void publish(uint32_t sel, uint32_t mask)
     out->pad = 0;
 
     build_color(out, look, blend, adjust.saturation);
+
+    /* P3: publish the state templates alongside the blended base coef. The
+     * hook picks the final 8 coefs; publish never adds a Δ itself, so the
+     * reference state stays bit-identical to v1. */
+    out->coef_mode = ZVC_COEF_MODE_NONE;
+    for (unsigned int i = 0; i < 24; i++)
+        out->coef24[i] = 0;
+    if (look) {
+        unsigned int idx = sel - 1u;
+        if (mask & ZVC_MASK_TRIGROUP)
+            out->coef_mode = catalog_v2[idx] ? ZVC_COEF_MODE_TRIGROUP
+                                             : ZVC_COEF_MODE_NONE;
+        else if (mask & ZVC_MASK_ADAPTIVE)
+            out->coef_mode = ZVC_COEF_MODE_ADAPTIVE;
+        for (unsigned int i = 0; i < 24; i++)
+            out->coef24[i] = catalog_coef24[idx][i];
+    }
 
     if (look) {
         if (look->grid_enabled) {
@@ -432,76 +493,71 @@ static void publish(uint32_t sel, uint32_t mask)
  * buffer comes from privileged userland, so copy it in before validating. */
 static long stage_look(const void *buf, unsigned long count)
 {
-    static ZvcLookSlotPacket packet;
-    if (!staging_count || !buf || count != sizeof(packet))
+    static ZvcLookSlotPacket24 packet;
+    if (!staging_count || !buf)
         return -22;
     if (!fn_copy_from_user)
         return -38;
-    if ((uintptr_t)buf > UINTPTR_MAX - sizeof(packet) ||
-        fn_copy_from_user(&packet, buf, sizeof(packet)))
+    const int v2 = count == sizeof(ZvcLookSlotPacket24);
+    if (!v2 && count != sizeof(ZvcLookSlotPacket))
+        return -22;
+    if ((uintptr_t)buf > UINTPTR_MAX - count ||
+        fn_copy_from_user(&packet, buf, count))
         return -14;
+    if (!v2)
+        for (unsigned int i = 0; i < 24; i++)
+            packet.coef24[i] = 0;
 
-    uint32_t slot = packet.slot_idx;
-    if (slot >= staging_count || packet.grid_enabled > 1 || packet.pad0)
+    ZvcLookSlotPacket *fixed = &packet.fixed;
+    uint32_t slot = fixed->slot_idx;
+    if (slot >= staging_count || fixed->grid_enabled > 1 || fixed->pad0)
         return -22;
     for (unsigned int i = 0; i < 9; i++)
-        if (packet.matrix[i] < -4096 || packet.matrix[i] > 4096)
+        if (fixed->matrix[i] < -4096 || fixed->matrix[i] > 4096)
             return -22;
-    for (unsigned int i = 0; i < 8; i++)
-        if (packet.coef[i] < (i < 4 ? -256 : 0) || packet.coef[i] > 255)
+    if (v2) {
+        if (!zvc_coef24_valid(packet.coef24))
             return -22;
+        /* The v2 entry zeroes the v1 coef field; rebuild the reference-state
+         * device coef from the stored base plus the calibrated D_ref. Reject
+         * anything that would leave the device domain. */
+        for (unsigned int i = 0; i < 8; i++) {
+            int v = (int)packet.coef24[i] + (int)zvc_a7c_d_ref[i];
+            int low = (i < 4) ? -256 : 0;
+            if (v < low || v > 255)
+                return -22;
+            fixed->coef[i] = (int16_t)v;
+        }
+    } else {
+        for (unsigned int i = 0; i < 8; i++)
+            if (fixed->coef[i] < (i < 4 ? -256 : 0) || fixed->coef[i] > 255)
+                return -22;
+    }
     for (unsigned int i = 0; i < 96; i++)
-        if (packet.gamma96[i] > 1023 ||
-            (i && packet.gamma96[i] < packet.gamma96[i - 1]))
+        if (fixed->gamma96[i] > 1023 ||
+            (i && fixed->gamma96[i] < fixed->gamma96[i - 1]))
             return -22;
     for (unsigned int i = 0; i < 405; i++)
-        packet.grid1620[i] &= 0x007F7F7Fu;
+        fixed->grid1620[i] &= 0x007F7F7Fu;
     /* Byte-wise volatile copy: the struct assignment can be lowered to an
      * external memcpy, which a module cannot resolve. */
-    volatile uint8_t *dst = (volatile uint8_t *)&catalog[slot];
-    const uint8_t *src = (const uint8_t *)&packet;
-    for (unsigned int i = 0; i < sizeof(packet); i++)
+    volatile uint8_t *dst = (volatile uint8_t *)&stage_pkt[slot].fixed;
+    const uint8_t *src = (const uint8_t *)fixed;
+    for (unsigned int i = 0; i < sizeof(ZvcLookSlotPacket); i++)
         dst[i] = src[i];
+    for (unsigned int i = 0; i < 24; i++)
+        stage_pkt[slot].coef24[i] = packet.coef24[i];
+    stage_v2[slot] = (uint8_t)v2;
     staging_slots |= 1u << slot;
     return 0;
 }
 
 static long catalog_control(unsigned long command, uint32_t digest)
 {
-    if (command == ZVC_CATALOG_GSTAT) {
-        printk("zvc_fl4: gstat photo k/r/f=%u/%u/%u preview=%u/%u/%u "
-               "seen=%x\n", zvc_gamma_stat[0], zvc_gamma_stat[1],
-               zvc_gamma_stat[2], zvc_gamma_stat[3], zvc_gamma_stat[4],
-               zvc_gamma_stat[5], zvc_gamma_seg_seen);
-        if (zvc_gamma_seg_seen & 1u)
-            printk("zvc_fl4: gseg photo=%u,%u,%u,%u,%u,%u,%u,%u,%u\n",
-                   zvc_gamma_seg[0][0], zvc_gamma_seg[0][1],
-                   zvc_gamma_seg[0][2], zvc_gamma_seg[0][3],
-                   zvc_gamma_seg[0][4], zvc_gamma_seg[0][5],
-                   zvc_gamma_seg[0][6], zvc_gamma_seg[0][7],
-                   zvc_gamma_seg[0][8]);
-        if (zvc_gamma_seg_seen & 2u)
-            printk("zvc_fl4: gseg preview=%u,%u,%u,%u,%u,%u,%u,%u,%u\n",
-                   zvc_gamma_seg[1][0], zvc_gamma_seg[1][1],
-                   zvc_gamma_seg[1][2], zvc_gamma_seg[1][3],
-                   zvc_gamma_seg[1][4], zvc_gamma_seg[1][5],
-                   zvc_gamma_seg[1][6], zvc_gamma_seg[1][7],
-                   zvc_gamma_seg[1][8]);
-        return 0;
-    }
-    if (command == ZVC_CATALOG_PEEK) {
-        printk("zvc_fl4: probe n=%u coef=%04x %04x %04x %04x "
-               "%04x %04x %04x %04x\n", zvc_probe_count,
-               zvc_probe_coef[0], zvc_probe_coef[1], zvc_probe_coef[2],
-               zvc_probe_coef[3], zvc_probe_coef[4], zvc_probe_coef[5],
-               zvc_probe_coef[6], zvc_probe_coef[7]);
-        return 0;
-    }
     if (command == ZVC_CATALOG_MATCH)
         return catalog_count && catalog_digest == digest ? 0 : -22;
-    /* The committed set is sealed; a different set needs a fresh boot. */
-    if (catalog_count)
-        return -16;
+    /* A committed set can be replaced: LOAD stages into shadows, COMMIT swaps
+     * them in. Only one batch may be staged at a time. */
     if (command == ZVC_CATALOG_ABORT) {
         staging_count = staging_slots = 0;
         return 0;
@@ -510,9 +566,28 @@ static long catalog_control(unsigned long command, uint32_t digest)
         if (!staging_count || staging_count > ZVC_VISIBLE_LOOKS ||
             staging_slots != (1u << staging_count) - 1u)
             return -22;
+        for (unsigned int i = 0; i < staging_count; i++) {
+            volatile uint8_t *dst = (volatile uint8_t *)&catalog[i];
+            const uint8_t *src = (const uint8_t *)&stage_pkt[i].fixed;
+            for (unsigned int j = 0; j < sizeof(ZvcLookSlotPacket); j++)
+                dst[j] = src[j];
+            for (unsigned int j = 0; j < 24; j++)
+                catalog_coef24[i][j] = stage_pkt[i].coef24[j];
+            catalog_v2[i] = stage_v2[i];
+        }
+        /* Every (look, strength) bank is stale now; publish rebuilds lazily. */
+        for (unsigned int i = 0; i < ZVC_VISIBLE_LOOKS; i++)
+            grid_ready[i] = 0;
         catalog_count = staging_count;
         catalog_digest = digest;
         staging_count = staging_slots = 0;
+        {
+            uint32_t sel = snapshots[generation & 1u].sel;
+            uint32_t mask = snapshots[generation & 1u].mask;
+            if (sel > catalog_count)
+                sel = catalog_count;
+            publish(sel, mask);
+        }
         return 0;
     }
     /* The grid banks are sized for the visible slots; a larger catalog would
@@ -552,7 +627,8 @@ static long control(unsigned int fd, const void *buf, unsigned long count)
         sel = count;
         break;
     case ZVC_FD_MASK:
-        if (count > 31)
+        if (count > 63 || (count & (ZVC_MASK_ADAPTIVE | ZVC_MASK_TRIGROUP)) ==
+                             (ZVC_MASK_ADAPTIVE | ZVC_MASK_TRIGROUP))
             return -22;
         mask = (uint32_t)count;
         break;
@@ -576,10 +652,8 @@ static long control(unsigned int fd, const void *buf, unsigned long count)
         break;
     case ZVC_FD_STAT:
         printk("zvc_fl4: generation=%u sel=%u mask=%x strength=%u "
-               "hits=%u/%u/%u/%u catalog=%u/%08x\n", generation, sel, mask,
-               (unsigned int)adjust.strength10, zvc_hits[ZVC_COORD],
-               zvc_hits[ZVC_PHOTO_GAMMA], zvc_hits[ZVC_PREVIEW_GAMMA],
-               zvc_hits[ZVC_GRID], catalog_count, catalog_digest);
+               "catalog=%u/%08x\n", generation, sel, mask,
+               (unsigned int)adjust.strength10, catalog_count, catalog_digest);
         return 0;
     default:
         return -22;
@@ -608,6 +682,13 @@ long zvc_write_hook(unsigned int fd, const void *buf, unsigned long count)
 
 int init_module(void)
 {
+    int perm_check = grid_perm_selfcheck();
+    if (perm_check) {
+        printk("zvc_fl4: grid1620 physical-order self-check failed (%d)\n",
+               perm_check);
+        return -22; /* EINVAL: leave the stock image untouched */
+    }
+
     /* Resolve the control-channel target before touching a single site: if any
      * of these is missing the module must bail out with the stock image intact. */
     fn_capable = (int (*)(int))kallsyms_lookup_name("capable");
@@ -646,6 +727,6 @@ int init_module(void)
     flush_line((uint32_t)(uintptr_t)&syscall_table[NR_WRITE]);
     data_barrier();
 
-    printk("zvc_fl4: M6.6 patched 4/4 sites, fd 0x7e57-0x7e5e\n");
+    printk("zvc_fl4: M6.6 patched 4/4 sites, fd 0x7e57-0x7e5e, grid perm ok\n");
     return 0;
 }

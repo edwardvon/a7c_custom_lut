@@ -1,17 +1,38 @@
 # look 包版本迭代记录
 
-本目录保存相机可用的滤镜包（`ZVLOOK01`，18 槽，每包 38832 B）。
-**识别一律用 MD5**：各代包末尾的 catalog CRC 都是 `5c6715ff`，无法区分代际。
+本目录保存相机可用的滤镜包（`ZVLOOK01`，18 槽）：v1 包每包 38832 B，v2（24 项色度）包 39696 B。
+**识别一律用 MD5**：包尾 CRC32 只是结构残差（v1/18 槽恒为 `5c6715ff`，v2/18 槽恒为 `bf02c312`），
+换内容也不会变。相机刷新去重从 2026-12-09 起改用 `catalog digest =
+crc32(头 12 B + 每条 entry 的尾 CRC 字)`；PC 侧用 `look_schema.bundle_digest()` 或
+`tools/look/pack_bundle.py` 的输出复核。
 
 ## 当前默认
 
 | 项 | 值 |
 |---|---|
-| 文件 | `a7c_retrained18_v5.bin` |
-| 大小 | 38832 B |
-| MD5 | `9f091a030fbcfe376127f4968d6293d4` |
-| 版本 | v5（2026-12-04，第 4 段网格加入非线性色度压扩） |
-| 状态 | **当前默认**，即 `prebuilt/a7c_looks.bin`；前 3 段 18 款与 v4 逐字节一致；**尚未写入相机** |
+| 文件 | `a7c_looks_v2.bin`（24 项色度，详见下节） |
+| 大小 | 39696 B |
+| MD5 | `e22043e2133146a8149b710a968c5861` |
+| 版本 | v2 容器（2026-12-08，基包 `a7c_retrained18_new_v2`） |
+| 状态 | **当前默认**，即 `prebuilt/a7c_looks.bin`；2026-12-08 已写入相机；v5（`a7c_retrained18_v5.bin`）保留为 8 项回退包 |
+
+## v2 容器（24 项色度）
+
+| 项 | 值 |
+|---|---|
+| 文件 | `a7c_looks_v2.bin` |
+| 大小 | 39696 B（`ZVLOOK01` version 2、entry 2204 B、18 槽） |
+| MD5 | `e22043e2133146a8149b710a968c5861` |
+| 包尾 CRC | `bf02c312`（结构残差，不随内容变化） |
+| catalog digest | 头字段 + 18 条 entry 尾 CRC 派生（模块用它做去重） |
+| 基包 | `a7c_retrained18_new_v2.bin`（参考态与它逐字节等价） |
+| 生成 | `python tools/look/calibrate_a7c.py --v1 looks/a7c_retrained18_new_v2.bin --out looks/a7c_looks_v2.bin` |
+| 状态 | 已过单测与机内三态验证（2026-12-08）；当日已作为 `/setting/zvc/a7c_looks.bin` 安装，即当前默认 |
+
+v2 在参考态下与基包渲染等价；额外携带 `base/Δ1/Δ2` 三组，由 `zvc_fl4`
+按本帧原生色度选择。`zvc_boot` 灌入 v2 包后会自动置 `mask=0x2f`
+（四路 + 三组）；存在 `/setting/zvc/a7c.notri` 时只置 `0x0f`，退回固定组。
+标定常量见 `tools/look/a7c_calibration.json`，**不可跨机型复用**。
 
 ## 版本表
 
@@ -19,9 +40,13 @@
 |---|---|---|---|---|
 | v1 | 2026-12-02 | `zve10_seed/a7c_retrained18_v1.bin` | `4d9b3aa47805a38e4cfae9b8f873a216` | ZV-E10 seed 代，偏色，仅归档/回退 |
 | v2 | 2026-12-03 | `zve10_seed/a7c_retrained18_v2.bin` | `4a3284f1f4584c20fab349a8525c3526` | ZV-E10 seed + cube 白点修正，仍偏色，仅归档/回退 |
-| v3 | 2026-12-03 | `a7c_retrained18_v3.bin` | `b29a49dc8023e6427b66d4ea3c3eb7a2` | 富士/理光目标域错误（偏暗），仅归档/回退 |
-| v4 | 2026-12-04 | `a7c_retrained18_v4.bin` | `155a72dc055d8d77cb32b44299d08161` | 修正富士/理光输入域，精度次优，可回退 |
-| v5 | 2026-12-04 | `a7c_retrained18_v5.bin` | `9f091a030fbcfe376127f4968d6293d4` | **当前默认**，第 4 段网格加色度压扩，未上机 |
+| v3 | 2026-12-03 | ~~`a7c_retrained18_v3.bin`~~ | `b29a49dc8023e6427b66d4ea3c3eb7a2` | 富士/理光目标域错误（偏暗），文件已移除（仅历史记录） |
+| v4 | 2026-12-04 | ~~`a7c_retrained18_v4.bin`~~ | `155a72dc055d8d77cb32b44299d08161` | 修正富士/理光输入域，精度次优，文件已移除（仅历史记录） |
+| v5 | 2026-12-04 | `a7c_retrained18_v5.bin` | `9f091a030fbcfe376127f4968d6293d4` | 回退保留（2026-12-08 起默认包改为 v2；第 4 段网格加色度压扩） |
+| v8 | 2026-12-04 | `a7c_retrained18_v8_daylow.bin` | `75e7115ee7bd3db7f0ea1528f748edb3` | 跨光源联合 seed 全量重训，候选，未上机 |
+| v8-rot | 2026-12-07 | `a7c_retrained18_v8_daylow_rot.bin` | `3880f732e5a6dc5e928995e4d16ae98f` | v8 全 18 槽 coef 补做设备域 R+1，上机验证用 |
+| new_v1 | 2026-12-07 | `a7c_retrained18_new_v1.bin` | `72645141d2750c7f7df71a2a4ce54edc` | 新训练管线第一代有效结果（rot18），线性网格，候选，未上机 |
+| new_v2 | 2026-12-07 | `a7c_retrained18_new_v2.bin` | `a25b4ea50ade14c5ed0060d982a8813e` | v8 配方 + stage1 矩阵×2.055705（曝光域换算），16 条与 v8 等价；GR 两槽 2026-12-07 改用新管线重训，候选，未上机 |
 
 v1/v2 已移入 `zve10_seed/`，只作回退档案，不要作为默认包。
 
@@ -109,9 +134,83 @@ python -B training/retrain_18.py --pack --out <dir> --pack-name a7c_retrained18_
 - `validate_bundle` 18 槽全通过（`crc=OK recipe=OK`）；尚未实拍复核。
 - 复现须用默认参数（不加 `--fast`）；`--fast` 会得到近似网格与不同的包。
 
+### v8（2026-12-04）
+
+换 seed，不是换第 4 段：用日光组 3 帧 + 钨丝灯低光组 3 帧联合重解
+`st_seed_matrix_q10 = [852,-352,0,-84,665,-86,11,-361,846]`，
+白点 spread 0.01403 → 0.00273，18 款全部重训（含网格）。
+
+- 色卡 dE00：日光 1.19/1.20/2.77 → 0.88/0.95/2.73；低光 1.32/1.38/2.62 → 1.04/1.11/2.37。
+- 训练 final dE00 0.32–0.92；`validate_bundle` 18 槽全通过。
+- 真实帧（ST 款）端到端 dE00 比 v5 全面低 0.27–0.47：paper 6 帧 7.36→7.05、
+  monitor 3 帧 9.58→9.19、holdout 19.77→19.36。
+- 18 款配方层差异 0.49–2.18；中性 tint 多数改善；整体亮度低 0.3–0.6 L*。
+- 高光削顶有实际变化：`zv1m2-pt` 1.000→0.426、`fuji-nc` 1.000→0.546、
+  `zv1m2-in` 0.974→0.615；`fuji-velvia` 0.393→1.000、`sony-fl2` 0.634→1.000。
+- 新 seed 白点比旧值高约 1.9%，机内若整体偏亮按 0.9814 回缩后重训。
+- 细节与数据见 `docs/13-跨光源seed与v8重训.md`。
+
+### v8-rot（2026-12-07）
+
+v8 原包内的 coef 是模型域值，未经设备域旋转；上机后相机在运行期再套一次
+`coef[i]=bundle[(i-1)%4]`，导致色相偏移。本包只改每条目 +132 的 8 个 int16
+coef 为 `R_{+1}`（两半区各循环 +1），重算条目与包 CRC，其余字节与 v8 逐字节一致。
+
+- 上机应复现离线「v8 原参数」列（FL2 对 TARGET 逐色相段 ΔE76 0.73–1.51）。
+- 生成脚本：`tmp/p2_check/rot_all_v8.py`，日志 `tmp/p2_check/rot_all_v8.log`。
+
+### new_v1（2026-12-07）
+
+新训练管线（`new_training/`）的第一代有效结果，代号从 new_v1 开始（`v` 为版本，不含旋转含义；
+设备域旋转已在打包层完成）；此前各轮
+中间结果已清理。18 条配方来自 `tmp/retrain18_linear/out/targetfit_Standard_*.json`，
+`grid_model=linear`，打包时已按设备域旋转 coef。
+
+- 校验：`tmp/p2_check/verify_new_v1.py` 用 `pipeline.replay.decode_entry` 逐条读回，
+  18 条的 matrix / coef（回转模型域）/ gamma96 / grid（逻辑域）/ grid_enabled
+  与对应 `export` 全等，条目 CRC 与包尾 CRC 均通过。
+- 38832 B；sha256 `ecd4133fd0b57a828b16d68ceeecb0a6e4b6f76d0597ffdf8eb16a1e12eeba2e`。
+- 与 v8 的方向性差异（离线，DSC09762）：绿/青绿 −5 C*（ΔE76 6.6–6.7），
+  红/橙 +2.7~3.8 C*、红相 +9°，整体 −1.7 L*；V8 与 new_v1 的 ΔE76 均值 4.38、p95 9.83。
+- 尚未上机；默认包仍为 v5。
+
+### new_v2（2026-12-07）
+
+v8 配方的**设备域等价包**：颜色继承 v8，曝光落在 new_v1 的设备域（修掉 `v8_rot` 偏暗）。
+不是重新拟合——stage 1 是纯线性矩阵，v8 训练域白点 `0.513957` 与设备域
+`0.250015` 相差 `2.055705×`，故 `v8(2.055705·x) ≡ (2.055705·M_v8)(x)`。只把每槽 stage 1
+矩阵乘 2.055705（Q10 取整），gamma96 / coef8 / 405 网格与 v8 逐字节一致。
+
+- 38832 B；MD5 `a25b4ea50ade14c5ed0060d982a8813e`；
+  sha256 `1a22f2e478f1afcd5d130536dd7752a0c478b4b6df01bcd8aaebb4f1ef195312`；包尾 CRC `5c6715ff`。
+- 矩阵最大绝对值 2592（schema 允许 ±4096）；条目 revision = v8+1，name/id 不变
+  （GR 两槽重训后 revision 6 → 7）。
+- 校验：`tmp/p2_check/verify_new_v2.py` 逐条比对 v8 — matrix == `clip(rint(M_v8×F))`、
+  coef/gamma96/原始 405 打包字全等、Gamma 单调、条目与包 CRC，`ALL 18 OK`
+  （该脚本对应 GR 重训前的初版；GR 两槽现为新管线配方）。
+- 离线 4 帧 vs `v8(输入×F)` 最大像素差 0.002–0.007（仅矩阵取整）；dE76 整体/高 C*：
+  DSC09762 0.78/1.43（v8 0.78/1.41）、DSC09317 1.33/4.09（1.33/4.08）、
+  DSC09375 0.74/1.60（0.74/1.59）、iso100 0.77/2.02（0.78/2.02）。
+- **GR 两槽重训（2026-12-07）**：初版 GR 直接继承 v8，其目标是「DCP 作用于归一化线性
+  ProPhoto」，与新管线 TARGET（Edit Standard 渲染 → DCP）语义不同，对比图明显偏灰偏暗。
+  用新管线重训第 17/18 槽（`tmp/retrain18_grfix/out`），拼回时前 16 条字节不变。
+  DSC09375 vs TARGET：GR_Positive dE76 10.77 → 1.18、dE00 8.06 → 0.90；
+  GR_Negative 6.17 → 1.11、4.85 → 0.93；平均 L* 与目标差 <0.3。
+  拼包 / 校验脚本 `tmp/p2_check/splice_grfix.py`、`gr_metrics.py`；对比图
+  `tmp/p2_check/newv2_grfix_sheets/`。GR_Positive 的 replay 资格判定仍为 FAIL
+  （train/test qualify 未过，但字段往返全等、max ΔΔE00 = 0）。
+- 生成脚本 `tmp/p2_check/make_v8_scaled.py`；域扫描 `v8_scale_sweep.py`（最优稳定在 2.05–2.0557）。
+- 未走「DXO cube 重训 + 高饱和加权」：new_v1 已用同一 cube，pilot 反而更差
+  （高 C* dE76 8.81 / 非线性格点 3.74，v8 为 1.41），差距来自新管线缺 ΔE00 网格精修。
+- 实机（2026-12-07，`DSC09770` FL2 / `DSC09771` FL3）：**曝光已正确**——JPG 亮度
+  0.608/0.611 vs 目标 0.599/0.603；离线渲染 vs TARGET 整体 dE76 0.87/0.90、高 C*
+  1.48/1.90。机内 JPG 仍低饱和（15.1%/16.5% vs 22.2%/24.2%，dC −9.4），与 §6.10
+  的机内低饱和同现象，非本包回归。产物 `tmp/p2_check/newv2_shot/`。
+- 默认包仍为 v5；new_v2 待用户决定是否升默认。
+
 ## 上机与回退
 
-- v5 替换 `/setting/zvc/a7c_looks.bin` 属 L4，写入前必须备份 + sha256 校验并获批。
-- 回退：用 `a7c_retrained18_v4.bin` 覆盖即回到上一版，再往前依次 `a7c_retrained18_v3.bin`、`zve10_seed/` 下的 v2/v1。
+- v5（当前默认）或候选 v8 / new_v2 替换 `/setting/zvc/a7c_looks.bin` 属 L4，写入前必须备份 + sha256 校验并获批。
+- 回退：用 `a7c_retrained18_v5.bin` 覆盖即回到上一版；再往前用 `zve10_seed/` 下的 v2/v1（v3/v4 文件已移除）。
 - 换包后重启，boot 的 `feed_names()` 会按包内 name 更新面板槽名。
 - 校验方式（dev 环境）：`python -B training/validate_bundle.py <包> --recipes <配方目录>`。

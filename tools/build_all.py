@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Clean, ordered rebuild of every payload followed by a generation check.
+"""Clean, ordered rebuild of every payload followed by a boot gate check.
 
 Each builder wipes its own ``src/*/build`` directory first, so no stale object
 or manifest can survive between sessions.  After zvc_boot.elf is linked the
-script recomputes ``sha256(zvc_fl4.ko | style_menu.bin | lut_view.bin)[:24]``
-and compares it with the generation the boot image baked in; a mismatch means
-a module was rebuilt after the boot image and is reported as such.
+script compares the byte count and CRC32 baked into the boot image with the
+current companion payloads; a mismatch means a module was rebuilt after the
+boot image and is reported as such.
 
 Usage:
     python tools/build_all.py               # clean rebuild + verify
@@ -14,7 +14,6 @@ Usage:
 """
 
 import argparse
-import hashlib
 import json
 import shutil
 import subprocess
@@ -32,7 +31,6 @@ BUILDS = (
     ("zvc_boot", ROOT / "src" / "zvc_boot" / "build_boot.py"),
 )
 
-COMPANIONS = ("zvc_fl4.ko", "style_menu.bin", "lut_view.bin")
 OUTPUTS = {
     "zvc_fl4.ko": ROOT / "src" / "fl4_kmod" / "build" / "zvc_fl4.ko",
     "style_menu.bin": ROOT / "src" / "style_menu" / "build" / "style_menu.bin",
@@ -44,12 +42,9 @@ BOOT_MANIFEST = ROOT / "src" / "zvc_boot" / "build" / "boot_manifest.json"
 BOOT_KEYS = {"KO": "zvc_fl4.ko", "MENU": "style_menu.bin", "VIEW": "lut_view.bin"}
 
 
-def release_of(files):
-    return hashlib.sha256(b"".join(files[n].read_bytes() for n in COMPANIONS)).hexdigest()[:24]
-
-
-def crc32(path):
-    return f"{zlib.crc32(path.read_bytes()) & 0xFFFFFFFF:08x}"
+def gate(path):
+    data = path.read_bytes()
+    return {"bytes": len(data), "crc32": f"{zlib.crc32(data) & 0xFFFFFFFF:08x}"}
 
 
 def clean():
@@ -74,26 +69,22 @@ def verify():
     if not boot.get("payload_ready"):
         raise SystemExit("zvc_boot.elf was linked without payloads; rerun the chain")
 
-    expected = release_of(OUTPUTS)
-    if boot.get("release") != expected:
-        stale = []
-        payloads = boot.get("payloads") or {}
-        for key, name in BOOT_KEYS.items():
-            recorded = payloads.get(key)
-            if recorded and recorded.get("crc32") != crc32(OUTPUTS[name]):
-                stale.append(name)
-        detail = f" (rebuilt after boot: {', '.join(stale)})" if stale else ""
+    stale = []
+    payloads = boot.get("payloads") or {}
+    for key, name in BOOT_KEYS.items():
+        if payloads.get(key) != gate(OUTPUTS[name]):
+            stale.append(name)
+    if stale:
         raise SystemExit(
-            "generation mismatch: zvc_boot.elf embeds "
-            f"{boot.get('release')} but current payloads hash to {expected}{detail}.\n"
+            "boot gate mismatch: zvc_boot.elf was linked against different "
+            f"payloads ({', '.join(stale)}).\n"
             "The boot image is stale; rerun this script without --no-clean.")
 
-    print(f"generation {expected}: boot and payloads agree")
-    return expected
+    print("boot gates match current payloads: " + ", ".join(BOOT_KEYS.values()))
 
 
 def main():
-    parser = argparse.ArgumentParser(description="clean rebuild + generation check")
+    parser = argparse.ArgumentParser(description="clean rebuild + boot gate check")
     parser.add_argument("--no-clean", action="store_true",
                         help="keep existing src/*/build directories")
     parser.add_argument("--prebuilt", action="store_true",
