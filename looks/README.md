@@ -7,7 +7,7 @@
 换内容也不会变。相机刷新去重从 2026-12-09 起改用 `catalog digest =
 crc32(头 12 B + 每条 entry 的尾 CRC 字)`；PC 侧用 `tools/look/look_schema.bundle_digest()` 复核。
 
-## 当前默认
+## 当前正式版本
 
 | 项 | 值 |
 |---|---|
@@ -15,7 +15,7 @@ crc32(头 12 B + 每条 entry 的尾 CRC 字)`；PC 侧用 `tools/look/look_sche
 | 大小 | 39696 B |
 | MD5 | `f650412366f9ecdd7d9b4ead2622df74` |
 | 版本 | v2 容器（24 项动态色度） |
-| 状态 | **当前默认**，与 `prebuilt/a7c_looks.bin` 逐字节一致，随一键安装写入机内 |
+| 状态 | **当前正式版本（newV3.2 v2）**，与 `prebuilt/a7c_looks.bin` 逐字节一致，随一键安装写入机内 |
 
 ## 两个公开包
 
