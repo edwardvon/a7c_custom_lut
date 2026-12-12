@@ -14,9 +14,7 @@
   <a href="https://github.com/edwardvon/a7c_custom_lut/issues"><img alt="GitHub Issues" src="https://img.shields.io/github/issues/edwardvon/a7c_custom_lut?style=flat-square"></a>
 </p>
 
-
-
-> [!WARNING]
+> \[!WARNING]
 > **开发中，未完成。** 本项目是把 **ZV-E10-Custom-LUT** 移植到 Sony A7C（ILCE-7C，固件 2.02）的实验项目，功能、稳定性与色彩还原度都可能随时变化，仅供学习研究测试。
 >
 > 安装会向相机 `/setting/zvc` 写入载荷，并向 `/etc/ld.so.preload` 追加开机入口；运行期还会改写成像进程内存。异常时可能导致相机重启、菜单异常甚至无法正常启动。请仅在自己拥有或经机主同意的相机上安装，风险自负。完整步骤见 [安装指南](INSTALL.md)，完整免责条款见文末[免责声明](#免责声明)。
@@ -35,7 +33,7 @@
 
 - **预置滤镜包已换为 newV3.2 的 v2 包**（`prebuilt/a7c_looks.bin`，39696 B，MD5 `F6504123…`，源文件 `a7c_retrained18_newV3.2-gr4-v2-1209-18b3efbf.bin`）：18 槽、v2 容器 24 项动态色度（base / Δ1 白炽灯 / Δ2 阴影），按机身原生色度自动选组以适配白平衡；基包为 newV3.2，GR 两槽按 gr4 重训。
 - **滤镜调整训练权重后重新训练**：基包按调整后的训练权重整体重训，18 槽配方一并更新。
-- **修复理光 GR 正负片问题**：GR_Positive / GR_Negative 两槽随重训一并修正。
+- **修复理光 GR 正负片问题**：GR\_Positive / GR\_Negative 两槽随重训一并修正。
 - **v1 容器回退包**（`a7c_retrained18_newV3.2-gr4-1209-6f363b71.bin` 38832 B，与 v2 的 GR 修正同源，仅 8 项色度）。
 - **ISO 低于 100 的曝光异常已修复**（2026-12-11）：look 曲线改为重锚到相机原生 tone 曲线，ISO 50/80 的成片亮度恢复正常且与 look 互不干扰。
 - **v2 已完成格式/离线验证与三态机内读回**；逐槽、色卡三光源、长时稳定、取景/直出对比等实拍项尚未做。
@@ -43,13 +41,13 @@
 - **一键安装入口**：`tools/setup.py` 提供只读体检、持久化安装、运行期激活与清理。
 
 ## 测试安装
+
 ### - 本项目因涉及设备内部储存写入及开机配置修改，异常时可能导致重启或无法正常启动，仅建议有备份恢复能力再尝试测试，风险自负。
 
 完整的前置条件、构建、安装、冷启动验收、换滤镜、恢复与 AI 安装说明见 **[INSTALL.md](INSTALL.md)**。若已有匹配固件 2.02 的 `prebuilt/`，可直接按其中的快速安装开始；没有则先按构建章节准备固件。
 
-
-- 完整安装 ——写 `/setting/zvc` 与 `/etc/ld.so.preload`，需手动关机再开机 
-- **测试安装** —— 只写 `/setting/zvc`，不写 preload，仅当前这次开机生效（拔电池就失效） 
+- 完整安装 ——写 `/setting/zvc` 与 `/etc/ld.so.preload`，需手动关机再开机
+- **测试安装** —— 只写 `/setting/zvc`，不写 preload，仅当前这次开机生效（拔电池就失效）
 - 清理恢复 —— 删除安装载荷与 preload 行，回到原厂状态 |
 
 开始前请确认：
@@ -66,14 +64,13 @@
   <img src="picture/menu1.jpg" alt="在 MENU 第一组菜单第 14 页选择 LUT选择" width="48%">
   <img src="picture/menu2.jpg" alt="进入后选择滤镜并查看预览" width="48%">
 </p>
-<p align="center"><sub>左：原生「创意风格」页的「LUT选择」入口（截图为改名前的「微调量」）；右：进入后选择滤镜并查看预览（示例）</sub></p>
+<p align="center"><sub>左：「LUT选择」入口；右：进入后选择滤镜并查看预览（示例）</sub></p>
 
 - **打开面板**：`MENU` → 第一组菜单第 14 页 → 「LUT选择」→ 进入菜单。
 - （一个小问题）无法选到「LUT选择」？按 MENU 关闭菜单重新打开就会正常。
 - **热导入后刷新**：把新包推到 `/tmp` 后，选「LUT刷新」执行，行标题会变成结果；每次开机只能导入一次。
 - **选择滤镜**：面板第 1 项为「关闭」，其后为 18 款滤镜；滚动选择时实时下发预览。按「确定」才生效。
 - **七项微调**：按「确定」提交并保存；按 `MENU`、半按快门或左键取消本次修改并回滚到已保存值。锐度目前只保存、不参与成像。
-
 
 ## 滤镜与色彩
 
@@ -84,14 +81,13 @@
 - **硬件上限**：A7C 属于 BIONZ X 三代机，只有一组静态 3×3 矩阵，表达能力主要依赖 Gamma 与 405 节点网格，整体弱于四代机（BIONZ XR）的分区扩展矩阵。
 - **拟合近似**：默认 18 款只是对目标风格的近似；传感器、测光、白平衡与图像管线差异都会带来偏差，无法与真正的富士、理光相机或目标 LUT 完全一致。
 
-
 ### 默认 18 款
 
-| 组 | 槽位 | 名称 |
-| --- | --- | --- |
-| Sony Creative Look | 1–8 | ST / PT / NT / FL / FL2 / FL3 / IN / SH |
-| Fujifilm | 9–16 | ClassicChrome / ClassicNeg / NostalgicNeg / Astia / Velvia / ProNegHi / ProNegStd / Provia |
-| Ricoh GR III | 17–18 | GR_Positive / GR_Negative |
+| 组                  | 槽位    | 名称                                                                                         |
+| ------------------ | ----- | ------------------------------------------------------------------------------------------ |
+| Sony Creative Look | 1–8   | ST / PT / NT / FL / FL2 / FL3 / IN / SH                                                    |
+| Fujifilm           | 9–16  | ClassicChrome / ClassicNeg / NostalgicNeg / Astia / Velvia / ProNegHi / ProNegStd / Provia |
+| Ricoh GR III       | 17–18 | GR\_Positive / GR\_Negative                                                                |
 
 ### 关于训练
 
@@ -118,20 +114,20 @@
 
 ## 文档
 
-| 文档 | 说明 |
-| --- | --- |
-| [INSTALL.md](INSTALL.md) | 安装、构建、冷启动验收、热导入、停用恢复与 AI 安装 |
-| [AGENTS.md](AGENTS.md) | 面向 AI 代理与开发者的仓库地图、构建链、ABI 与不变量 |
+| 文档                       | 说明                             |
+| ------------------------ | ------------------------------ |
+| [INSTALL.md](INSTALL.md) | 安装、构建、冷启动验收、热导入、停用恢复与 AI 安装    |
+| [AGENTS.md](AGENTS.md)   | 面向 AI 代理与开发者的仓库地图、构建链、ABI 与不变量 |
 
 组件级说明在源码目录内：
 
-| 文档 | 组件 |
-| --- | --- |
-| [src/zvc_boot/README.md](src/zvc_boot/README.md) | 预加载器 + 启动器：门控、guard / journal、菜单与面板注入 |
-| [src/fl4_kmod/README.md](src/fl4_kmod/README.md) | 内核模块 + 控制工具：四个色彩站点、双缓冲发布、FD 通道 |
-| [src/style_menu/README.md](src/style_menu/README.md) | 菜单载荷：两行注入、钩子与恢复点、资源校验 |
-| [src/lut_view_v2/README.md](src/lut_view_v2/README.md) | 面板载荷：原生面板接管、提交 / 取消语义 |
-| [src/sd_import/README.md](src/sd_import/README.md) | SD 热导入（预留）：FAT32 只读层与 ZVLOOK01 校验 |
+| 文档                                                       | 组件                                    |
+| -------------------------------------------------------- | ------------------------------------- |
+| [src/zvc\_boot/README.md](src/zvc_boot/README.md)        | 预加载器 + 启动器：门控、guard / journal、菜单与面板注入 |
+| [src/fl4\_kmod/README.md](src/fl4_kmod/README.md)        | 内核模块 + 控制工具：四个色彩站点、双缓冲发布、FD 通道        |
+| [src/style\_menu/README.md](src/style_menu/README.md)    | 菜单载荷：两行注入、钩子与恢复点、资源校验                 |
+| [src/lut\_view\_v2/README.md](src/lut_view_v2/README.md) | 面板载荷：原生面板接管、提交 / 取消语义                 |
+| [src/sd\_import/README.md](src/sd_import/README.md)      | SD 热导入（预留）：FAT32 只读层与 ZVLOOK01 校验     |
 
 ## 仓库结构
 
@@ -145,12 +141,12 @@
 
 ## 致谢与许可证
 
-| 类别 | 项目 / 贡献者 | 参考与贡献 |
-| --- | --- | --- |
-| 架构与容器格式 | [dino2048/ZV-E10-Custom-LUT](https://github.com/dino2048/ZV-E10-Custom-LUT) | `ld.so.preload` → boot → 内核模块的常驻链思路、`ZVLOOK01` 容器、四管道算法与安装 / 回滚语义 |
-| 色彩科学与目标源 | [751K/sony-look-bridge](https://github.com/751K/sony-look-bridge) | Sony Creative Look DXO cube 目标源、成像管线步骤与色彩域对照 |
-| USB 服务模式协议 | [ma1co/Sony-PMCA-RE](https://github.com/ma1co/Sony-PMCA-RE) | 索尼固件与 USB 服务协议研究；`pmca_control.py` 作为 `svc` 传输的参考实现 |
-| 默认滤镜来源 | 项目内 `training/` 管线 | Sony 8 款对齐 Creative Look DXO cube，富士 8 款对齐 sRGB cube，理光 2 款对齐 GR III DCP |
+| 类别         | 项目 / 贡献者                                                                    | 参考与贡献                                                                    |
+| ---------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| 架构与容器格式    | [dino2048/ZV-E10-Custom-LUT](https://github.com/dino2048/ZV-E10-Custom-LUT) | `ld.so.preload` → boot → 内核模块的常驻链思路、`ZVLOOK01` 容器、四管道算法与安装 / 回滚语义        |
+| 色彩科学与目标源   | [751K/sony-look-bridge](https://github.com/751K/sony-look-bridge)           | Sony Creative Look DXO cube 目标源、成像管线步骤与色彩域对照                             |
+| USB 服务模式协议 | [ma1co/Sony-PMCA-RE](https://github.com/ma1co/Sony-PMCA-RE)                 | 索尼固件与 USB 服务协议研究；`pmca_control.py` 作为 `svc` 传输的参考实现                      |
+| 默认滤镜来源     | 项目内 `training/` 管线                                                          | Sony 8 款对齐 Creative Look DXO cube，富士 8 款对齐 sRGB cube，理光 2 款对齐 GR III DCP |
 
 本项目以 **GNU General Public License v3.0（GPL-3.0）** 发布，全文见 [LICENSE](LICENSE)。第三方固件、厂商二进制与商标归其各自权利人所有。
 
