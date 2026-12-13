@@ -210,6 +210,12 @@ static int g_clog_left = 6;
 static int g_wlog_left = 40;
 static int g_qlog_left = 6;
 static int g_last_sel = -1;
+/* 根节点 sel 自愈：CautionConfig 重建根子项列表（0x17D90C6A，parent==0）会把
+ * selected_idx 清成 -1，原厂随后的恢复写入（value<7）被 page7_cc_skip 当成回弹
+ * 拦掉，sel 就永久停在 -1 —— 页面空白、7→1 切不动（2026-12-13 干净启动复现）。
+ * 这里记住最后一次合法页签，看到 -1 就当场写回。 */
+static int g_recover_idx = 1;
+static int g_hlog_left = 20;
 static int g_elog_left = 20;
 /* Targeted 2026-12-10 diagnostics: how the popup reads our option nodes. */
 static int g_rlog_left = 12;    /* resid prop id 0 reads */
@@ -896,6 +902,32 @@ int page7_root_cur_child(Page7Node *n, void **out)
         p7_raw(' ');
         p7_hexv(lr);
         p7_nl();
+    }
+
+    /* sel = -1 的自愈（见 g_recover_idx 注释）：原厂恢复写入被 cc_skip 拦掉后
+     * sel 永久停在 -1，页签高亮消失、页内容空白、导航 wrapper 失败还会再写一
+     * 次 -1（0x17D90D82）。这里补回最后一次合法页签；只在伪页签已发布时做，
+     * 避免碰原厂 6 项根。 */
+    if (idx < 1 && n->children != 0 && n->child_count >= 7 &&
+        n->children[6] == &g_tab) {
+        int rec = g_recover_idx;
+
+        if (rec < 1 || rec > 7)
+            rec = 1;
+        n->selected_idx = rec;
+        idx = rec;
+        if (g_hlog_left > 0) {
+            g_hlog_left--;
+            p7_tag('H');
+            p7_hexv((unsigned int)rec);
+            p7_raw(' ');
+            p7_hexv(lr);
+            p7_raw(' ');
+            p7_hexv(p7_uptime());
+            p7_nl();
+        }
+    } else if (idx >= 1 && idx <= 7) {
+        g_recover_idx = idx;
     }
 
     /* Answer the pseudo tab before running the stock method.  Stock
