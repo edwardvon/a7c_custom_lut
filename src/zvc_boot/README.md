@@ -47,13 +47,13 @@ guard/log/disable 路径在 `boot_cfg.h` 编译期固定（`/setting/zvc/a7c_boo
 
 1. 读 guard（28 B，magic `ZVCG`+`RD01`，version=1，带 CRC32）。`pending_cnt >= 2` 或 `disabled`
    则跳过本次激活；未完成记录只用于熔断，不参与回滚（重启后补丁本就不存在）。
-2. 从 `/setting/zvc/` 读 `zvc_fl4.ko`/`style_menu.bin`/`lut_view.bin`，大小与 CRC 必须匹配。
+2. 从 `/setting/zvc/` 读 `zvc_fl4.ko`/`page7.bin`/`lut_view.bin`，大小与 CRC 必须匹配。
 3. 找 `im.elf` 的 pid 与 `viewUnified2.so` 映射基址（`/proc/<pid>/maps`），校验 view 基址 = `0x16529000`。
 4. 首次截停：`SIGSTOP` 后轮询 `/proc/<pid>/task/*/status` 的 `State:T`，直到进程真正停住。只停一次，停住后不再改状态。
 5. 校验两批补丁窗口：
    - av-cam 4 个物理窗口，走 `/dev/mem`，物理地址 = VA − `0x60000000`；
-   - viewUnified2 7 个偏移窗口，走 `/proc/<pid>/mem`，偏移 = VA − `0x16529000`。
-6. 打补丁前保存原始字节，写入 journal（14 条、16 KB，含长度与摘要）；随后注入菜单、面板、`init_module`。
+   - viewUnified2 8 个偏移窗口，走 `/proc/<pid>/mem`，偏移 = VA − `0x16529000`。
+6. 打补丁前保存原始字节，写入 journal（24 条槽、24 KB，含长度与摘要）；随后注入第 7 页签分片、面板、`init_module`。
 7. 校验成功：写 guard 成功，清空 journal；校验失败：按 journal 逆序恢复，回滚失败保持 `SIGSTOP` 冻结，不启动。
 
 关键阶段函数：`guard_*`、`gate_sites()`、`gate_ui()`、`journal_*`、`inject_ui()`、`install_payload()`、
@@ -61,10 +61,14 @@ guard/log/disable 路径在 `boot_cfg.h` 编译期固定（`/setting/zvc/a7c_boo
 
 ### 3. 面板注入与数据喂入
 
-- `inject_ui()`：先断言 view 基址 `0x16529000`、libObj 基址期望值与两个 cave 全零；再给菜单 blob
-  的 23 个 `ABS32` 自引用加 cave 基址，绑定唯一运行期指针
-  `fn_open_view = libObj + 0x140DDC`（置 Thumb 位），并把面板 cave 地址写进 ctx。
-- 菜单 cave：`0x9E217C`，usable `0x530`；面板 cave：`0x9E40A8`，usable 不小于 7216 B。
+- `inject_ui()`：先断言 view 基址 `0x16529000`、libObj 基址期望值、五个分片洞 + 两个矩形槽 + 面板 cave 全零；
+  按 `ra→rb→rc→rbig→rd` 写分片，再把 `g_cfg` 的五个运行期指针（`fn_open_view`、LvState、`fn_patch_rows`、
+  `armed_off`、`fn_reload`）填进 `rd`；最后依次装 setText / row_draw / CautionConfig / enter 桩，
+  set_root 在最后写入，用于激活载荷。
+- 面板 cave：`0x9E40A8`，配额 8632 B（当前 blob 8508 B）；`rbig` 分片洞紧随其后
+  `0x9E6260` 起 3368 B，两者共占 12000 B 零区。
+- 第 7 页签分片：`ra` 891/1331、`rb` 1054/1314、`rc` 1046/1314、`rbig` 2606/3368、`rd` 1102/1298（写入/洞长），
+  合计 6699 B；`rd` 是唯一 rw 页，boot 注入前不需要额外 mprotect。
 - `feed_catalog()`：解析 `a7c_looks.bin`（`ZVLOOK01`）。头部 20 B（magic/version/count/entry size），
   末尾 4 B CRC32。v1 单条 2156 B，装 2048 B 包；v2（version 2 / 2204 B）在尾部追加
   48 B `base/Δ1/Δ2`，装 2096 B 包。逐条校验 entry 尾部 CRC 后装包：
@@ -85,14 +89,14 @@ guard/log/disable 路径在 `boot_cfg.h` 编译期固定（`/setting/zvc/a7c_boo
 |---|---|---|
 | 物理映射 | av-cam 物理地址 = VA − `0x60000000`（映像基址 `0x635C6000` 对应 phys `0x035C6000`） | `docs/20-.../01`，M1 地址基线 |
 | viewUnified2 基址 | `0x16529000` | `docs/30-.../03`，静态定位与 checksum 锁定 |
-| 菜单 cave | base `0x9E217C` / usable `0x530` | `docs/30-.../02` |
-| 面板 cave | base `0x9E40A8` | `docs/30-.../02` |
-| 补丁窗口数 | av-cam 4 + view 7 | `build_cfg.h` 由 `boot_manifest.json` / 两个 manifest 生成 |
-| journal | 14 条，16384 B | `docs/30-.../00` |
+| 菜单 cave（退役） | base `0x9E217C` / usable `0x530`，仅 `src/style_menu` 历史产物使用 | `docs/30-.../02` |
+| 面板 cave | base `0x9E40A8`，8632 B | `docs/30-.../02` |
+| 补丁窗口数 | av-cam 4 + view 8 | `build_cfg.h` 由 `boot_manifest.json` / 各 manifest 生成 |
+| journal | 24 条，24576 B | `docs/30-.../00` |
 | guard | 28 B，magic/version/pending/last_stage/CRC32 | `src/zvc_boot/zvc_guard.h` |
 | 失败阈值 | `pending_cnt >= 2` 置停产 | 同上 |
 | 截停方式 | `SIGSTOP` + `State:T` 轮询 | `docs/30-.../03` |
-| payload 尺寸/CRC | MENU 1216/`0xd2420064`，VIEW 7216/`0x41c640d0`，KO 10948/`0x904b101d` | `src/zvc_boot/build/boot_cfg.h` |
+| payload 尺寸/CRC | P7 6699/`0x590492d1`，VIEW 8508/`0xdde10383`，KO 16200/`0xfbe2c948` | `src/zvc_boot/build/boot_cfg.h` |
 
 所有窗口和尺寸都由构建脚本从 manifest 重新推导并再次核对，不允许手工抄地址：
 `build_boot.py` 生成 `boot_cfg.h`/`ui_plan.h` 时会断言 gate 数量、cave 零值、reloc 落在 blob 内。
@@ -104,14 +108,14 @@ python src/zvc_boot/build_preload.py   # zig cc -> libzvc_preload.so
 python src/zvc_boot/build_boot.py      # 生成 boot_cfg.h / ui_plan.h -> zvc_boot.elf
 ```
 
-依赖 `src/fl4_kmod/build/fl4_manifest.json`、`src/style_menu/build/menu_manifest.json`、
+依赖 `src/fl4_kmod/build/fl4_manifest.json`、`src/page7_menu/shim/shim_manifest.json`、
 `src/lut_view_v2/build/lut_view_v2_manifest.json`，以及 `src/sites/av-cam-sites.tsv` 和
 项目根目录 `source/` 下自备的 `av-cam.bin`、`viewUnified2.so`（用于逐字节复核门窗口）。
 payload 不全时仍可编译，但只生成侦察形态。
 
 ## 验证与回退
 
-- 静态：`build_manifest.json` 中的 `assertions` 全过；`ui_plan` 断言补丁不等于原始字节、目标落在 cave、cave 在 lib 中为零。
+- 静态：`build_manifest.json` 中的 `assertions` 全过；`ui_plan` 断言补丁不等于原始字节、目标落在分片内、五个洞与面板 cave 在 lib 中为零、`g_cfg` magic 正确。
 - 运行：`zvc_boot.elf --selftest` / `--recon` 只读；日志 `/tmp/zvc_boot.log`。
 - 回滚：guard 未提交则下次启动回滚；有 journal 时逆序恢复，回滚失败保持进程冻结。
 - 关闭：创建 `/setting/zvc/a7c.disable`（不改镜像，不写 flash）。

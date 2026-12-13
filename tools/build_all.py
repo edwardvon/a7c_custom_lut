@@ -24,7 +24,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 BUILDS = (
-    ("style_menu", ROOT / "src" / "style_menu" / "build.py"),
+    ("page7_menu", ROOT / "src" / "page7_menu" / "shim" / "build.py"),
     ("lut_view_v2", ROOT / "src" / "lut_view_v2" / "build.py"),
     ("fl4_kmod", ROOT / "src" / "fl4_kmod" / "build_fl4.py"),
     ("preload", ROOT / "src" / "zvc_boot" / "build_preload.py"),
@@ -33,13 +33,13 @@ BUILDS = (
 
 OUTPUTS = {
     "zvc_fl4.ko": ROOT / "src" / "fl4_kmod" / "build" / "zvc_fl4.ko",
-    "style_menu.bin": ROOT / "src" / "style_menu" / "build" / "style_menu.bin",
+    "page7.bin": ROOT / "src" / "zvc_boot" / "build" / "page7.bin",
     "lut_view.bin": ROOT / "src" / "lut_view_v2" / "build" / "lut_view_v2.bin",
     "zvc_boot.elf": ROOT / "src" / "zvc_boot" / "build" / "zvc_boot.elf",
     "libzvc_preload.so": ROOT / "src" / "zvc_boot" / "build" / "libzvc_preload.so",
 }
 BOOT_MANIFEST = ROOT / "src" / "zvc_boot" / "build" / "boot_manifest.json"
-BOOT_KEYS = {"KO": "zvc_fl4.ko", "MENU": "style_menu.bin", "VIEW": "lut_view.bin"}
+BOOT_KEYS = {"KO": "zvc_fl4.ko", "P7": "page7.bin", "VIEW": "lut_view.bin"}
 
 
 def gate(path):

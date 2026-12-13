@@ -27,7 +27,7 @@ from camera_install import BOOT_KEYS, BUNDLE, FILES  # noqa: E402
 
 SOURCES = {
     "zvc_fl4.ko": ROOT / "src" / "fl4_kmod" / "build" / "zvc_fl4.ko",
-    "style_menu.bin": ROOT / "src" / "style_menu" / "build" / "style_menu.bin",
+    "page7.bin": ROOT / "src" / "zvc_boot" / "build" / "page7.bin",
     "lut_view.bin": ROOT / "src" / "lut_view_v2" / "build" / "lut_view_v2.bin",
     "zvc_boot.elf": ROOT / "src" / "zvc_boot" / "build" / "zvc_boot.elf",
     "libzvc_preload.so": ROOT / "src" / "zvc_boot" / "build" / "libzvc_preload.so",

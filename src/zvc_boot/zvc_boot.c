@@ -7,7 +7,7 @@
  *   M4.4  gate_sites(): factory bytes in the av-cam image (4 windows)
  *         gate_ui():     factory bytes in viewUnified2.so (7 windows)
  *   M4.5  SIGSTOP + every-tid "State:T " poll (no ptrace)
- *   M4.6  journal (UndoWrite[14]) + reverse rollback, stay frozen on failure
+ *   M4.6  journal (UndoWrite[24]) + reverse rollback, stay frozen on failure
  *   M4.7  atomic write: tmp(0600) -> fsync -> read back -> rename -> dir fsync
  *
  * A7C divergence from the ZV-E10 blueprint: av-cam.bin lives in the kernel
@@ -365,7 +365,8 @@ static int mem_wr_verify(long mfd, u32 addr, const u8 *buf, u32 n)
 /* ---- M4.2: artifact validation (exact length + CRC32) ---- */
 
 static u8 modbuf[ZVC_KO_SIZE + 1u];
-static u8 menu_img[ZVC_MENU_SIZE + 1u];
+/* page7 shim bundle: five region images concatenated in manifest order. */
+static u8 p7_img[ZVC_P7_SIZE + 1u];
 static u8 view_img[ZVC_VIEW_SIZE + 1u];
 
 static int check_image(const char *path, u8 *buf, u32 len, u32 crc)
@@ -395,7 +396,7 @@ static int check_image(const char *path, u8 *buf, u32 len, u32 crc)
 static int load_images(void)
 {
     const char *module = "/setting/zvc/zvc_fl4.ko";
-    const char *menu = "/setting/zvc/style_menu.bin";
+    const char *menu = "/setting/zvc/page7.bin";
     const char *view = "/setting/zvc/lut_view.bin";
 
     if (!ZVC_PAYLOAD_READY) {
@@ -404,7 +405,7 @@ static int load_images(void)
     }
     int rc = check_image(module, modbuf, ZVC_KO_SIZE, ZVC_KO_CRC);
     if (!rc)
-        rc = check_image(menu, menu_img, ZVC_MENU_SIZE, ZVC_MENU_CRC);
+        rc = check_image(menu, p7_img, ZVC_P7_SIZE, ZVC_P7_CRC);
     if (!rc)
         rc = check_image(view, view_img, ZVC_VIEW_SIZE, ZVC_VIEW_CRC);
     if (rc == -2) {
@@ -482,8 +483,11 @@ static int guard_save(ZvcBootGuard *g)
 
 /* ---- M4.6: undo journal + reverse rollback ---- */
 
-#define ZVC_JOURNAL_ENTRIES 14u
-#define ZVC_JOURNAL_BYTES 16384u
+/* page7 injection needs 21 entries: 5 shard regions + P7Cfg + 2 rect slots +
+ * panel blob + 5 panel stubs + 2 LvState words + setText + CautionConfig +
+ * 3 view hooks. Byte total is 15297 (6661 shim + 8508 panel + 128 wired). */
+#define ZVC_JOURNAL_ENTRIES 24u
+#define ZVC_JOURNAL_BYTES 24576u
 
 typedef struct {
     u32 va, n, offset;
@@ -515,13 +519,13 @@ static int journal_write(long fd, u32 va, const u8 *buf, u32 n)
 #if ZVC_HAVE_INJECT
 #include "build/ui_plan.h"
 
-/* A09: cold-boot injection of the menu blob and the LUT view panel into the
- * frozen im.elf. Every write goes through the journal, so a failed step hands
- * the exact pre-image back to rollback(). Both caves are zero-filled dead
- * space in the shipped viewUnified2.so, which inject_ui re-checks at runtime
- * before touching anything. */
+/* A09: cold-boot injection of the page7 shim (five sharded holes) and the LUT
+ * view panel into the frozen im.elf. Every write goes through the journal, so
+ * a failed step hands the exact pre-image back to rollback(). All holes are
+ * zero-filled dead space in the shipped viewUnified2.so and every hook window
+ * still holds the stock bytes, both re-checked at run time before any write. */
 
-static u32 g_ui_cave_menu, g_ui_cave_view;
+static u32 g_ui_view;
 static u32 g_ui_touched;
 
 static int region_zero(long fd, u32 va, u32 n)
@@ -569,9 +573,18 @@ static void wr32(u8 *p, u32 off, u32 v)
     p[off + 3] = (u8)(v >> 24);
 }
 
+/* Longest hook window we install is 16 B (set_root). */
+static int window_is(long fd, u32 va, const u8 *stock, u32 n)
+{
+    static u8 w[16];
+    if (n > sizeof(w) || mem_rd(fd, va, w, n))
+        return 0;
+    return memeq(w, stock, n);
+}
+
 static int inject_ui(long fd, u32 view, u32 libobj)
 {
-    static u8 imgbuf[ZVC_UI_MENU_LEN];
+    u8 cfg[ZVC_UI_P7_CFG_LEN];
     u8 word[4];
 
     if (view != ZVC_UI_VIEW_BASE_EXPECT) {
@@ -579,74 +592,80 @@ static int inject_ui(long fd, u32 view, u32 libobj)
         log_s(" != "); log_hex(ZVC_UI_VIEW_BASE_EXPECT); log_s(", skipped\n");
         return 1;
     }
-    /* fn_open_view is the only runtime pointer the menu blob cannot bind
-     * itself; a wrong libObj base would turn it into a bad jump on confirm. */
+    /* Every baked absolute target (open_view, LvState, reload) and the setText
+     * entry offset below assume this libObj base. */
     if (libobj != ZVC_UI_LIB_OBJ_BASE_EXPECT) {
         log_s("ui inject: libObj base "); log_hex(libobj);
         log_s(" != "); log_hex(ZVC_UI_LIB_OBJ_BASE_EXPECT); log_s(", skipped\n");
         return 1;
     }
-    u32 mbase = view + ZVC_UI_CAVE_MENU;
     u32 vbase = view + ZVC_UI_CAVE_VIEW;
-    u32 sbase = view + ZVC_UI_SETTEXT_CAVE_OFF;
     u32 ebase = libobj + ZVC_UI_SETTEXT_ENTRY_OFF;
-    /* Private row-title resids only render through the setText entry stub, so
-     * a non-stock entry (or a dirty cave B) must skip the whole UI injection
-     * instead of installing a menu whose titles would come out blank. */
-    {
-        u8 entry8[8];
-        if (mem_rd(fd, ebase, entry8, sizeof(entry8)) ||
-            !memeq(entry8, zvc_ui_settext_orig, sizeof(entry8))) {
-            log_s("ui inject: setText entry is not stock, skipped\n");
+
+    /* Any non-stock byte means the window was already patched (or a stale
+     * image is resident): skip the whole UI injection rather than stack hooks. */
+    if (!window_is(fd, ebase, zvc_ui_settext_orig, ZVC_UI_SETTEXT_LEN) ||
+        !window_is(fd, ZVC_UI_P7_CC_VA, zvc_p7_cc_stock, ZVC_UI_P7_CC_LEN)) {
+        log_s("ui inject: setText/CautionConfig window is not stock, skipped\n");
+        return 1;
+    }
+    for (u32 i = 0; i < ZVC_UI_P7_HOOK_COUNT; i++) {
+        const ZvcP7Hook *h = &zvc_p7_hooks[i];
+        if (!window_is(fd, view + h->off, h->stock, h->n)) {
+            log_s("ui inject: "); log_s(h->name);
+            log_s(" window is not stock, skipped\n");
             return 1;
         }
     }
-    if (region_zero(fd, mbase, ZVC_UI_MENU_LEN) != 1 ||
-        region_zero(fd, vbase, ZVC_UI_VIEW_LEN) != 1 ||
-        region_zero(fd, sbase, ZVC_UI_SETTEXT_LEN) != 1) {
-        log_s("ui inject: caves are not zero, skipped\n");
+    /* All dead space must still be zero: the five shard holes, the two rect
+     * slots and the panel cave. */
+    for (u32 i = 0; i < ZVC_UI_P7_REGION_COUNT; i++) {
+        const ZvcP7Region *r = &zvc_p7_regions[i];
+        if (region_zero(fd, view + r->off, r->hole) != 1) {
+            log_s("ui inject: "); log_s(r->name);
+            log_s(" hole is not zero, skipped\n");
+            return 1;
+        }
+    }
+    for (u32 i = 0; i < ZVC_UI_P7_RECT_COUNT; i++) {
+        if (region_zero(fd, view + zvc_p7_rects[i].off,
+                        zvc_p7_rects[i].n) != 1) {
+            log_s("ui inject: rect slot is not zero, skipped\n");
+            return 1;
+        }
+    }
+    if (region_zero(fd, vbase, ZVC_UI_VIEW_LEN) != 1) {
+        log_s("ui inject: panel cave is not zero, skipped\n");
         return 1;
     }
 
-    /* Menu runtime image: re-add the cave VA to each R_ARM_ABS32 self
-     * reference (the blob is linked at 0), bind the five literal-pool jump
-     * words with the Thumb bit set, and link the panel via payload_ctx. */
-    memcp(imgbuf, menu_img, ZVC_UI_MENU_LEN);
-    for (u32 i = 0; i < ZVC_UI_MENU_RELOC_COUNT; i++) {
-        u32 off = zvc_ui_menu_relocs[i];
-        wr32(imgbuf, off, rd32(imgbuf, off) + mbase);
-    }
-    wr32(imgbuf, ZVC_UI_MENU_OFF_FN, (mbase + ZVC_UI_MENU_OFF_PAY_SET) | 1u);
-    wr32(imgbuf, ZVC_UI_MENU_OFF_RES1, (view + ZVC_UI_MENU_RESUME1_VA) | 1u);
-    wr32(imgbuf, ZVC_UI_MENU_OFF_RES2, (view + ZVC_UI_MENU_RESUME2_VA) | 1u);
-    wr32(imgbuf, ZVC_UI_MENU_OFF_FN_ENTER, (mbase + ZVC_UI_MENU_OFF_PAY_ENT) | 1u);
-    wr32(imgbuf, ZVC_UI_MENU_OFF_ENTER_RES,
-         (view + ZVC_UI_MENU_ENTER_RESUME_VA) | 1u);
-    wr32(imgbuf, ZVC_UI_MENU_OFF_CTX + ZVC_UI_MENU_CTX_OPEN_VIEW,
-         (libobj + ZVC_UI_LIB_OBJ_OPEN_VIEW) | 1u);
-    wr32(imgbuf, ZVC_UI_MENU_OFF_CTX + ZVC_UI_MENU_CTX_PANEL_DELTA,
-         vbase - (mbase + ZVC_UI_MENU_OFF_CTX));
-    wr32(imgbuf, ZVC_UI_MENU_OFF_CTX + ZVC_UI_MENU_CTX_PATCH_ROWS,
-         vbase + ZVC_UI_PANEL_PATCH_ROWS_OFF);
-    wr32(imgbuf, ZVC_UI_MENU_OFF_CTX + ZVC_UI_MENU_CTX_ARMED_OFF,
-         ZVC_UI_PANEL_ARMED_OFF);
-    /* LUT 热加载：菜单第三行确认时调用面板 lv_reload_bundle。符号自带 Thumb
-     * 位，故直接写 vbase+off（不再置位），blob 内的调用点只做间接调用。 */
-    wr32(imgbuf, ZVC_UI_MENU_OFF_CTX + ZVC_UI_MENU_CTX_RELOAD,
-         vbase + ZVC_UI_PANEL_RELOAD_OFF);
-
-    g_ui_cave_menu = mbase;
-    g_ui_cave_view = vbase;
+    g_ui_view = view;
     g_ui_touched = 1;
 
-    if (journal_write(fd, mbase, imgbuf, ZVC_UI_MENU_LEN) ||
-        journal_write(fd, view + ZVC_UI_MENU_HOOK_OFF, zvc_ui_menu_hook,
-                      sizeof(zvc_ui_menu_hook)) ||
-        journal_write(fd, view + ZVC_UI_MENU_ENTER_OFF, zvc_ui_menu_enter,
-                      sizeof(zvc_ui_menu_enter)) ||
-        journal_write(fd, vbase, view_img, ZVC_UI_VIEW_LEN) ||
-        journal_write(fd, sbase, zvc_ui_settext_stub,
-                      sizeof(zvc_ui_settext_stub)))
+    /* 1) page7 shim: one slice per hole. The bundle is fixed-VA ET_EXEC linked
+     *    at the hole VAs, so no relocation is applied here. */
+    for (u32 i = 0; i < ZVC_UI_P7_REGION_COUNT; i++) {
+        const ZvcP7Region *r = &zvc_p7_regions[i];
+        if (journal_write(fd, view + r->off, p7_img + r->img_off, r->n))
+            return -1;
+    }
+    /* 2) P7Cfg: the magic is compiled into rd, the five runtime pointers are
+     *    filled here before anything can read them. */
+    wr32(cfg, 0, ZVC_UI_P7_CFG_OPEN_VIEW);
+    wr32(cfg, 4, ZVC_UI_P7_CFG_LV_VA);
+    wr32(cfg, 8, ZVC_UI_P7_CFG_PATCH_ROWS);
+    wr32(cfg, 12, ZVC_UI_P7_CFG_ARMED_OFF);
+    wr32(cfg, 16, ZVC_UI_P7_CFG_RELOAD);
+    if (journal_write(fd, view + ZVC_UI_P7_CFG_OFF + 4, cfg, ZVC_UI_P7_CFG_LEN))
+        return -1;
+    /* 3) tab-row layout slots the stock build never fills. */
+    for (u32 i = 0; i < ZVC_UI_P7_RECT_COUNT; i++) {
+        if (journal_write(fd, view + zvc_p7_rects[i].off,
+                          zvc_p7_rects[i].bytes, zvc_p7_rects[i].n))
+            return -1;
+    }
+    /* 4) LUT panel blob, its five entry stubs and the LvState seed. */
+    if (journal_write(fd, vbase, view_img, ZVC_UI_VIEW_LEN))
         return -1;
     for (u32 i = 0; i < ZVC_UI_VIEW_PATCH_COUNT; i++) {
         const ZvcUiViewPatch *p = &zvc_ui_view_patches[i];
@@ -659,11 +678,20 @@ static int inject_ui(long fd, u32 view, u32 libobj)
     wr32(word, 0, ZVC_UI_LV_NUM_SLOTS);
     if (journal_write(fd, vbase + ZVC_UI_LV_NUM_SLOTS_OFF, word, 4))
         return -1;
-    /* Last write: only now can setText resolve the private title resids. */
-    if (journal_write(fd, ebase, zvc_ui_settext_patch,
-                      sizeof(zvc_ui_settext_patch)))
+    /* 5) Private resids only render through the setText stub, so it lands
+     *    before the rows can be built. */
+    if (journal_write(fd, ebase, zvc_ui_settext_patch, ZVC_UI_SETTEXT_LEN))
         return -1;
-    log_s("ui inject: menu + panel blobs + setText stub installed\n");
+    /* 6) CautionConfig delayed commit, then the hook table in order; set_root
+     *    is last because raising the tab count is what walks the new widgets. */
+    if (journal_write(fd, ZVC_UI_P7_CC_VA, zvc_p7_cc_patch, ZVC_UI_P7_CC_LEN))
+        return -1;
+    for (u32 i = 0; i < ZVC_UI_P7_HOOK_COUNT; i++) {
+        const ZvcP7Hook *h = &zvc_p7_hooks[i];
+        if (journal_write(fd, view + h->off, h->patch, h->n))
+            return -1;
+    }
+    log_s("ui inject: page7 shim + panel + setText installed\n");
     return 0;
 }
 #endif
@@ -678,11 +706,14 @@ static int rollback(long fd)
             failed = 1;
     }
 #if ZVC_HAVE_INJECT
-    /* Both caves are verified all-zero before injection, so force them back
-     * to zero even if one of the cave writes never reached the journal. */
+    /* Every hole is verified all-zero before injection, so force them back to
+     * zero even if one of the writes never reached the journal. */
     if (g_ui_touched) {
-        if (region_zero_fill(fd, g_ui_cave_menu, ZVC_UI_MENU_LEN) ||
-            region_zero_fill(fd, g_ui_cave_view, ZVC_UI_VIEW_LEN))
+        for (u32 i = 0; i < ZVC_UI_P7_REGION_COUNT; i++)
+            if (region_zero_fill(fd, g_ui_view + zvc_p7_regions[i].off,
+                                 zvc_p7_regions[i].hole))
+                failed = 1;
+        if (region_zero_fill(fd, g_ui_view + ZVC_UI_CAVE_VIEW, ZVC_UI_VIEW_LEN))
             failed = 1;
         g_ui_touched = 0;
     }

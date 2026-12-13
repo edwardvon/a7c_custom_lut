@@ -51,12 +51,12 @@ MODES = (
 COMPONENTS = (
     ("zvc_boot.elf", "启动注入器", "完整安装必需"),
     ("zvc_fl4.ko", "成像接管模块", "完整安装必需"),
-    ("style_menu.bin", "菜单扩展", "完整安装必需"),
+    ("page7.bin", "设置菜单第 7 页签", "完整安装必需"),
     ("lut_view.bin", "LUT 面板", "完整安装必需"),
     ("libzvc_preload.so", "启动预加载钩子", "完整安装可选：取消则不自动启用"),
     ("a7c_looks.bin", "滤镜数据", "完整安装可选：取消则保留设备现有 looks"),
 )
-REQUIRED = ("zvc_boot.elf", "zvc_fl4.ko", "style_menu.bin", "lut_view.bin")
+REQUIRED = ("zvc_boot.elf", "zvc_fl4.ko", "page7.bin", "lut_view.bin")
 OPTIONAL = ("libzvc_preload.so", "a7c_looks.bin")
 FONT = ("Microsoft YaHei UI", 9)
 

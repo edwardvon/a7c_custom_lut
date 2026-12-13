@@ -133,7 +133,9 @@ static inline uint32_t zvc_cfg_apply(const ZvcConfigState *c, const uint32_t *id
         if (j < 0 || !zvc_adjust_valid(c->looks[j].adjust))
             continue;
         adj[i] = c->looks[j].adjust;
-        if (c->sharpness[j] >= -9 && c->sharpness[j] <= 9)
+        /* 锐度：-9..+9 为面板旧值域，127 = 跟随原厂（槽 0 同时存原厂基线）。 */
+        if ((c->sharpness[j] >= -9 && c->sharpness[j] <= 9) ||
+            c->sharpness[j] == 127)
             sharp[i] = c->sharpness[j];
         matched++;
     }

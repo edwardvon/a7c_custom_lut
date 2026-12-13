@@ -26,18 +26,25 @@ SRC = HERE / "zvc_boot.c"
 ELF = OUT / "zvc_boot.elf"
 SITES = ROOT / "src" / "sites" / "av-cam-sites.tsv"
 IMAGE = ROOT / "source" / "av-cam.bin"
-MENU_MANIFEST = ROOT / "src" / "style_menu" / "build" / "menu_manifest.json"
+PAGE7_MANIFEST = ROOT / "src" / "page7_menu" / "shim" / "shim_manifest.json"
 VIEW_MANIFEST = ROOT / "src" / "lut_view_v2" / "build" / "lut_view_v2_manifest.json"
 VIEW_LIB = ROOT / "source" / "viewUnified2.so"
 
 IMG_VA_BASE = 0x635C6000
 IMG_PHYS_DELTA = 0x60000000
 
+# The page7 shim is injected as one bundle: the five region images concatenated
+# in shim_manifest order. boot writes each slice into its own hole at run time.
+P7_BUNDLE = OUT / "page7.bin"
+
 PAYLOADS = {
     "KO": ROOT / "src" / "fl4_kmod" / "build" / "zvc_fl4.ko",
-    "MENU": ROOT / "src" / "style_menu" / "build" / "style_menu.bin",
+    "P7": P7_BUNDLE,
     "VIEW": ROOT / "src" / "lut_view_v2" / "build" / "lut_view_v2.bin",
 }
+
+LIB_OBJ_BASE = 0x063DA000
+LIB_OBJ_OPEN_VIEW = 0x140DDC
 
 
 def zig_path():
@@ -115,16 +122,22 @@ def read_ui_gates():
     from the M7/M8 manifests, not hand-copied, and are re-checked against the
     shipped library here."""
     lib = VIEW_LIB.read_bytes()
-    menu = json.loads(MENU_MANIFEST.read_text(encoding="utf-8"))
     view = json.loads(VIEW_MANIFEST.read_text(encoding="utf-8"))
+    p7 = json.loads(PAGE7_MANIFEST.read_text(encoding="utf-8"))
+    base = p7["base_va"]
 
-    rows = [
-        ("menu", int(menu["site"]["gate_va"], 16), menu["site"]["gate_hex"]),
-        ("menu_enter", int(menu["enter_site"]["enter_va"], 16),
-         menu["enter_site"]["enter_hex"]),
-    ]
+    rows = []
     for site in view["sites"]:
         rows.append((site["name"], int(site["va"], 16), site["original"]))
+    # page7 view-side hook windows (set_root / row_draw / enter).  The setText
+    # stub lives in libObj.so and the CautionConfig hook in another library, so
+    # both are verified from absolute VAs inside inject_ui instead.
+    rows.append(("p7_set_root", p7["site"]["hook_va"] - base,
+                 p7["site"]["window_hex"]))
+    rows.append(("p7_row_draw", p7["hook2"]["hook_va"] - base,
+                 p7["hook2"]["window_hex"]))
+    rows.append(("p7_enter", p7["hook5"]["hook_va"] - base,
+                 p7["hook5"]["orig_hex"]))
 
     gates = []
     for name, off, gate_hex in rows:
@@ -134,7 +147,7 @@ def read_ui_gates():
             f"{name}: gate bytes differ from viewUnified2.so"
         gates.append({"name": name, "off": off, "n": len(data), "bytes": data,
                       "occurrences": lib.count(data)})
-    assert len(gates) == 7, f"expected 7 UI hook windows, got {len(gates)}"
+    assert len(gates) == 8, f"expected 8 UI hook windows, got {len(gates)}"
     return gates
 
 
@@ -158,93 +171,158 @@ def payload_state():
     return {k: p.read_bytes() for k, p in present.items()}
 
 
-def generate_ui_plan():
-    """Emit build/ui_plan.h: the A09 menu/panel injection plan for the frozen
-    viewUnified2.so image (runtime base 0x16529000, no ASLR).
+def page7_bundle():
+    """Concatenate the five shim region images in shim_manifest order."""
+    man = json.loads(PAGE7_MANIFEST.read_text(encoding="utf-8"))
+    blobs = []
+    for r in man["regions"]:
+        data = (PAGE7_MANIFEST.parent / r["file"]).read_bytes()
+        assert len(data) == r["len"], f"{r['name']}: region size != manifest"
+        assert hashlib.md5(data).hexdigest() == r["md5"], f"{r['name']}: region md5"
+        blobs.append(data)
+    bundle = b"".join(blobs)
+    assert len(bundle) == man["total_len"], "page7 bundle size != manifest"
+    return bundle, man
 
-    The blobs are not embedded here; boot loads them from /setting/zvc/ at run
-    time and only needs the cave offsets, site patches, menu relocation table and
-    payload_ctx / LvState constants. Everything is re-derived from the manifests
-    and re-checked against the shipped library, so a wrong cave placement, a
-    stale patch or a non-zero cave aborts the build.
+
+def generate_ui_plan():
+    """Emit build/ui_plan.h: the page7 menu + LUT panel injection plan for the
+    frozen viewUnified2.so image (runtime base 0x16529000, no ASLR).
+
+    Blob bytes stay out of the header: boot loads /setting/zvc/page7.bin and
+    /setting/zvc/lut_view.bin, checks length+CRC, then writes each page7 slice
+    into its own hole. Everything is re-derived from the shim/panel manifests
+    and re-checked against the shipped library, so a stale region image, a moved
+    hook window or a non-zero hole aborts the build.
     """
     lib = VIEW_LIB.read_bytes()
-    menu_man = json.loads(MENU_MANIFEST.read_text(encoding="utf-8"))
+    p7 = json.loads(PAGE7_MANIFEST.read_text(encoding="utf-8"))
     view_man = json.loads(VIEW_MANIFEST.read_text(encoding="utf-8"))
-    menu_blob = PAYLOADS["MENU"].read_bytes()
+    bundle = PAYLOADS["P7"].read_bytes()
     view_blob = PAYLOADS["VIEW"].read_bytes()
 
     vu2 = int(view_man["vu2_base"], 16)
     assert vu2 == 0x16529000, f"viewUnified2 base {vu2:#x}"
-    cave_menu = int(menu_man["caves"]["a"]["base"], 16)
+    assert p7["base_va"] == vu2, "page7 shim base != viewUnified2 base"
     cave_view = int(view_man["cave_off"], 16)
-    assert cave_menu % 4 == 0 and cave_view % 4 == 0, "cave base not 4-aligned"
+    assert cave_view % 4 == 0, "panel cave base not 4-aligned"
 
-    assert len(menu_blob) == menu_man["bytes"], "menu blob size != manifest"
-    assert hashlib.md5(menu_blob).hexdigest() == menu_man["md5"], "menu blob md5"
-    assert int(menu_man["caves"]["a"]["usable"], 16) >= len(menu_blob), "menu cave too small"
-    # 菜单 blob 位于面板 12000 B 零区的尾部（见 style_menu/build.py CAVE_A），
-    # 两者同区不同段：面板增长后绝不能压到菜单起点。
-    assert cave_menu >= cave_view + len(view_blob), "menu cave overlaps panel blob"
     assert len(view_blob) == view_man["blob_len"], "view blob size != manifest"
     assert hashlib.md5(view_blob).hexdigest() == view_man["blob_md5"], "view blob md5"
-
-    # Both caves are zero-filled dead space in the shipped library, so the
-    # pre-image a rollback restores (and inject_ui's runtime zero check) is zero.
-    assert set(lib[cave_menu:cave_menu + len(menu_blob)]) == {0}, "menu cave not zero in lib"
     assert set(lib[cave_view:cave_view + len(view_blob)]) == {0}, "view cave not zero in lib"
+    # p7_arm_panel refuses to arm unless the panel blob starts with "LUT2".
+    assert struct.unpack_from("<I", view_blob, 0)[0] == 0x4C555432, "panel LvState magic"
 
-    # setText 入口桩随菜单注入一起安装：桩/文本在 cave B，入口 8 B 跳板在
-    # libObj（无 ASLR）。桩字节由 style_menu/build.py 装配并校验，这里只
-    # 复核尺寸、地址与 cave B 零值，防止 manifest 与发布库脱节。
-    st = menu_man["settext"]
-    st_off = int(st["cave_off"], 16)
-    st_usable = int(menu_man["caves"]["b"]["usable"], 16)
-    stub_bytes = bytes.fromhex(st["stub_hex"])
-    entry_patch = bytes.fromhex(st["patch_hex"])
-    orig8 = bytes.fromhex(st["orig8"])
-    assert st_off == int(menu_man["caves"]["b"]["base"], 16), "setText cave base"
-    assert st_off % 4 == 0, "setText cave base not 4-aligned"
-    assert int(st["cave_va"], 16) == vu2 + st_off, "setText cave VA"
-    assert len(stub_bytes) == st["stub_len"] <= st_usable, "setText stub size"
-    assert hashlib.md5(stub_bytes).hexdigest() == st["stub_md5"], "setText stub md5"
-    assert set(lib[st_off:st_off + len(stub_bytes)]) == {0}, "setText cave not zero in lib"
-    assert len(entry_patch) == 8 and entry_patch[:4] == b"\xdf\xf8\x00\xf0", \
-        "setText entry jump shape"
-    assert struct.unpack_from("<I", entry_patch, 4)[0] == (vu2 + st_off) | 1, \
-        "setText entry jump target"
-    assert len(orig8) == 8, "setText replay bytes"
-    assert int(st["entry_off"], 16) % 2 == 0, "setText entry offset alignment"
+    # --- page7 sharded holes ------------------------------------------------
+    assert len(bundle) == p7["total_len"], "bundle size != manifest"
+    regions = []
+    spans = []
+    img_off = 0
+    for r in p7["regions"]:
+        data = (PAGE7_MANIFEST.parent / r["file"]).read_bytes()
+        off, n, hole = r["va"] - vu2, r["len"], r["hole_len"]
+        assert len(data) == n and hashlib.md5(data).hexdigest() == r["md5"], \
+            f"{r['name']}: region image != manifest"
+        assert bundle[img_off:img_off + n] == data, f"{r['name']}: bundle mismatch"
+        assert 0 <= off and off + hole <= len(lib), f"{r['name']}: hole outside lib"
+        assert n <= hole, f"{r['name']}: image larger than hole"
+        assert set(lib[off:off + hole]) == {0}, f"{r['name']}: hole not zero in lib"
+        assert r["kind"] in ("code", "rw"), f"{r['name']}: bad kind"
+        spans.append((off, off + hole, r["name"]))
+        regions.append({"name": r["name"], "off": off, "img_off": img_off,
+                        "n": n, "hole": hole, "kind": r["kind"]})
+        img_off += n
+    assert len(regions) == 5, f"expected 5 shard regions, got {len(regions)}"
+    assert img_off == len(bundle), "region table does not cover the bundle"
+    spans.sort()
+    for i in range(1, len(spans)):
+        assert spans[i - 1][1] <= spans[i][0], \
+            f"{spans[i - 1][2]} overlaps {spans[i][2]}"
+    # Holes and the panel blob share the first segment and must not overlap.
+    for off, end, name in spans:
+        assert end <= cave_view or cave_view + len(view_blob) <= off, \
+            f"{name} overlaps the panel blob"
 
-    syms = {k: int(v, 16) for k, v in menu_man["symbols"].items()}
-    relocs = [int(r, 16) for r in menu_man["relocations"]]
-    assert len(relocs) == menu_man["reloc_types"]["R_ARM_ABS32"] == 29, "menu reloc count"
-    for off in relocs:
-        assert 0 <= off <= len(menu_blob) - 4, f"menu reloc {off:#x} outside blob"
-        assert struct.unpack_from("<I", menu_blob, off)[0] < len(menu_blob), \
-            f"menu reloc {off:#x} target outside blob"
+    # rd (.data/.bss) is the only writable region and must sit inside the one
+    # page the shim unlocks (rw_page) before touching its globals.
+    rw = [r for r in regions if r["kind"] == "rw"]
+    assert len(rw) == 1, "expected exactly one rw region"
+    rd = rw[0]
+    rw_va, rw_len = p7["rw_page"]["va"], p7["rw_page"]["len"]
+    assert rw_va <= vu2 + rd["off"] and vu2 + rd["off"] + rd["n"] <= rw_va + rw_len, \
+        "rd outside the unlocked rw page"
 
-    # Menu site patches: 8-byte absolute Thumb jump stub (ldr.w pc, [pc, #0] +
-    # literal), padded with nop. The blob's hook trampolines replay the stock
-    # window themselves, so the padding after the stub is never executed.
-    def stub(target):
-        return b"\xdf\xf8\x00\xf0" + struct.pack("<I", target)
+    cfg_off = p7["symbols"]["g_cfg"] - vu2
+    assert rd["off"] <= cfg_off and cfg_off + 24 <= rd["off"] + rd["n"], \
+        "g_cfg outside rd"
+    cfg_img = rd["img_off"] + cfg_off - rd["off"]
+    assert struct.unpack_from("<I", bundle, cfg_img)[0] == 0x4C555437, "g_cfg magic"
+    assert set(bundle[cfg_img + 4:cfg_img + 24]) == {0}, "g_cfg fields not zero"
 
-    s1_off = int(menu_man["site"]["hook_va"], 16)
-    s2_off = int(menu_man["enter_site"]["enter_va"], 16)
-    s1_stock = bytes.fromhex(menu_man["site"]["window_hex"])
-    s2_stock = bytes.fromhex(menu_man["enter_site"]["enter_hex"])
-    assert lib[s1_off:s1_off + len(s1_stock)] == s1_stock, "menu hook stock bytes"
-    assert lib[s2_off:s2_off + len(s2_stock)] == s2_stock, "menu enter stock bytes"
-    assert len(s1_stock) == 16 and len(s2_stock) == 8, "menu window sizes"
-    t1 = (vu2 + cave_menu + (syms["hook_set_root"] & ~1)) | 1
-    t2 = (vu2 + cave_menu + (syms["hook_enter"] & ~1)) | 1
-    menu_hook = stub(t1) + b"\xbf\x00" * 4
-    menu_enter = stub(t2)
-    assert menu_hook != s1_stock and menu_enter != s2_stock, "menu patch == stock"
-    for t in (t1, t2):
-        assert vu2 + cave_menu <= (t & ~1) < vu2 + cave_menu + len(menu_blob), \
-            "menu patch target outside cave"
+    # --- page7 hook windows -------------------------------------------------
+    def target_inside_regions(tgt):
+        return any(vu2 + r["off"] <= (tgt & ~1) < vu2 + r["off"] + r["n"]
+                   for r in regions)
+
+    # set_root comes last: raising the tab count is the step that makes the row
+    # refresher walk the new widgets, so it must be the final write.
+    hook_defs = [
+        ("p7_row_draw", p7["hook2"]["hook_va"], p7["hook2"]["window_hex"],
+         p7["hook2"]["patch_hex"]),
+        ("p7_enter", p7["hook5"]["hook_va"], p7["hook5"]["orig_hex"],
+         p7["hook5"]["patch_hex"]),
+        ("p7_set_root", p7["site"]["hook_va"], p7["site"]["window_hex"],
+         p7["hook_patch_hex"]),
+    ]
+    hooks = []
+    for name, va, stock_hex, patch_hex in hook_defs:
+        off = va - vu2
+        stock, patch = bytes.fromhex(stock_hex), bytes.fromhex(patch_hex)
+        assert len(stock) == len(patch) and len(patch) in (4, 12, 16), f"{name}: size"
+        assert lib[off:off + len(stock)] == stock, f"{name}: stock window != lib"
+        assert patch != stock, f"{name}: patch == stock"
+        if patch[:4] == b"\xdf\xf8\x00\xf0":
+            assert target_inside_regions(struct.unpack_from("<I", patch, 4)[0]), \
+                f"{name}: target outside the shard regions"
+        hooks.append((name, off, stock, patch))
+
+    # setText entry lives in libObj.so; shipping image not in source/, so only
+    # the offset/shape are gated here and inject_ui re-reads the live window.
+    st = p7["hook3"]
+    st_off = st["hook_va"] - LIB_OBJ_BASE
+    assert st_off == 0x1163A4, "setText entry offset"
+    st_stock, st_patch = bytes.fromhex(st["orig_hex"]), bytes.fromhex(st["patch_hex"])
+    assert len(st_stock) == len(st_patch) == st["len"] == 8, "setText window size"
+    assert st_patch != st_stock, "setText patch == stock"
+    assert target_inside_regions(struct.unpack_from("<I", st_patch, 4)[0]), \
+        "setText target outside the shard regions"
+
+    # CautionConfig delayed commit: another library, fixed absolute VA.
+    cc = p7["hook4"]
+    assert cc["hook_va"] - cc["base_va"] == cc["file_off"], "cc hook offset"
+    cc_stock, cc_patch = bytes.fromhex(cc["orig_hex"]), bytes.fromhex(cc["patch_hex"])
+    assert len(cc_stock) == len(cc_patch) == cc["len"] == 4, "cc window size"
+    assert cc_patch != cc_stock, "cc patch == stock"
+
+    rects = []
+    for i, r in enumerate(p7["rect_slots"]):
+        off = r["va"] - vu2
+        stock, body = bytes.fromhex(r["orig_hex"]), bytes.fromhex(r["write_hex"])
+        assert len(stock) == len(body) == r["len"] == 8, f"rect{i}: size"
+        assert r["file_off"] == off, f"rect{i}: file_off != va-base"
+        assert set(lib[off:off + len(stock)]) == {0}, f"rect{i}: slot not zero in lib"
+        rects.append((off, body))
+    assert len(rects) == 2, f"expected 2 rect slots, got {len(rects)}"
+
+    # --- panel sites --------------------------------------------------------
+    patch_rows = int(view_man["symbols"]["lv_patch_rows"], 16)
+    reload_va = int(view_man["symbols"]["lv_reload_bundle"], 16)
+    lv_va = vu2 + cave_view
+    armed_off = view_man["armed_off"]
+    assert lv_va + 0x100 <= patch_rows < lv_va + 0x2EE0, "patch_rows outside LvState"
+    assert lv_va <= reload_va < lv_va + len(view_blob), "reload symbol outside blob"
+    assert 0 < armed_off < 0x4000, "armed offset"
+    open_view = (LIB_OBJ_BASE + LIB_OBJ_OPEN_VIEW) | 1
 
     sites = []
     for site in view_man["sites"]:
@@ -257,91 +335,104 @@ def generate_ui_plan():
         assert patch[:4] == b"\xdf\xf8\x00\xf0", f"{site['name']}: stub encoding changed"
         # 只写 8 B 桩，绝不用 NOP 补到 orig_len：trampoline 回跳点
         # （resume_off）往往紧跟在桩后，补 NOP 会把回跳处要执行的原厂
-        # 指令（如 exit 的 0x2146、render 的 0x8b46）覆盖成 0xbf00，
-        # 进创意风格视图即死机（2026-12-01 实测）。
-        resume_off = int(site["resume_off"], 16)
-        assert resume_off - off >= len(patch), \
+        # 指令覆盖掉，进创意风格视图即死机（2026-12-01 实测）。
+        assert int(site["resume_off"], 16) - off >= len(patch), \
             f"{site['name']}: patch overlaps resume target"
-        body = patch
-        assert body != stock, f"{site['name']}: patch == stock"
-        tgt = struct.unpack_from("<I", patch, 4)[0]
-        assert vu2 + cave_view <= (tgt & ~1) < vu2 + cave_view + len(view_blob), \
+        assert patch != stock, f"{site['name']}: patch == stock"
+        assert lv_va <= (struct.unpack_from("<I", patch, 4)[0] & ~1) < lv_va + len(view_blob), \
             f"{site['name']}: trampoline outside panel cave"
-        sites.append((site["name"], off, body))
+        sites.append((site["name"], off, patch))
     assert len(sites) == 5, f"expected 5 panel sites, got {len(sites)}"
 
-    ctx = syms["payload_ctx"]
-    patch_rows = int(view_man["symbols"]["lv_patch_rows"], 16)
-    active_off = int(view_man["active_word_va"], 16) - (vu2 + cave_view)
-    # 菜单第三行调用的面板热加载入口：符号带 Thumb 位（bit0=1），boot 原样写入
-    # payload_ctx.fn_reload；菜单侧 ((int(*)(void))fn)() 因此进入 Thumb 代码。
-    reload_off = int(view_man["symbols"]["lv_reload_bundle"], 16) - (vu2 + cave_view)
-    assert 0 <= reload_off < len(view_blob), f"reload symbol offset {reload_off:#x}"
+    active_off = int(view_man["active_word_va"], 16) - lv_va
+    reload_off = reload_va - lv_va
 
     out = [
         "/* Generated by src/zvc_boot/build_boot.py; do not edit.\n",
         " *\n",
-        " * A09 UI injection plan for viewUnified2.so (runtime base 0x16529000, no\n",
-        " * ASLR). Cave offsets are relative to that base, so the absolute targets\n",
-        " * baked into the patch words only hold while inject_ui's runtime base\n",
-        " * check matches ZVC_UI_VIEW_BASE_EXPECT. Blob bytes stay out of here: boot\n",
-        " * loads them from /setting/zvc/ and passes the length+CRC check first. */\n",
+        " * page7 menu (five sharded holes) + LUT panel injection plan for\n",
+        " * viewUnified2.so at its fixed runtime base 0x16529000 (no ASLR). The\n",
+        " * absolute targets baked into the patches only hold while inject_ui's\n",
+        " * runtime base checks match. Blob bytes stay out of here: boot loads\n",
+        " * them from /setting/zvc/ and checks length+CRC first. */\n",
         "#pragma once\n",
         "#include <stdint.h>\n\n",
-        f"#define ZVC_UI_VIEW_BASE_EXPECT 0x{vu2:08x}u\n\n",
-        f"#define ZVC_UI_CAVE_MENU 0x{cave_menu:08x}u\n",
+        f"#define ZVC_UI_VIEW_BASE_EXPECT 0x{vu2:08x}u\n",
+        f"#define ZVC_UI_LIB_OBJ_BASE_EXPECT 0x{LIB_OBJ_BASE:08x}u\n",
         f"#define ZVC_UI_CAVE_VIEW 0x{cave_view:08x}u\n",
-        f"#define ZVC_UI_SETTEXT_CAVE_OFF 0x{st_off:08x}u\n",
-        f"#define ZVC_UI_SETTEXT_LEN {len(stub_bytes)}u\n",
-        f"#define ZVC_UI_SETTEXT_ENTRY_OFF 0x{int(st['entry_off'], 16):08x}u\n",
-        f"#define ZVC_UI_MENU_LEN {len(menu_blob)}u\n",
         f"#define ZVC_UI_VIEW_LEN {len(view_blob)}u\n\n",
-        f"#define ZVC_UI_MENU_HOOK_OFF 0x{s1_off:08x}u\n",
-        f"#define ZVC_UI_MENU_ENTER_OFF 0x{s2_off:08x}u\n\n",
-        "/* menu blob symbol offsets (menu_blob.h / menu_manifest.json) */\n",
-        f"#define ZVC_UI_MENU_OFF_FN 0x{syms['hook_fn_set_root']:x}u\n",
-        f"#define ZVC_UI_MENU_OFF_RES1 0x{syms['hook_set_root_resume1']:x}u\n",
-        f"#define ZVC_UI_MENU_OFF_RES2 0x{syms['hook_set_root_resume2']:x}u\n",
-        f"#define ZVC_UI_MENU_OFF_FN_ENTER 0x{syms['hook_fn_enter']:x}u\n",
-        f"#define ZVC_UI_MENU_OFF_ENTER_RES 0x{syms['hook_enter_resume']:x}u\n",
-        f"#define ZVC_UI_MENU_OFF_CTX 0x{ctx:x}u\n",
-        f"#define ZVC_UI_MENU_OFF_PAY_SET 0x{syms['menu_before_set_root']:x}u\n",
-        f"#define ZVC_UI_MENU_OFF_PAY_ENT 0x{syms['menu_before_enter']:x}u\n",
-        f"#define ZVC_UI_MENU_RESUME1_VA 0x{int(menu_man['site']['resume1_va'], 16):08x}u\n",
-        f"#define ZVC_UI_MENU_RESUME2_VA 0x{int(menu_man['site']['resume2_va'], 16):08x}u\n",
-        f"#define ZVC_UI_MENU_ENTER_RESUME_VA "
-        f"0x{int(menu_man['enter_site']['enter_resume_va'], 16):08x}u\n\n",
-        "/* payload_ctx fields (payload.c layout) + panel linkage constants */\n",
-        "#define ZVC_UI_MENU_CTX_OPEN_VIEW 0x28u\n",
-        "#define ZVC_UI_MENU_CTX_PANEL_DELTA 0x38u\n",
-        "#define ZVC_UI_MENU_CTX_PATCH_ROWS 0x3cu\n",
-        "#define ZVC_UI_MENU_CTX_ARMED_OFF 0x40u\n",
-        "/* LUT 热加载：菜单第三行确认时调用面板 lv_reload_bundle（追加区）。 */\n",
-        "#define ZVC_UI_MENU_CTX_RELOAD 0x260u\n",
-        f"#define ZVC_UI_PANEL_RELOAD_OFF 0x{reload_off:x}u\n",
-        "/* One-step menu -> panel jump, same binding as tmp/menu_install.py:\n",
-        " * fn_open_view = libObj + 0x140DDC | 1 (A7C 7216 fixed mapping). */\n",
-        "#define ZVC_UI_LIB_OBJ_BASE_EXPECT 0x063da000u\n",
-        "#define ZVC_UI_LIB_OBJ_OPEN_VIEW 0x140ddcu\n",
-        f"#define ZVC_UI_PANEL_ARMED_OFF {view_man['armed_off']}u\n",
-        f"#define ZVC_UI_PANEL_PATCH_ROWS_OFF 0x{patch_rows - (vu2 + cave_view):x}u\n\n",
-        "/* LvState seeding (blob-relative offsets) */\n",
-        f"#define ZVC_UI_LV_ACTIVE_OFF {active_off}u\n",
-        f"#define ZVC_UI_LV_NUM_SLOTS_OFF {view_man['num_slots_off']}u\n",
-        f"#define ZVC_UI_LV_NUM_SLOTS {view_man['num_slots_default']}u\n",
-        f"#define ZVC_UI_LV_NAMES_OFF {view_man['names_off']}u\n",
-        f"#define ZVC_UI_LV_NAMES_STRIDE {view_man['names_stride']}u\n",
-        f"#define ZVC_UI_LV_NAMES_COUNT {view_man['names_count']}u\n\n",
-        u16_array("zvc_ui_menu_relocs", relocs),
-        f"#define ZVC_UI_MENU_RELOC_COUNT {len(relocs)}u\n\n",
-        c_array("zvc_ui_menu_hook", menu_hook),
-        c_array("zvc_ui_menu_enter", menu_enter),
-        c_array("zvc_ui_settext_orig", orig8),
-        c_array("zvc_ui_settext_stub", stub_bytes),
-        c_array("zvc_ui_settext_patch", entry_patch),
-        "\ntypedef struct { uint32_t off; uint32_t n; const uint8_t *bytes; } "
-        "ZvcUiViewPatch;\n\n",
+        "/* page7 shim bundle: five independent holes in the first segment. */\n",
+        f"#define ZVC_UI_P7_BUNDLE_LEN {len(bundle)}u\n",
+        f"#define ZVC_UI_P7_REGION_COUNT {len(regions)}u\n\n",
+        "typedef struct { const char *name; uint32_t off; uint32_t img_off; "
+        "uint32_t n; uint32_t hole; } ZvcP7Region;\n\n",
+        "static const ZvcP7Region zvc_p7_regions[] = {\n",
     ]
+    out.append(",\n".join(
+        f'    {{ "{r["name"]}", 0x{r["off"]:08x}u, {r["img_off"]}u, '
+        f'{r["n"]}u, {r["hole"]}u }}' for r in regions) + "\n};\n\n")
+
+    out.append("/* view-relative hook windows; the table order is the install "
+               "order and\n * set_root is deliberately last. */\n")
+    out.append("typedef struct { const char *name; uint32_t off; uint32_t n; "
+               "const uint8_t *stock; const uint8_t *patch; } ZvcP7Hook;\n\n")
+    hook_entries = []
+    for name, off, stock, patch in hooks:
+        a_stock, a_patch = f"zvc_p7_{name}_stock", f"zvc_p7_{name}_patch"
+        out.append(c_array(a_stock, stock))
+        out.append(c_array(a_patch, patch))
+        hook_entries.append(f'    {{ "{name}", 0x{off:08x}u, {len(stock)}u, '
+                            f'{a_stock}, {a_patch} }}')
+    out.append("\nstatic const ZvcP7Hook zvc_p7_hooks[] = {\n")
+    out.append(",\n".join(hook_entries) + "\n};\n")
+    out.append(f"#define ZVC_UI_P7_HOOK_COUNT {len(hooks)}u\n\n")
+
+    out.append("/* setText entry stub in libObj.so (8 B jump into the rc region). */\n")
+    out.append(f"#define ZVC_UI_SETTEXT_ENTRY_OFF 0x{st_off:08x}u\n")
+    out.append(f"#define ZVC_UI_SETTEXT_LEN {len(st_stock)}u\n")
+    out.append(c_array("zvc_ui_settext_orig", st_stock))
+    out.append(c_array("zvc_ui_settext_patch", st_patch))
+    out.append("\n")
+
+    out.append("/* CautionConfig delayed commit (fixed absolute VA). */\n")
+    out.append(f"#define ZVC_UI_P7_CC_VA 0x{cc['hook_va']:08x}u\n")
+    out.append(f"#define ZVC_UI_P7_CC_LEN {len(cc_stock)}u\n")
+    out.append(c_array("zvc_p7_cc_stock", cc_stock))
+    out.append(c_array("zvc_p7_cc_patch", cc_patch))
+    out.append("\n")
+
+    out.append("/* rect slots: tab-row layout entries the stock build never fills. */\n")
+    out.append("typedef struct { uint32_t off; uint32_t n; const uint8_t *bytes; } "
+               "ZvcP7Rect;\n\n")
+    rect_entries = []
+    for i, (off, body) in enumerate(rects):
+        array = f"zvc_p7_rect_{i}"
+        out.append(c_array(array, body))
+        rect_entries.append(f'    {{ 0x{off:08x}u, {len(body)}u, {array} }}')
+    out.append("\nstatic const ZvcP7Rect zvc_p7_rects[] = {\n")
+    out.append(",\n".join(rect_entries) + "\n};\n")
+    out.append(f"#define ZVC_UI_P7_RECT_COUNT {len(rects)}u\n\n")
+
+    out.append("/* P7Cfg (rd + 0x22): magic is compiled in, boot fills 20 B at +4. */\n")
+    out.append(f"#define ZVC_UI_P7_CFG_OFF 0x{cfg_off:08x}u\n")
+    out.append("#define ZVC_UI_P7_CFG_LEN 20u\n")
+    out.append(f"#define ZVC_UI_P7_CFG_OPEN_VIEW 0x{open_view:08x}u\n")
+    out.append(f"#define ZVC_UI_P7_CFG_LV_VA 0x{lv_va:08x}u\n")
+    out.append(f"#define ZVC_UI_P7_CFG_PATCH_ROWS 0x{patch_rows:08x}u\n")
+    out.append(f"#define ZVC_UI_P7_CFG_ARMED_OFF {armed_off}u\n")
+    out.append(f"#define ZVC_UI_P7_CFG_RELOAD 0x{reload_va:08x}u\n\n")
+
+    out.append("/* LvState seeding (blob-relative offsets) */\n")
+    out.append(f"#define ZVC_UI_LV_ACTIVE_OFF {active_off}u\n")
+    out.append(f"#define ZVC_UI_LV_NUM_SLOTS_OFF {view_man['num_slots_off']}u\n")
+    out.append(f"#define ZVC_UI_LV_NUM_SLOTS {view_man['num_slots_default']}u\n")
+    out.append(f"#define ZVC_UI_LV_NAMES_OFF {view_man['names_off']}u\n")
+    out.append(f"#define ZVC_UI_LV_NAMES_STRIDE {view_man['names_stride']}u\n")
+    out.append(f"#define ZVC_UI_LV_NAMES_COUNT {view_man['names_count']}u\n")
+    out.append(f"#define ZVC_UI_PANEL_RELOAD_OFF 0x{reload_off:x}u\n\n")
+
+    out.append("typedef struct { uint32_t off; uint32_t n; const uint8_t *bytes; } "
+               "ZvcUiViewPatch;\n\n")
     entries = []
     for name, off, body in sites:
         array = f"zvc_ui_view_patch_{name}"
@@ -352,17 +443,13 @@ def generate_ui_plan():
     out.append(f"#define ZVC_UI_VIEW_PATCH_COUNT {len(sites)}u\n")
 
     info = {
-        "cave_menu_va": hex(vu2 + cave_menu),
-        "cave_view_va": hex(vu2 + cave_view),
-        "menu_hook": menu_hook.hex(),
-        "menu_enter": menu_enter.hex(),
-        "menu_relocs": len(relocs),
+        "cave_view_va": hex(lv_va),
+        "p7_regions": [r["name"] for r in regions],
+        "p7_bundle_len": len(bundle),
+        "p7_cfg_va": hex(vu2 + cfg_off),
         "panel_sites": [s[0] for s in sites],
-        "settext_cave_va": hex(vu2 + st_off),
-        "settext_len": len(stub_bytes),
-        "settext_md5": st["stub_md5"],
-        "settext_entry_va": hex(int(menu_man["settext"]["entry_off"], 16) + 0x063da000),
-        "panel_reload_va": hex(vu2 + cave_view + reload_off),
+        "settext_entry_va": hex(LIB_OBJ_BASE + st_off),
+        "panel_reload_va": hex(reload_va),
     }
     return "".join(out), info
 
@@ -383,7 +470,7 @@ def generate_cfg(gates, ui_gates, payloads):
 
     ready = all(payloads[k] is not None for k in PAYLOADS)
     cfg.append(f"#define ZVC_PAYLOAD_READY {1 if ready else 0}\n")
-    cfg.append("#define ZVC_HAVE_INJECT   1 /* L4 end-to-end: boot injects menu + LUT view */\n")
+    cfg.append("#define ZVC_HAVE_INJECT   1 /* L4 end-to-end: boot injects page7 + LUT view */\n")
     for key in PAYLOADS:
         data = payloads[key]
         size = len(data) if data else 0
@@ -461,6 +548,8 @@ def main():
     image = IMAGE.read_bytes()
     gates = read_gates(image)
     ui_gates = read_ui_gates()
+    bundle, _p7 = page7_bundle()
+    P7_BUNDLE.write_bytes(bundle)
     payloads = payload_state()
     cfg, ready = generate_cfg(gates, ui_gates, payloads)
     (OUT / "boot_cfg.h").write_text(cfg, encoding="utf-8")
@@ -497,9 +586,11 @@ def main():
         "assertions": ["ET_EXEC/EM_ARM/EABI5", "no PT_INTERP", "no dynamic section",
                        "no undefined symbols", "entry=_start",
                        "gate bytes match av-cam.bin", "gate windows globally unique",
-                       "UI gate bytes match viewUnified2.so", "7 UI hook windows",
-                       "ui_plan: patches != stock", "ui_plan: targets inside caves",
-                       "ui_plan: caves zero in lib", "ui_plan: menu relocs inside blob"],
+                       "UI gate bytes match viewUnified2.so", "8 UI hook windows",
+                       "ui_plan: patches != stock", "ui_plan: targets inside shards",
+                       "ui_plan: holes/caves zero in lib", "ui_plan: regions disjoint",
+                       "ui_plan: g_cfg magic + zero fields inside rd",
+                       "ui_plan: rd inside the unlocked rw page"],
     }
     (OUT / "boot_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(json.dumps(manifest, indent=2))

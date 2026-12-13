@@ -14,6 +14,10 @@ source/string_simplifiedchinese.uxc
 training/
 # 构建产物（全部可由源码重建：目标文件、ELF、.ko、载荷 bin、manifest、生成的 .h）
 src/*/build/
+# 第7页签 shim 的产物与部署暂存都在源码旁（deploy_page7.py 读 manifest/regions，暂存走 build/staging）
+src/page7_menu/shim/build/
+src/page7_menu/shim/regions/
+src/page7_menu/shim/shim_manifest.json
 *.o
 __pycache__/
 *.pyc

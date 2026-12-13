@@ -20,6 +20,18 @@ typedef uint8_t u8;
 #define MENU_TABLE      (VU2 + 0xD0076Cu)          /* 组：+0 = 行数组 */
 #define VIEW_UTIL       0x15Cu                     /* CmnMenuTableUtil* */
 #define VIEW_BELT       0x160u                     /* PAS_MenuDataSelectBelt* */
+#define VIEW_WRAPPER    0x154u                     /* 原生 get/submit 的 wrapper */
+
+/* 原生锐度链路（静态实证见 docs 30-.../01 §10.1 与 §十四.2）：
+ *   get(wrapper, view, &style, &box, &contrast, &saturation, &sharpness, 0, 0)
+ *   submit(wrapper, view, style, box, contrast, saturation, sharpness)
+ * 两个都返回 0 = 成功；style_idx/cat 传 0 表示「读相机当前风格」。值域 -5..+5。
+ * box>0 时该页第 5 槽是「褪色」而不是锐度，绝不能在 box>0 下写。 */
+#define FN_STYLE_GET    (VU2 + 0x4881D8u | 1u)
+#define FN_STYLE_SUBMIT (VU2 + 0x48824Cu | 1u)
+#define SHARPNESS_NATIVE 127                       /* 槽值哨兵：跟随原厂基线 */
+#define SHARPNESS_MIN   (-5)
+#define SHARPNESS_MAX   5
 
 /* 阶段 5 交互：belt 同步 / 取 menuId / 光标回正（与原生 0x86CDF0 同一组 PLT）。 */
 #define FN_GET_MENU_ID  (VU2 + 0x188DB8u)          /* ARM PLT：getMenuId() */
@@ -75,6 +87,7 @@ static long lv_sc3(u32 n, u32 a, u32 b, u32 c)
 }
 
 /* blob（代码+state）在 r-xp 页：把起始页起 4 页改为 RWX（幂等）。 */
+__attribute__((noinline))
 static int ensure_rw(void)
 {
     register u32 r0 __asm__("r0") = ((u32)&g_lv) & ~0xFFFu;
@@ -89,6 +102,15 @@ static int ensure_rw(void)
 static int row_vis_active(void)
 {
     return g_lv.num_slots >= 1u && g_lv.num_slots < NUM_SLOTS;
+}
+
+/* 接管判定 = armed 会话锁存。armed 由菜单 payload（page7 shim）在用户按下
+ * 「LUT选择」那一刻置 1，随即由原厂 openView 打开本视图；面板在 lv_on_exit 里
+ * 清零，所以每次进入都要重新按下那一行。原厂「创意风格」入口（同一个视图）
+ * 打开时 armed 为 0，五站点全透传，永远不会被误接管。 */
+static int lv_takeover(void)
+{
+    return g_lv.armed != 0u;
 }
 
 /* M8.7 slot_map：菜单 id / 行号 → 槽号。
@@ -118,11 +140,11 @@ static u32 slot_of_row(u32 row)
 /* 行可见性过滤：原生 set_vis 的唯一调用点在 action 0 体内——它先隐藏全部 19 行，
  * 再按 mode 逐行显示。这里把「行号 >= num_slots」的显示请求降级为隐藏，隐藏因此
  * 发生在原生同一上下文（不在 render 里改布局，3b 首版在 render 调 set_vis 会死机）。
- * M8.6：仅 armed 窗口内过滤；原厂「创意风格」入口（armed=0）必须 19 行全显示。 */
+ * M8.6：仅接管窗口内过滤；原厂「创意风格」入口必须 19 行全显示。 */
 u32 lv_on_setvis(u32 view, i32 row, u32 on)
 {
     (void)view;
-    if (on && g_lv.active && g_lv.armed && row_vis_active() &&
+    if (on && g_lv.active && lv_takeover() && row_vis_active() &&
         (u32)row >= g_lv.num_slots)
         return 0u;
     return on;
@@ -154,14 +176,12 @@ static u32 g_pushing;
 __attribute__((section(".lv_data"), used))
 static u32 g_title_idx = 0xFFFFFFFFu;
 
-/* 运行期诊断（只读回读判读，不参与逻辑）：[0]=轮次 tag，[1]=action 次数，
- * [2..9]=前 8 个 action 号，[10]=光标钩调用数，[11]=接管次数，
- * [12]=接管时 preview_sel，[13]=推后 [list+0x1030]，[14]=推后 [gl+0x340]，
- * [15]=入口首帧 render 时的 getMenuId，[16]=标题跟随次数，[17]=末次跟随 idx，
- * [18..20]=最近一次跟随时的 view/belt/util 指针（用于运行期 dump diff）。 */
-#define DBG_N 24u
+/* 相机原厂锐度基线（-5..+5；127 = 尚未取得）。只在第一次 get 成功后锁定：
+ * 相机自己会保留上一次 submit 的锐度，之后再从相机读到的就不是「原厂」。
+ * 取到的基线同时写进槽 0 的 sharpness，由 zvc.cfg 持久化，使跨会话「关闭」
+ * 仍能恢复原厂值。 */
 __attribute__((section(".lv_data"), used))
-static u32 g_dbg[DBG_N];
+static i32 g_native_sharpness = SHARPNESS_NATIVE;
 
 /* 只改名称 resid：叶子行 = row[+0x0C]；分类行显示的是「该组当前选中子项」的名字
  * （2026-11-29 实测：g16 显示 child[7]，g13-15 显示 child[0]），故把 6 组全部
@@ -361,7 +381,57 @@ static i32 clamp_val(i32 v, i32 lo, i32 hi)
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
-/* 原生值域：褪色 0..9，其余 -9..9（锐度在 A7C 不应用，只显示）。 */
+/* 槽值 → 有效锐度（面板显示与下发的同一口径）。
+ * 127 = 跟随原厂：优先运行期基线，其次 cfg 里槽 0 存过的基线，最后 0（A7C
+ * 原厂默认值）。 */
+static i32 effective_sharpness(u32 sel)
+{
+    i32 v = (sel < NUM_SLOTS) ? g_lv.sharpness[sel] : SHARPNESS_NATIVE;
+    if (v == SHARPNESS_NATIVE) {
+        if (g_native_sharpness != SHARPNESS_NATIVE)
+            v = g_native_sharpness;
+        else if (g_lv.sharpness[0] != (int8_t)SHARPNESS_NATIVE)
+            v = g_lv.sharpness[0];
+        else
+            v = 0;
+    }
+    return clamp_val(v, SHARPNESS_MIN, SHARPNESS_MAX);
+}
+
+/* 把 want 写到相机原生锐度（want == SHARPNESS_NATIVE 表示「恢复原厂基线」）。
+ * 返回 0 = 成功或按原厂语义跳过；负值 = 失败（调用方不改面板值）。
+ * 只在 box<=0 时下发：box>0 的页面上第 5 槽是「褪色」，写它会把褪色改坏。 */
+static int push_sharpness(u32 view, i32 want)
+{
+    u32 wrapper = *(volatile u32 *)(view + VIEW_WRAPPER);
+    i32 style = 0, box = 0, c = 0, s = 0, stock = SHARPNESS_NATIVE;
+    if (!wrapper)
+        return -19;
+    int rc = ((int (*)(u32, u32, i32 *, i32 *, i32 *, i32 *, i32 *, i32, i32))
+              FN_STYLE_GET)(wrapper, view, &style, &box, &c, &s, &stock, 0, 0);
+    if (rc != 0)
+        return (rc < 0) ? rc : -22;
+    if (box > 0)
+        return 0;
+    /* 原厂基线只在第一次 get 时锁定，并写进槽 0 交给 cfg 持久化。 */
+    if (g_native_sharpness == SHARPNESS_NATIVE) {
+        if (g_lv.sharpness[0] != (int8_t)SHARPNESS_NATIVE)
+            g_native_sharpness = g_lv.sharpness[0];
+        else if (stock != SHARPNESS_NATIVE)
+            g_native_sharpness = clamp_val(stock, SHARPNESS_MIN, SHARPNESS_MAX);
+        else
+            g_native_sharpness = 0;
+        g_lv.sharpness[0] = (int8_t)g_native_sharpness;
+    }
+    if (want == SHARPNESS_NATIVE)
+        want = g_native_sharpness;
+    want = clamp_val(want, SHARPNESS_MIN, SHARPNESS_MAX);
+    rc = ((int (*)(u32, u32, i32, i32, i32, i32, i32))FN_STYLE_SUBMIT)(
+        wrapper, view, style, box, c, s, want);
+    return (rc == 0) ? 0 : ((rc < 0) ? rc : -22);
+}
+
+/* 原生值域：褪色 0..9，其余 -9..9；锐度走相机原生 -5..+5，127 解析成基线。 */
 static i32 row_value(u32 sel, u32 row)
 {
     const ZvcLookAdjust *a = &g_lv.adjust[sel];
@@ -371,7 +441,7 @@ static i32 row_value(u32 sel, u32 row)
     case ROW_SHADOW:     return a->shadows;
     case ROW_FADE:       return (int8_t)a->fade;
     case ROW_SATURATION: return a->saturation;
-    default:             return g_lv.sharpness[sel];
+    default:             return effective_sharpness(sel);
     }
 }
 
@@ -841,12 +911,19 @@ static int cfg_save_atomic(u32 sel)
 }
 
 /* V2-52：提交下发当前预览槽；失败返回负值（面板保持并回显）。 */
-static int commit_preview(void)
+static int commit_preview(u32 view)
 {
     u32 sel = g_lv.preview_sel;
     int apply_rc = 0;
     if (sel < NUM_SLOTS)
         apply_rc = apply_slot(sel, &g_lv.adjust[sel]);
+    /* 锐度：槽 0（关闭）下发 127 ⇒ 恢复原厂基线；其余槽下发各自的值。
+     * 放在落盘之前——首次下发会把取到的原厂基线写进槽 0，需要一起持久化。 */
+    if (sel < NUM_SLOTS) {
+        int rc = push_sharpness(view, g_lv.sharpness[sel]);
+        if (rc < 0 && apply_rc >= 0)
+            apply_rc = rc;
+    }
     /* V2-53：下发失败不阻止持久化。无 kmod 时 fd 0x7E5D 恒 EBADF，
      * 但用户设定仍应落盘、退出时按新值回滚；下发错误只记 last_error
      * 供诊断，不让 UI 误报「保存失败」。
@@ -874,7 +951,7 @@ static int commit_preview(void)
 
 /* C08：取消（非「确定」退出）回滚到上次已保存值；预览槽号也一并回到已保存槽，
  * 避免重进面板时高亮还停在刚被取消的那个槽（2026-11-30 用户实测反馈）。 */
-static void rollback_preview(void)
+static void rollback_preview(u32 view)
 {
     for (u32 i = 0; i < NUM_SLOTS; i++) {
         copy_adjust(&g_lv.adjust[i], &g_lv.saved_adjust[i]);
@@ -883,6 +960,9 @@ static void rollback_preview(void)
     if (g_lv.saved_sel < NUM_SLOTS)
         g_lv.preview_sel = g_lv.saved_sel;
     apply_slot(g_lv.saved_sel, &g_lv.saved_adjust[g_lv.saved_sel]);
+    /* 锐度同步回已保存槽（已保存槽是「关闭」时即恢复原厂基线）。 */
+    if (g_lv.saved_sel < NUM_SLOTS)
+        push_sharpness(view, g_lv.saved_sharpness[g_lv.saved_sel]);
     g_lv.last_name_row = 0xFFFFFFFFu;
     g_title_idx = 0xFFFFFFFFu;
 }
@@ -908,7 +988,6 @@ static void render_adjustments(u32 view)
     u32 sel = g_lv.preview_sel;
     if (sel >= NUM_SLOTS)
         sel = 0u;
-    u32 found = 0u;
     /* 行名只在焦点或槽位变化时重写（last_name_row 存「焦点|槽<<8」键）。 */
     u32 f = g_lv.focus_row;
     u32 key = f | (sel << 8);
@@ -920,13 +999,14 @@ static void render_adjustments(u32 view)
         u32 w = widget_cast_btn(widget_getw(view, row_wid[row]));
         if (!w)
             continue;
-        found |= 1u << (row - 1u);
         if (sel == 0u) {
             widget_show(w, 0);
             continue;
         }
-        i32 lo = (row == ROW_FADE) ? 0 : -9;
-        i32 v = clamp_val(row_value(sel, row), lo, 9);
+        i32 lo = (row == ROW_FADE) ? 0
+                                 : (row == ROW_SHARPNESS ? SHARPNESS_MIN : -9);
+        i32 hi = (row == ROW_SHARPNESS) ? SHARPNESS_MAX : 9;
+        i32 v = clamp_val(row_value(sel, row), lo, hi);
         u32 focus = (row == g_lv.focus_row) ? 1u : 0u;
         u32 is_box = (row == ROW_HIGHLIGHT || row == ROW_SHADOW || row == ROW_FADE);
         u32 xy[2] = { k_row_x[row - 1u], k_row_y };
@@ -941,18 +1021,9 @@ static void render_adjustments(u32 view)
         widget_set_hi(w, (i32)focus);
         if (v > 5 || v < -5)
             widget_set_wide(w, v);
-        widget_arrows(w, v <= lo, v >= 9);
+        widget_arrows(w, v <= lo, v >= hi);
         widget_pos(w + WID_VALUE_TEXT, vxy);
-        if (row == ROW_CONTRAST) {
-            /* 诊断（只读）：对比度格落位后的 (disp|hi)/当前值/本地坐标/缩放。 */
-            g_lv.diag[2] = *(volatile u32 *)(w + 0x1D8u);
-            g_lv.diag[3] = *(volatile u32 *)(w + 0x1DCu);
-            g_lv.diag[4] = *(volatile u32 *)(w + 0x4Cu);
-            g_lv.diag[5] = *(volatile u32 *)(w + 0x50u);
-            g_lv.diag[6] = *(volatile u32 *)(w + 0x54u);
-        }
     }
-    g_lv.diag[1] = found;
 
     u32 lbl = widget_cast_lbl(widget_getw(view, WID_ADJ_LBL));
     if (lbl) {
@@ -972,12 +1043,9 @@ static void render_adjustments(u32 view)
             }
         }
     }
-    /* 诊断位：bit0 icon、bit1 frame1、bit2 frame2、bit3 行名 label。 */
-    g_lv.diag[7] = (icon ? 1u : 0u) | (frame1 ? 2u : 0u) |
-                   (frame2 ? 4u : 0u) | (lbl ? 8u : 0u);
 }
 
-/* V2-50：控件态上下/转盘改当前行值；锐度只显示（LUT 包没有锐度字段）。 */
+/* V2-50：控件态上下/转盘改当前行值；锐度走相机原生 get/submit（-5..+5）。 */
 static void bump_value(u32 view, i32 delta)
 {
     u32 f = g_lv.focus_row;
@@ -1000,9 +1068,16 @@ static void bump_value(u32 view, i32 delta)
         }
         apply_slot(sel, &g_lv.adjust[sel]);
     } else if (f == ROW_SHARPNESS) {
-        /* LUT 包没有锐度字段：只改面板显示值，不下发相机（与 v1 行为一致）。 */
-        g_lv.sharpness[sel] =
-            (int8_t)clamp_val((i32)g_lv.sharpness[sel] + delta, -9, 9);
+        /* 下发失败不落值：保持面板显示与相机一致（与蓝本同款）。 */
+        i32 v = clamp_val(effective_sharpness(sel) + delta, SHARPNESS_MIN,
+                          SHARPNESS_MAX);
+        int rc = push_sharpness(view, v);
+        if (rc < 0) {
+            g_lv.last_error = (u32)(-rc);
+            render_adjustments(view);
+            return;
+        }
+        g_lv.sharpness[sel] = (int8_t)v;
     } else {
         return;
     }
@@ -1040,7 +1115,7 @@ static u32 g_title_follow;
  *   0x01AB1A80 = label1（[view+0x168]!=0 时可见）
  *   0xB93B403B = label2（[view+0x168]==0 时可见）
  * 两者在原生里都被赋「同一串」当前项名，故直接给两者都写，无需判 +0x168。
- * 之前只写 label2，实测切到「关闭」时写成功（g_dbg[16]=1）却看不到变化，
+ * 之前只写 label2，实测切到「关闭」时写成功却看不到变化，
  * 正是因为本次可见的是 label1。文本子控件 = label+0x1D8
  * （与底部行名 label 同一套 GN_Label::setTextDirect 约定）。 */
 #define WID_NAME_LBL_A 0x01AB1A80u
@@ -1080,8 +1155,6 @@ static void set_title_to(u32 view, u32 idx)
     /* 重要（2026-11-30 实测）：这里必须置 vis_dirty。它同时是「确定」分支
      * 的判据，撤掉会让确定走空路径、失败提示又被风格态隐藏（表现为按键无反应）。 */
     g_lv.vis_dirty = 1u;
-    g_dbg[16]++;
-    g_dbg[17] = idx;
 }
 
 /* 当前高亮项。主判据用 belt 内嵌 grid 的可见高亮（single select pos，
@@ -1095,7 +1168,6 @@ static u32 current_highlight(u32 view)
     u32 util = *(volatile u32 *)(view + VIEW_UTIL);
     if (belt) {
         u32 pos = *(volatile u32 *)(belt + BELT_GRIDLIST + 0x340u);
-        g_dbg[14] = pos; /* 诊断：最近一次 grid 可见高亮 pos */
         u32 slot = slot_of_row(pos);
         if (slot != SLOT_NONE)
             return slot;
@@ -1108,7 +1180,6 @@ static u32 current_highlight(u32 view)
     }
     if (util) {
         i32 mid = (i32)(int8_t)((u32 (*)(u32))FN_GET_MENU_ID)(util);
-        g_dbg[13] = (u32)mid; /* 诊断：最近一次 getMenuId */
         u32 slot = slot_of_menu_id(mid);
         if (slot != SLOT_NONE)
             return slot;
@@ -1123,8 +1194,6 @@ static void follow_belt_title(u32 view)
     if (g_lv.num_slots == 0u || g_lv.num_slots > NUM_SLOTS)
         return;
     u32 idx = current_highlight(view);
-    g_dbg[18] = view;
-    g_dbg[19] = idx; /* 诊断：解析出的高亮项 */
     if (idx == 0xFFFFFFFFu || idx == g_title_idx)
         return; /* 未变化：保留 g_title_follow，等下次事件再试 */
     set_title_to(view, idx);
@@ -1133,22 +1202,15 @@ static void follow_belt_title(u32 view)
 
 int lv_on_action(u32 view, u32 action, u32 param)
 {
-    /* M8.6 入口门控：armed 只由菜单 payload 在确认自定义「微调量」后置 1。
-     * armed=0（原厂「创意风格」入口）时五站点全透传，原生行表零改动。 */
-    if (!g_lv.active || !g_lv.armed)
+    /* M8.6 入口门控：只有菜单 payload 在按下「LUT选择」时武装过才接管。
+     * 原厂「创意风格」入口时 armed=0，五站点全透传，原生行表零改动。 */
+    if (!g_lv.active || !lv_takeover())
         return 0;
     if (g_lv.num_slots == 0u || g_lv.num_slots > NUM_SLOTS)
         return 0;
     if (ensure_rw() != 0)
         return 0;
     ensure_defaults();
-    /* 诊断：action 总数与前 8 个（滚动覆盖最近 8 个，重进也能看到）。 */
-    g_dbg[1]++;
-    g_dbg[2u + (g_dbg[1] & 7u)] = action;
-    if (action == 10u || action == 20u || action == 21u) {
-        g_dbg[20] = param;   /* 滚动动作的 param（判方向用） */
-        g_dbg[21] = action;
-    }
     /* 上一格滚动若已生效，在任一后续动作入口补一次跟随（覆盖「先滚动后到事件」
      * 的时序）；读的是 getMenuId，无副作用。 */
     if (action != 0u && g_lv.focus_row == 0u && g_title_follow != 0u)
@@ -1158,8 +1220,12 @@ int lv_on_action(u32 view, u32 action, u32 param)
     case 0u:
         if (!*(volatile u32 *)(view + VIEW_UTIL))
             return 0;
-        for (u32 i = 0; i < DBG_N; i++) /* .bss 跨次注入不清零，入口显式清 */
-            g_dbg[i] = 0u;
+        /* 锐度默认 = 跟随原厂（127）；cfg 里槽 0 存的基线由 cfg_load_apply 读回。
+         * blob 的 .lv_data 跨次注入不清零，必须先重置再套 cfg。 */
+        for (u32 i = 0; i < NUM_SLOTS; i++) {
+            g_lv.sharpness[i] = (int8_t)SHARPNESS_NATIVE;
+            g_lv.saved_sharpness[i] = (int8_t)SHARPNESS_NATIVE;
+        }
         patch_names();
 #if LV_CFG_IO
         /* E02：冷启动后首次进入面板时恢复上次提交的 19 槽微调（按 look_id，
@@ -1185,7 +1251,6 @@ int lv_on_action(u32 view, u32 action, u32 param)
         g_pushing = 0u;
         g_title_idx = 0xFFFFFFFFu;
         g_title_follow = 0u;
-        g_dbg[0] = 8u;
         g_lv.last_name_row = 0xFFFFFFFFu;
         return 0;
 
@@ -1210,10 +1275,6 @@ int lv_on_action(u32 view, u32 action, u32 param)
 
     case 10u: /* 转盘：风格态滚 belt 的唯一动作（原厂该 action 体为空函数） */
         if (g_lv.focus_row == 0u) {
-            if (param >= 0x1000u && (param & 3u) == 0u) { /* 诊断：事件对象前两字 */
-                g_dbg[22] = *(volatile u32 *)param;
-                g_dbg[23] = *((volatile u32 *)param + 1);
-            }
             g_title_follow = 1u; /* 标脏：滚动生效后的伴随事件里再读新索引 */
             g_align = 0u; /* 滚动不触发整页重绘，入口窗口必须在此撤防，
                            * 否则 follow 永远被窗口闸挡住（实测 align 恒 3） */
@@ -1269,6 +1330,12 @@ int lv_on_action(u32 view, u32 action, u32 param)
             g_lv.last_error = (rc < 0) ? (u32)(-rc) : 0u;
         }
         g_lv.preview_sel = slot;
+        /* 锐度随槽切换同步下发：槽 0 即「关闭」⇒ 恢复原厂基线。 */
+        {
+            int rc = push_sharpness(view, g_lv.sharpness[slot]);
+            if (rc < 0 && g_lv.last_error == 0u)
+                g_lv.last_error = (u32)(-rc);
+        }
         g_lv.last_name_row = 0xFFFFFFFFu;
         g_title_idx = 0xFFFFFFFFu; /* 强制写一次标题名（不要被去重挡掉） */
         set_title_to(view, slot);
@@ -1294,7 +1361,7 @@ int lv_on_action(u32 view, u32 action, u32 param)
                 }
             }
         }
-        if (commit_preview() < 0) {
+        if (commit_preview(view) < 0) {
             u32 lbl = widget_cast_lbl(widget_getw(view, WID_ADJ_LBL));
             if (lbl)
                 label_set_text(lbl + 0x1D8u,
@@ -1318,7 +1385,6 @@ int lv_on_action(u32 view, u32 action, u32 param)
 
 void lv_on_exit(u32 view)
 {
-    (void)view;
     if (!g_lv.active || !g_lv.armed)
         return;
     if (ensure_rw() != 0)
@@ -1326,12 +1392,12 @@ void lv_on_exit(u32 view)
     /* C08：只有「确定」(action 1) 才提交；MENU/左键/半按快门等退出均视为取消，
      * 一律回滚到上次已保存值（用户定案：半按快门退出不是提交语义）。 */
     if (!g_lv.confirmed)
-        rollback_preview();
+        rollback_preview(view);
     restore_names();
     g_lv.confirmed = 0u;
     /* M8.6：退出即撤防。本面板与原厂「创意风格」共用 ViewCreativeStyle，
      * armed=0 后五站点全部透传，原厂入口（19 行/6 格/切换）完全不受影响；
-     * 下次经自定义「微调量」进入时由菜单 payload 重新置 armed。
+     * 下次由菜单 payload 在按下「LUT选择」时重新置 armed。
      * 焦点归零：下次进入由风格态 case 0 重新设置。 */
     g_lv.armed = 0u;
     g_lv.focus_row = 0u;
@@ -1351,11 +1417,10 @@ void lv_on_exit(u32 view)
 i32 lv_on_cursor(u32 view, i32 value, i32 item)
 {
     (void)value;
-    /* 先门控再写诊断：blob 页在 armed 会话外仍是 r-xp，未 ensure_rw 前
+    /* 先门控再写全局：blob 页在接管窗口外仍是 r-xp，未 ensure_rw 前
      * 任何全局写都会触发段错误（原厂入口必须零写入）。 */
-    if (!g_lv.active || !g_lv.armed)
+    if (!g_lv.active || !lv_takeover())
         return -1;
-    g_dbg[10]++;
     /* 风格态、非入口窗口：光标刷新若晚于滚动到达，这里补一次标题跟随。 */
     if (item == 0 && g_lv.focus_row == 0u && g_title_follow != 0u &&
         (g_align & 1u) == 0u)
@@ -1385,28 +1450,22 @@ i32 lv_on_cursor(u32 view, i32 value, i32 item)
                 belt + 0x410u, (i32)g_lv.preview_sel);
             ((void (*)(u32, i32, i32))FN_GRID_SETSEL)(
                 belt + BELT_GRIDLIST, (i32)g_lv.preview_sel, 1);
-            g_dbg[13] = *(volatile u32 *)(belt + 0x410u + 0x1030u);
-            g_dbg[14] = *(volatile u32 *)(belt + BELT_GRIDLIST + 0x340u);
             g_pushing = 0u;
         }
     }
-    g_dbg[11]++;
-    g_dbg[12] = g_lv.preview_sel;
     return (i32)g_lv.preview_sel;
 }
 
 int lv_on_render(u32 view)
 {
-    if (!g_lv.active || !g_lv.armed)
+    if (!g_lv.active || !lv_takeover())
         return 0;
     if (ensure_rw() != 0)
         return 0;
     render_adjustments(view);
     follow_belt_title(view);
-    g_lv.diag[0]++; /* 渲染计数：运行期证据（不落 flash） */
+    g_lv.diag[0]++; /* 渲染计数：入口接管窗口的时基（不落 flash） */
     if (g_align & 1u) {
-        u32 util = *(volatile u32 *)(view + VIEW_UTIL);
-        g_dbg[15] = util ? ((u32 (*)(u32))FN_GET_MENU_ID)(util) : 0xFFFFFFFFu;
         /* 窗口结束：入口后经历两帧 render 即撤防（不依赖帧内先后顺序）。 */
         if (g_lv.diag[0] - g_align_base >= 2u)
             g_align = 0u;

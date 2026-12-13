@@ -7,7 +7,7 @@ v2 新增断言：
   - LvState 大小 <= 2048 B（st_size），active 字位于 blob+8 且构建态为 0；
   - armed 字位于 blob+0x554 且构建态为 0（M8.6 入口门控）；
   - look_id 表位于 blob+0x558（19×4 B）且构建态全 0（C03，安装器写入）；
-  - blob <= 9000 B；
+  - blob <= 8632 B（page7 rbig hole 起点 0x9E6260，不可越过）；
   - lv_patch_rows 落在 [g_lv+0x100, g_lv+0x2EE0)（M7 payload 的硬上界）。
 
 产物：
@@ -47,7 +47,7 @@ ROWS_HI = 0x2EE0             # M7 payload 写死的上界（11904）
 ARMED_OFF = 0x554            # LvState.armed（M8.6 入口门控，见 lv_state.h 断言）
 LOOK_IDS_OFF = 0x558         # LvState.look_id（C03，见 lv_state.h 断言）
 LOOK_IDS_COUNT = 19          # = NUM_SLOTS
-BLOB_MAX = 9000
+BLOB_MAX = 8632              # 0x9E6260 - CAVE_OFF：page7 rbig hole 的起点，不可越过
 
 # ViewCreativeStyle 入口站点（模块内偏移 / 原字节实测 / 重放后回跳偏移）。
 # 原字节由 tmp/m8v2/probe_elf.py 对真实固件逐字节读取：action/cursor 8 B 签名
@@ -77,7 +77,7 @@ def resume_va(s: dict) -> int:
 
 FW = ROOT / "source" / "viewUnified2.so"
 
-REQUIRED_SYMS = ({"g_lv", "g_dbg", "lv_on_action", "lv_on_exit", "lv_on_cursor",
+REQUIRED_SYMS = ({"g_lv", "lv_on_action", "lv_on_exit", "lv_on_cursor",
                   "lv_on_render", "lv_patch_rows", "lv_reload_bundle"}
                  | {s["sym"] for s in SITES})
 

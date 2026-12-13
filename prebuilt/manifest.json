@@ -4,17 +4,17 @@
       "bytes": 16200,
       "sha256": "0a5be9044bf0ac1417c41e052ea9cf003e4b61456eef07266715b19b959946c9"
     },
-    "style_menu.bin": {
-      "bytes": 1584,
-      "sha256": "f466aadf3ca96212072b6326716e7a02ba6e6e2f603c42811bfb0b859622e983"
+    "page7.bin": {
+      "bytes": 6699,
+      "sha256": "84e0a33ba1f1139bf7a797b3b82686d72934c6d69fa554a41c4ea951a1d2e4e1"
     },
     "lut_view.bin": {
-      "bytes": 8632,
-      "sha256": "c3abb98e683228956743e70106a2de8f0cbd54e15d68ab501ce1f33681a641d6"
+      "bytes": 8508,
+      "sha256": "e9961822f16d13f9ff5c4a5c0d6c85320daba738cc9148ea15562f98e31c221c"
     },
     "zvc_boot.elf": {
-      "bytes": 19536,
-      "sha256": "61f16e09941de6e8a64f9e9ed7ebe5f170c5972f01a43c992a5037d822df93f5"
+      "bytes": 20052,
+      "sha256": "7cdb973f255bfb4fa75485d602ff8c20a4d48625fd9b81fc6b84336700ea8fd0"
     },
     "libzvc_preload.so": {
       "bytes": 2852,

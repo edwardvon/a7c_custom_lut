@@ -47,7 +47,7 @@ python tools/setup.py --mode install --ip <相机IP>  # Wi-Fi
 ```
 
 5. **重启相机**：使用 `busybox reboot -f`（强制重启，不等待 `im.elf` 退出），或手动关机再开机。
-6. 进入 `MENU` 第一组菜单第 14 页，确认「LUT选择」能打开面板。
+6. 按 `MENU` 进入设置菜单，切到第 7 个页签（最右侧），确认「LUT选择」能打开面板。
 
 后续换滤镜、临时试用与恢复见第 6、7 节。
 
@@ -61,7 +61,7 @@ python tools/setup.py --mode install --ip <相机IP>  # Wi-Fi
 | `/setting/zvc/libzvc_preload.so` | 开机入口：45 秒门控、单次 claim、在 `/setting/zvc` 拉起启动器 |
 | `/setting/zvc/zvc_boot.elf` | 启动器：校验载荷长度与 CRC、门禁、守卫、journal 回滚、注入菜单与面板 |
 | `/setting/zvc/zvc_fl4.ko` | 成像模块：在四个调用点接管矩阵／色度、预览 Gamma、照片 Gamma、色彩网格 |
-| `/setting/zvc/style_menu.bin` | 菜单载荷：在原生创意风格页追加两行入口 |
+| `/setting/zvc/page7.bin` | 菜单载荷：设置菜单第 7 页签，两行 `LUT选择` / `LUT刷新` |
 | `/setting/zvc/lut_view.bin` | 面板载荷：18 槽选择、实时预览与七项微调 |
 | `/setting/zvc/a7c_looks.bin` | 滤镜包：默认 `a7c_retrained18_newV3.2-gr4-v2`（18 款，v2 容器），升级默认保留 |
 | `/setting/zvc/zvc.cfg` | 微调配置：`ZVCA` v1，268 B，逐槽持久化，升级默认保留 |
@@ -163,20 +163,19 @@ USB 服务模式写入时会打印逐文件进度条；相机在此期间反复�
 
 ## 5. 冷启动验收
 
-开机后进入 `MENU` 第一组菜单第 14 页，应看到原厂 3 行之后新增：
+开机后按 `MENU` 进入设置菜单，切到第 7 个页签，应看到两行：
 
 ```text
 LUT选择     [调整 / 取消]
-LUT刷新     [执行，标题显示结果]
+LUT刷新     [执行，右侧显示结果]
 ```
 
-确认「LUT选择」能打开 LUT 面板，且第 1 项为「关闭」、其后 18 款名称正常，即表示启动链、菜单注入与面板接管均已生效。
-（更早的版本这里还有一行「LUT包」，因无实际功能已停用。）
+确认「LUT选择」能打开 LUT 面板，且第 1 项为「关闭」、其后 18 款名称正常；对「LUT刷新」按 OK 应直接在该行右侧显示结果、不弹「关闭/取消」副菜单。
 
 ## 6. 换滤镜与临时试用
 
 热导入只写 `/tmp`，不修改持久化安装；重启后自动回到机内已安装的滤镜包。推送完成后到 `MENU`
-第一组菜单第 14 页选「LUT刷新」，行标题会显示「刷新成功 / 已是最新 / 未找到」；同一开机周期只接受一次导入。Wi-Fi 通道：
+设置菜单第 7 页签选「LUT刷新」并按 OK，行右侧直接显示「刷新成功 / 已是最新 / 未找到」（不弹副菜单）；同一开机周期只接受一次导入。Wi-Fi 通道：
 
 ```bash
 python tools/runtime.py import looks/a7c_retrained18_newV3.2-gr4-v2-1209-18b3efbf.bin --transport wifi --ip <相机IP>
@@ -255,7 +254,7 @@ python tools/persist.py uninstall --purge --transport wifi --ip <IP>
 
 安装过程中如果我要插拔 USB、操作相机或冷启动，先停下来提示我。写入或回读异常时立即停写，运行 python tools/persist.py status 或 python tools/persist.py uninstall --purge --dry-run 核对现状，重启用 busybox reboot -f。
 
-安装完成后，告诉我如何手动关机再开机、如何在 MENU 第一组菜单第 14 页打开「LUT选择」，以及如何用 runtime.py import 换滤镜、用 a7c.disable 或 setup.py --mode cleanup 恢复原厂。
+安装完成后，告诉我如何手动关机再开机、如何在设置菜单第 7 页签打开「LUT选择」，以及如何用 runtime.py import 换滤镜、用 a7c.disable 或 setup.py --mode cleanup 恢复原厂。
 ```
 
 ### 9.3 Agent 必须遵守的边界

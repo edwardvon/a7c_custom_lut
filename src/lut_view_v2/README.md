@@ -10,11 +10,13 @@
 
 | 产物 | 大小 | MD5 / 关键值 | 说明 |
 |---|---:|---|---|
-| `build/lut_view_v2.bin` | 7216 B | md5 `cbf26cf1004cfe08c6bf93a1ee1af4a2` | 注入镜像 |
+| `build/lut_view_v2.bin` | 8508 B | md5 `4f3f1f31c81623fd8020c17902b97357` | 注入镜像 |
 | `build/lut_view_v2_manifest.json` | — | — | 5 站点、cave、状态偏移、断言 |
 
 镜像链接基址 `0x16529000`，落在 cave `0x9E40A8`，运行时 VA `0x16F0D0A8`。
-`state_size=1444`，`data_size=1878`（含 BSS/状态区）。
+`state_size=1444`，`data_size=1786`（含 BSS/状态区）。
+cave 实际归面板所有的只有 8632 B（`0x9E6260` 起是 page7 的 `rbig` 洞），
+`build.py` 用 `BLOB_MAX=8632` 硬断言，`install.py` 的零区校验/清零同样截到 8632 B。
 
 ## 接管的 5 个站点
 
@@ -39,7 +41,7 @@
 | `num_slots` | +24 | 默认 19，`--looks N` 写 `N+1` |
 | `focus_row` | +28 | 0..7 |
 | `adjust[]` | +32 | 每槽 6 B，stride 6 |
-| `sharpness[]` | +260 | 每槽 1 B |
+| `sharpness[]` | +260 | 每槽 1 B；127 = 跟随原厂，槽 0 同时存原厂基线 |
 | `names[]` | +756 | 19×32 B UTF-8 |
 | `armed` | +1364 (`0x554`) | 菜单一次串联用，消费后清零 |
 | `ids[]` | +1368 (`0x558`) | 19×4 B 稳定 look id |
@@ -75,9 +77,23 @@
   `saved_sel`，并 `apply_slot(saved_sel)` 恢复已保存槽。
 - `--preview N` 只做临时预览，不落配置；退出预览时恢复。
 
+### 2.1 锐度（A7C 原生 get/submit）
+
+锐度不走 LUT 包，而是复刻原生 `ViewCreativeStyle` 的下发链路
+`0x4881D8 get` / `0x48824C submit`（wrapper = `[view+0x154]`）：
+
+- 槽值 `127` = 跟随原厂。首次 `get` 成功时锁定原厂基线并写进槽 0，由
+  `/setting/zvc/zvc.cfg` 持久化；因此「关闭」（槽 0）下发的就是原厂值。
+- 面板显示 `−5..+5`（原生值域），`row_value` 把 127 解析成基线；箭头在 ±5 收边。
+- 切换槽（action 16）、确定（action 1）、取消回滚与 `bump` 都只走
+  `push_sharpness(view, want)`；`bump` 下发失败不落值，`last_error` 记录负返回值。
+- `get` 的 `box>0`（高光/阴影/褪色页）时第 5 槽是「褪色」，绝不下发锐度。
+
+
 ### 3. 菜单联动
 
-`style_menu` 的进入钩子调用 `fn_open_view(0x20, 0)`，面板检查 `armed` 后消费一次。
+`page7.bin`（设置菜单第 7 页签的 `LUT选择` 行）调用 `fn_open_view(0x20, 0)`，面板检查 `armed` 后消费一次；
+该四元组由 `zvc_boot` 填进 shim 的 `g_cfg`（退役的 `style_menu` 曾用同样的入口）。
 `armed` 只在 `armed_off < 0x4000` 且 magic=`LUT2` 时有效，防止陈旧状态误开面板。
 
 ## 关键参数与来源
@@ -85,7 +101,7 @@
 | 参数 | 值 | 来源 |
 |---|---|---|
 | viewUnified2 基址 | `0x16529000` | `docs/30-.../03`，checksum 锁定 |
-| cave | `0x9E40A8`，12000 B 连续零区 | `docs/30-.../02`；`build.py` 逐字节断言全零 |
+| cave | `0x9E40A8`，12000 B 连续零区；面板配额 8632 B | `docs/30-.../02`；`build.py` 逐字节断言全零 |
 | 5 站点 VA/原字节/恢复点 | 见上表 | `docs/30-.../03` + `lut_view_v2_manifest.json` |
 | 槽数 | 19（slot 0 = 关闭） | viewUnified2 原生槽数 |
 | 状态大小 | 1444 B | `state_size` 断言 |

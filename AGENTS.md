@@ -22,7 +22,7 @@
 | 路径 | 作用 | 关键点 |
 |---|---|---|
 | `src/zvc_boot/libzvc_preload.c` | `ld.so.preload` 拉起的最小 .so | 在 `im.elf` 早期入口 `SIGSTOP` 主线程，执行 `/setting/zvc/zvc_boot.elf`，超时放行；`/setting/zvc/a7c.disable` 存在时直接放行 |
-| `src/zvc_boot/zvc_boot.c` | freestanding ARM 启动器/注入器 | 守卫记录（28 B，`pending_cnt>=2` 熔断）、逐产物长度+CRC、`gate_sites()`（av-cam 4 窗口）、`gate_ui()`（viewUnified2.so 7 窗口）、`SIGSTOP`+全 tid 轮询、journal 回滚（`UndoWrite[14]`，失败保持冻结）、原子写 |
+| `src/zvc_boot/zvc_boot.c` | freestanding ARM 启动器/注入器 | 守卫记录（28 B，`pending_cnt>=2` 熔断）、逐产物长度+CRC、`gate_sites()`（av-cam 4 窗口）、`gate_ui()`（viewUnified2.so 8 窗口）、`SIGSTOP`+全 tid 轮询、journal 回滚（`UndoWrite[24]`，失败保持冻结）、原子写 |
 | `src/zvc_boot/build_boot.py` | 生成 `boot_cfg.h` + `zvc_boot.elf` | 从 `src/sites/av-cam-sites.tsv`、固件与各组件 `build/*_manifest.json` 读取站点与 CRC；写入 `ZVC_HAVE_INJECT 1` |
 | `src/zvc_boot/build_preload.py` | 构建 `libzvc_preload.so` | 工具链解析顺序：`ZVC_ARM_TOOLCHAIN` → `ZVC_ZIG` → PATH |
 | `src/fl4_kmod/module_fl4.c` | 内核模块主体 | 四站点打补丁、双缓冲、参数混合、fd 通道 |
@@ -32,7 +32,8 @@
 | `src/fl4_kmod/dyn_look.h` | 运行期 ABI | fd 码、`ZvcLookSlotPacket`、`ZvcLookAdjust`、`ZvcLiveSnapshot` |
 | `src/fl4_kmod/fl4_ctl.c` | 设备侧控制 CLI | `sel N` / `stat` / `mask` / `adj` / `tone` / `load` / `apply` / `catalog` |
 | `src/fl4_kmod/load_looks.c` | 设备侧滤镜包加载器 | 解码 `ZVLOOK01` 并与 `catalog` 控制码交互 |
-| `src/style_menu/` | 原生菜单载荷 | 注入 `viewUnified2.so`；菜单文本 id 必须能在 `.uxc` 中解析，图标 id 必须存在于 SO |
+| `src/style_menu/` | 退役的原生菜单载荷 | 曾在 tab1 第 14 页追加两行；已不在构建链（被 `src/page7_menu` 取代），源码保留作对照 |
+| `src/page7_menu/` | 设置菜单第 7 页签载荷 | 五个固定零洞的分片（`shim/`，`page7.bin`）；两行 `LUT选择`/`LUT刷新`，经 `g_cfg` 调面板 `fn_open_view` / `fn_reload` |
 | `src/lut_view_v2/` | 微调面板 v2 | 18 槽 UI、提交写 `/setting/zvc/zvc.cfg`；`lut_view_v2.bin` 安装时改名为 `lut_view.bin` |
 | `src/sd_import/` | SD 热导入源码 | **预留，未接入任何构建**；改动前先确认是否要正式接线 |
 | `src/sites/av-cam-sites.tsv` | 站点表（VA/长度/原始字节/门禁签名） | 构建期唯一真源，boot 与模块共享 |
@@ -58,7 +59,7 @@ python tools/build_all.py --prebuilt  # 校验通过后组装 prebuilt/ + manife
 单独构建时的依赖顺序（仅用于调单个模块；发布仍须走 `build_all.py`）：
 
 ```bash
-python src/style_menu/build.py        # → style_menu.bin + menu_manifest.json
+python src/page7_menu/shim/build.py    # → regions/*.bin + shim_manifest.json（boot 并成 page7.bin）
 python src/lut_view_v2/build.py       # → lut_view_v2.bin + manifest
 python src/fl4_kmod/build_fl4.py      # → zvc_fl4.ko + fl4_sites.h（校验 av-cam.bin）
 python src/zvc_boot/build_preload.py  # → libzvc_preload.so
@@ -70,7 +71,7 @@ python tools/make_prebuilt.py         # → prebuilt/ + manifest.json
 
 顺序不能乱：`build_boot.py` 会把菜单/面板/模块的字节数与 CRC 烧进 `boot_cfg.h`，任何上游产物变化都必须重跑它。所有构建都会对固件做门禁校验，校验失败即中止。
 
-**载荷门禁**：boot 把 `zvc_fl4.ko` / `style_menu.bin` / `lut_view.bin` 的字节数与 CRC32 烧进 `boot_cfg.h`，启动时逐个比对；任何一项不符就拒绝加载并回滚。所有载荷与启动器都平铺在 `/setting/zvc/`，没有代际子目录。
+**载荷门禁**：boot 把 `zvc_fl4.ko` / `page7.bin` / `lut_view.bin` 的字节数与 CRC32 烧进 `boot_cfg.h`，启动时逐个比对；任何一项不符就拒绝加载并回滚。所有载荷与启动器都平铺在 `/setting/zvc/`，没有代际子目录。
 
 ## 4. 运行期拓扑
 
@@ -86,14 +87,14 @@ python tools/make_prebuilt.py         # → prebuilt/ + manifest.json
 ├─ a7c_boot.guard                      # 28 B 启动守卫记录
 ├─ a7c.disable                         # 存在即整体旁路
 ├─ a7c.notri                           # 存在则 v2 包只开四路（不启用三组色度）
-├─ zvc_fl4.ko  style_menu.bin  lut_view.bin
+├─ zvc_fl4.ko  page7.bin  lut_view.bin
 ```
 
 启动序列：`ld.so` 读 preload → `libzvc_preload.so` 在 `im.elf` 早期入口停住主进程 → 执行 `zvc_boot.elf` → 校验守卫/长度/CRC/站点 → 读取 `/setting/zvc/` 下的模块/菜单/面板 → `insmod` 模块并注入菜单与面板 → 恢复进程。任一步失败：反向回滚已写项，保持冻结，不继续启动。成功一轮后清除守卫。
 
 **fd 控制通道**（`dyn_look.h`）：`0x7E57 SEL`、`0x7E58 MASK`、`0x7E59 STAT`、`0x7E5A ADJ`、`0x7E5B TONE`、`0x7E5C LOAD`、`0x7E5D APPLY`、`0x7E5E CATALOG`；catalog 控制码 `0x100 COMMIT` / `0x101 ABORT` / `0x102 MATCH`。
 
-**四个 hook**（枚举顺序 `ZVC_COORD / ZVC_PHOTO_GAMMA / ZVC_PREVIEW_GAMMA / ZVC_GRID`）：站点在 `av-cam.bin` 中，地址/长度/原始字节由 `src/fl4_kmod/build/fl4_sites.h` 生成（VA `0x63DFD206` 12 B、`0x63C43778` 14 B、`0x63E2F24C` 14 B、`0x63E00E84` 12 B），`MASK` 位与枚举顺序一一对应。UI 侧另有 7 个窗口在 `viewUnified2.so`（运行期基址 `0x16529000`，无 ASLR），由 `gate_ui()` 校验。
+**四个 hook**（枚举顺序 `ZVC_COORD / ZVC_PHOTO_GAMMA / ZVC_PREVIEW_GAMMA / ZVC_GRID`）：站点在 `av-cam.bin` 中，地址/长度/原始字节由 `src/fl4_kmod/build/fl4_sites.h` 生成（VA `0x63DFD206` 12 B、`0x63C43778` 14 B、`0x63E2F24C` 14 B、`0x63E00E84` 12 B），`MASK` 位与枚举顺序一一对应。UI 侧另有 8 个窗口在 `viewUnified2.so`（运行期基址 `0x16529000`，无 ASLR），由 `gate_ui()` 校验。
 
 ## 5. 数据格式（ABI）
 

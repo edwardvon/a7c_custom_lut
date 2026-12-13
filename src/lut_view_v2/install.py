@@ -7,8 +7,8 @@ render 剩余 4 字节保持原样（trampoline 已重放）。
 
 流程：
   1. push build/lut_view_v2.bin -> /tmp/lutv.bin，push 生成的设备脚本
-  2. 设备端校验：pid、viewUnified2 基址 == 0x16529000、cave (blob 长度 + 512) 全零、
-     各站点 8 字节为原厂或本版补丁
+  2. 设备端校验：pid、viewUnified2 基址 == 0x16529000、cave (blob 长度 + 512，
+     上限 8632 B) 全零、各站点 8 字节为原厂或本版补丁
   3. SIGSTOP 并等待全部线程进入 T 态 -> 写 blob -> 写各站点 -> 回读 md5
      -> 可选写 g_lv.active=1 -> CONT
   4. 任一步不符则自动还原全部站点与 cave
@@ -22,7 +22,8 @@ V2-32：`--looks N`（0..18）会同时写 g_lv.num_slots = N+1，
 阶段 4（V2-40..44）测试注入（可选，均需 --preview N）：
   --preview N            预览槽号（写 g_lv.preview_sel；0 = 关闭槽）
   --focus N              焦点位 0..7（写 g_lv.focus_row）
-  --vals "c,h,s,f,sa,sh" 对比度,高光,阴影,褪色,饱和度,锐度（写 adjust[槽] + sharpness[槽]）
+  --vals "c,h,s,f,sa,sh" 对比度,高光,阴影,褪色,饱和度,锐度（写 adjust[槽] + sharpness[槽]；
+                         锐度 -5..+5，127 = 跟随相机原厂）
   --strength N           强度 1..10（写 adjust[槽].strength10）
 
 槽名（动态名字，可与上面参数同时使用）：
@@ -52,6 +53,13 @@ CAM = WORKSPACE / "a7c_wifi_agent" / "cam.py"
 REMOTE_BLOB = "/tmp/lutv.bin"
 REMOTE_SH = "/tmp/lutv_install.sh"
 ZERO_SLACK = 512
+# cave 0x9E40A8 起只有 8632 B 归面板所有：其后 0x9E6260 是 page7 的 rbig hole，
+# 运行期那里已被 page7 blob 占用。零区校验/清零一律不得越过该边界。
+PANEL_LIMIT = 0x9E6260 - 0x9E40A8   # 8632
+
+
+def zero_span(length: int) -> int:
+    return min(length + ZERO_SLACK, PANEL_LIMIT)
 
 
 def m5(data: bytes) -> str:
@@ -146,10 +154,10 @@ def parse_state_writes(manifest: dict) -> list[tuple[int, bytes]]:
         if len(parts) != 6:
             raise SystemExit("--vals 需要 6 个整数：对比度,高光,阴影,褪色,饱和度,锐度")
         names = ("对比度", "高光", "阴影", "褪色", "饱和度", "锐度")
-        bounds = ((-9, 9), (-9, 9), (-9, 9), (0, 9), (-9, 9), (-9, 9))
+        bounds = ((-9, 9), (-9, 9), (-9, 9), (0, 9), (-9, 9), (-5, 5))
         for nm, val, (lo, hi) in zip(names, parts, bounds):
-            if not lo <= val <= hi:
-                raise SystemExit(f"{nm} 超出 {lo}..{hi}")
+            if not lo <= val <= hi and not (nm == "锐度" and val == 127):
+                raise SystemExit(f"{nm} 超出 {lo}..{hi}（锐度另有 127 = 跟随原厂）")
         c, h, sh, fd, sa, sharp = parts
         st = 10
         if strength is not None:
@@ -339,7 +347,7 @@ def deploy_script(sites: list[dict], md5: str, length: int, cave_off: int,
                   num_slots: int | None = None, ns_off: int = 0x18,
                   state_writes: list[tuple[int, bytes]] | None = None) -> str:
     n = len(sites)
-    zero_len = length + ZERO_SLACK
+    zero_len = zero_span(length)
     t = subst(BASE, {"cave_off_hex": f"{cave_off:#x}"})
     t += site_decls(sites)
     t += 'echo "pid=$P vu2=0x$B cave=0x$(printf %x $C)"\n'
@@ -507,9 +515,9 @@ echo "== lutv activate end"
 
 
 def check_script(sites: list[dict], cave_off: int, length: int) -> str:
-    """只读核对：pid / 基址 / cave (blob+512) 全零 / 各站点原厂或补丁。"""
+    """只读核对：pid / 基址 / cave (blob+512，上限 8632) 全零 / 各站点原厂或补丁。"""
     n = len(sites)
-    zero_len = length + ZERO_SLACK
+    zero_len = zero_span(length)
     t = subst(BASE, {"cave_off_hex": f"{cave_off:#x}"})
     t += "".join("S%d=$((0x$B + 0x%X))\nSTOCK%d=%s\nNEW%d=%s\n" % (
         i, s["off"], i, m5(s["stock8"]), i, m5(s["patch"])) for i, s in enumerate(sites))
@@ -531,7 +539,7 @@ def check_script(sites: list[dict], cave_off: int, length: int) -> str:
 
 def undo_script(sites: list[dict], cave_off: int, length: int) -> str:
     n = len(sites)
-    zero_len = length + ZERO_SLACK
+    zero_len = zero_span(length)
     t = subst(BASE, {"cave_off_hex": f"{cave_off:#x}"})
     t += "".join("S%d=$((0x$B + 0x%X))\nSTOCK%d=%s\nOCT%d=\"%s\"\n" % (
         i, s["off"], i, m5(s["stock8"]), i, octets(s["orig"]))

@@ -27,9 +27,9 @@ PRELOAD_LINE = b"/setting/zvc/libzvc_preload.so"
 DISABLED = f"{DEVICE_DIR}/a7c.disable"
 BUNDLE = "a7c_looks.bin"
 # Companion payloads boot loads and verifies (byte count + CRC32) on start.
-COMPANIONS = ("zvc_fl4.ko", "style_menu.bin", "lut_view.bin")
+COMPANIONS = ("zvc_fl4.ko", "page7.bin", "lut_view.bin")
 # boot_manifest.json keys these payloads by role, not by file name.
-BOOT_KEYS = {"KO": "zvc_fl4.ko", "MENU": "style_menu.bin", "VIEW": "lut_view.bin"}
+BOOT_KEYS = {"KO": "zvc_fl4.ko", "P7": "page7.bin", "VIEW": "lut_view.bin"}
 FLAT = (BUNDLE, "zvc_boot.elf", "libzvc_preload.so")
 FILES = (*COMPANIONS, *FLAT)
 CONFIG = f"{DEVICE_DIR}/zvc.cfg"
