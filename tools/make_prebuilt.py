@@ -102,7 +102,7 @@ def main():
     p = argparse.ArgumentParser(description="assemble prebuilt/ from build outputs")
     p.add_argument("--out", type=Path, default=ROOT / "prebuilt")
     p.add_argument("--bundle", type=Path,
-                   default=ROOT / "looks" / "a7c_retrained18_newV3.2-gr4-v2-1209-18b3efbf.bin")
+                   default=ROOT / "looks" / "a7c_retrained18_newsrc_v17_hybrid_v2-1215-601b20c6.bin")
     p.add_argument("--refresh", action="store_true",
                    help="re-seal manifest.json from the files already in --out (no rebuild)")
     args = p.parse_args()

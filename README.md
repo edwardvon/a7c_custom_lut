@@ -31,10 +31,8 @@
 
 ## 当前状态
 
-- **预置滤镜包已换为 newV3.2 的 v2 包**（`prebuilt/a7c_looks.bin`，39696 B，MD5 `F6504123…`，源文件 `a7c_retrained18_newV3.2-gr4-v2-1209-18b3efbf.bin`）：18 槽、v2 容器 24 项动态色度（base / Δ1 白炽灯 / Δ2 阴影），按机身原生色度自动选组以适配白平衡；基包为 newV3.2，GR 两槽按 gr4 重训。
-- **滤镜调整训练权重后重新训练**：基包按调整后的训练权重整体重训，18 槽配方一并更新。
-- **修复理光 GR 正负片问题**：GR\_Positive / GR\_Negative 两槽随重训一并修正。
-- **v1 容器回退包**（`a7c_retrained18_newV3.2-gr4-1209-6f363b71.bin` 38832 B，与 v2 的 GR 修正同源，仅 8 项色度）。
+- **预置滤镜包已换为 v17 混合基线**（`prebuilt/a7c_looks.bin`，39696 B，MD5 `7ddbe3d5112a52c777767e9a8105d576`，源文件 `looks/a7c_retrained18_newsrc_v17_hybrid_v2-1215-601b20c6.bin`）：18 槽、v2 容器 24 项动态色度（base / Δ1 白炽灯 / Δ2 阴影），按机身原生色度自动选组以适配白平衡；槽 1–8 取 v14 配方，槽 9–16 为 v17 新源富士（lichtzeichner / Seim / MTriton / Stuart 目标源），槽 17/18 为 v17 理光 GR。
+- **富士目标源重训**：富士 9–16 换用新目标源重训，改善旧版暗部压死与反差过大；`looks/` 仅保留该基线包，旧候选包已移出仓库。
 - **ISO 低于 100 的曝光异常已修复**（2026-12-11）：look 曲线改为重锚到相机原生 tone 曲线，ISO 50/80 的成片亮度恢复正常且与 look 互不干扰。
 - **菜单入口迁到设置菜单第 7 页签（12-13）**：不再是旧版「创意风格」第 14 页的嫁接，两行为「LUT选择 / LUT刷新」，`LUT刷新` 按 OK 直接显示结果；微调里的锐度复用原厂创意风格锐度控件，幅度 ±5。
 - **仅支持固件 2.02**；2.03 尚未完成整链实机验证。
@@ -103,7 +101,7 @@
 - **mask 位**：`0x1` 矩阵、`0x2` 色度、`0x4` Gamma、`0x8` 网格、`0x10` 自适应、`0x20` 三组；`0x10` 与 `0x20` 互斥（同时置位报 `-EINVAL`），`0x2f` 为四路 + 三组。
 - **持久开关**：启动时灌入 v2 包并提交后自动写 `MASK=0x2f`，每次开机重放；`/setting/zvc/a7c.notri` 存在时只开四路（退回固定 8 项，包仍为 v2）。面板没有开关。
 - **标定向量**：参考向量与 Δ1/Δ2 是 A7C 本机实测值（`tools/look/a7c_calibration.json`、`src/fl4_kmod/dyn_look.h`），换机型或固件须考虑重测。
-- **包与生成**：当前预置包 `looks/a7c_retrained18_newV3.2-gr4-v2-1209-18b3efbf.bin`（39696 B，MD5 `f6504123…`），2026-12-12 起覆盖 `prebuilt/a7c_looks.bin`；此后由 `python tools/look/calibrate_a7c.py --v1 <基包> --out <v2 包>` 生成 v2 容器（24 项色度）再放入 prebuilt。
+- **包与生成**：当前基线包 `looks/a7c_retrained18_newsrc_v17_hybrid_v2-1215-601b20c6.bin`（39696 B，MD5 `7ddbe3d5…`），即 `prebuilt/a7c_looks.bin`；由 `new_training_v11` 管线按槽生成（槽 1–8 取 v14、槽 9–18 取 v17）后放入 prebuilt，换包后运行 `python -B tools/make_prebuilt.py --refresh` 重封 manifest。
 - **验证状态**：格式与离线 27 项单测（`tools/test_look_v2.py`）全绿，三态读回 `delta=0/1/2` 符合预期，v1 兼容通过；逐槽、色卡三光源、长时稳定、取景/直出对比等实拍项尚未做。
 
 ## 兼容性与已知限制
@@ -133,7 +131,7 @@
 
 - `src/`：预加载器、启动器、内核模块、菜单与面板载荷、SD 导入预留层、构建期站点表。
 - `tools/`：`setup.py` 交互式安装、`persist.py` 持久化、`runtime.py` 运行期、热导入、构建与打包。
-- `looks/`：默认滤镜包与历史版本。
+- `looks/`：当前基线滤镜包（v17 混合包）。
 - `prebuilt/`：预编译载荷（`a7c_looks.bin` 即当前 v2 滤镜包）与安装清单。
 - `training/`：A7C 四段拟合与重训流水线，说明见 [training/README.md](training/README.md)。
 - `docs/`：原理、站点、验收与训练笔记（仅本地开发分支，不随发布同步）。

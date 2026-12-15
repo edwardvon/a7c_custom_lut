@@ -63,7 +63,7 @@ python tools/setup.py --mode install --ip <相机IP>  # Wi-Fi
 | `/setting/zvc/zvc_fl4.ko` | 成像模块：在四个调用点接管矩阵／色度、预览 Gamma、照片 Gamma、色彩网格 |
 | `/setting/zvc/page7.bin` | 菜单载荷：设置菜单第 7 页签，两行 `LUT选择` / `LUT刷新` |
 | `/setting/zvc/lut_view.bin` | 面板载荷：18 槽选择、实时预览与七项微调 |
-| `/setting/zvc/a7c_looks.bin` | 滤镜包：默认 `a7c_retrained18_newV3.2-gr4-v2`（18 款，v2 容器），升级默认保留 |
+| `/setting/zvc/a7c_looks.bin` | 滤镜包：默认 `a7c_retrained18_newsrc_v17_hybrid_v2-1215-601b20c6`（18 款，v2 容器），升级默认保留 |
 | `/setting/zvc/zvc.cfg` | 微调配置：`ZVCA` v1，268 B，逐槽持久化，升级默认保留 |
 | `/setting/zvc/install.json` | 安装清单：文件列表（逐文件 md5）、备份与回滚信息 |
 | `/setting/zvc/a7c.disable` | 软禁用标记：存在时预加载器直接放行，不注入 |
@@ -178,13 +178,13 @@ LUT刷新     [执行，右侧显示结果]
 设置菜单第 7 页签选「LUT刷新」并按 OK，行右侧直接显示「刷新成功 / 已是最新 / 未找到」（不弹副菜单）；同一开机周期只接受一次导入。Wi-Fi 通道：
 
 ```bash
-python tools/runtime.py import looks/a7c_retrained18_newV3.2-gr4-v2-1209-18b3efbf.bin --transport wifi --ip <相机IP>
+python tools/runtime.py import looks/a7c_retrained18_newsrc_v17_hybrid_v2-1215-601b20c6.bin --transport wifi --ip <相机IP>
 ```
 
 USB 服务模式（需要本机已有 `pmca_control.py`）：
 
 ```bash
-python tools/runtime.py import looks/a7c_retrained18_newV3.2-gr4-v2-1209-18b3efbf.bin --transport svc
+python tools/runtime.py import looks/a7c_retrained18_newsrc_v17_hybrid_v2-1215-601b20c6.bin --transport svc
 ```
 
 运行期激活适合临时试用：它会把载荷写入 `/setting/zvc`，但不写 `/etc/ld.so.preload`，仅当前这次开机生效；要求当前不存在 zvc preload 行，重启后恢复原厂 UI。
