@@ -7,15 +7,11 @@
  * enter.  Every trampoline (shim_hook.S) replays the stock window verbatim, so
  * menu semantics outside the pseudo tab are unchanged.
  *
- * The pseudo page carries two rows.  Both are our own value rows, so their OK
- * reaches the enter hook: "LUT选择" arms the LUT panel (armed=1 in LvState) and
- * opens view 0x20 through viewManagerIf::openView; the panel consumes the arm
- * on entry and clears it on exit, so the stock 创意风格 entry (same view) is
- * never taken over.  Arming happens only on that key press, never while tabs or
- * rows are drawn.  "LUT刷新" runs the bundle reload from the enter hook and
- * shows the return code in the row value.  Both paths need g_cfg, filled by the
- * installer (or boot) before set_root; while it is zero "LUT选择" falls back to
- * the stock popup and "LUT刷新" leaves the value blank.
+ * 该 shim 只做原厂菜单适配：入口文案/token 由核心 zvc_ui_page7_entries 提供，
+ * 每次 set_root 都重查以支持 SD 热插拔，最多渲染 PAGE7_ROWS=3 行动态入口
+ * （无模块时核心返回一行 armed=0 的提示）。按 OK 时把核心返回的 token 写入
+ * LvState.armed 并调 openView(0x20,0)，后续路由与返回由核心处理；armed=0 的
+ * 提示行直接消费确认。
  */
 typedef struct Page7Node {
     void **vtable;          /* +0x00 */
@@ -51,12 +47,14 @@ typedef struct P7Props {
 } P7Props;
 
 /* 私有 resid：只有伪页签的节点会用，page7_settext_override 无条件解析。 */
-#define P7_RESID_TITLE 0x0204FFF1u      /* "LUT"：页签/页面标题、行标题兜底 */
-#define P7_RESID_SEL 0x0204FFF2u        /* "LUT选择" */
-#define P7_RESID_RELOAD 0x0204FFF3u     /* "LUT刷新" */
+#define P7_RESID_TITLE 0x0204FFF1u      /* "扩展模块"：页签/页面标题、行标题兜底 */
+#define P7_RESID_TAB_ICON 0x0205CB1Bu   /* 页签图标：image_cmn_43 四宫格（105x66） */
+#define P7_RESID_ROW0 0x0204FFF2u       /* 第 0 行动态文案 */
+#define P7_RESID_ROW1 0x0204FFF3u       /* 第 1 行动态文案 */
 #define P7_RESID_ADJUST 0x0204FFF4u     /* "调整"（弹层兜底项） */
 #define P7_RESID_CLOSE 0x0204FFF5u      /* "关闭" */
 #define P7_RESID_CANCEL 0x0204FFF6u     /* "取消" */
+#define P7_RESID_ROW2 0x0204FFF7u       /* 第 2 行动态文案（专用 resid，避免中间态） */
 #define P7_RESID_BLANK 0x0204E003u
 #define P7_SETTEXT_DIRECT 0x064EF56Eu
 #define P7_ROW0_WIDGET_OFF 0x9350u
@@ -64,8 +62,10 @@ typedef struct P7Props {
 #define P7_TITLE_LABEL_OFF 0x5470u
 #define P7_ROW_LABEL_OFF 0x7C8u
 #define P7_ROW_VALUE_OFF 0xB60u
-/* 两行菜单，每行两个子项：有子项的行才会收到原厂确认派发（notes/03 §二）。 */
-#define PAGE7_ROWS 2
+/* 当前最多 3 行动态入口（rd 容量优化后仍保持 PAGE7_ROWS=3；扩行需先评估
+ * 节点/属性表预算），每行两个子项：
+ * 有子项的行才会收到原厂确认派发（notes/03 §二）。 */
+#define PAGE7_ROWS 3
 #define PAGE7_OPTS 2
 /* 只读常量（文案与属性表）放进 rc 代码洞：rd 只剩可写数据，省下的空间留给
  * 第二行节点。固定 VA 的 ET_EXEC 里这些常量直接以绝对地址引用。 */
@@ -73,6 +73,12 @@ typedef struct P7Props {
 /* 这三个函数单独成节，好让它们在 rc 洞里落脚：内联进 on_enter 会把 ra 撑爆
  * （ra 只放 on_enter 与节点取值器）。 */
 #define P7_NOINLINE __attribute__((noinline))
+
+/* 诊断开关：默认 0（发布），只保留 fatal 一行故障日志；置 1 恢复逐事件
+ * trace/ucontext 取证（占用更多代码与 rd .bss）。 */
+#ifndef PAGE7_DIAG
+#define PAGE7_DIAG 0
+#endif
 
 /* Tab-row widget arrays inside the menu view object: array A (icons) at
  * view+0xb9c, array B (labels) at view+0x1a7c, stride 0x220.  Stock builds and
@@ -86,6 +92,13 @@ typedef struct P7Props {
 #define PAGE7_RECT1_VA 0x16F29430u
 #define PAGE7_RECT2_VA 0x16F294B0u
 #define PAGE7_LAYOUT_VA 0x16D28AC6u
+/* Tab-count -> separator background image table (index = tab count; index 7
+ * defaults to the generic frame whose dividers are spaced for another layout).
+ * Point index 7 at the stock 6-tab frame (same 7-slot geometry) so the divider
+ * lines line up with our seven tab widgets. */
+#define PAGE7_TAB_BG_SLOT7_VA 0x16F291C0u
+#define PAGE7_TAB_BG_WRONG 0x0205CB44u
+#define PAGE7_TAB_BG_6TAB 0x020CC146u
 
 /* T4: replace row 0's label with fixed text on the pseudo page only.  The view
  * keeps the root tab-row node pointer at +0x18400+0x2ac; row widgets start at
@@ -112,9 +125,9 @@ int page7_node_int_prop(Page7Node *n, int prop, int *out);
 int page7_node_resid_prop(Page7Node *n, int prop, unsigned int *out);
 int page7_node_is_disabled(Page7Node *n, unsigned char *out);
 int page7_root_cur_child(Page7Node *n, void **out);
+int page7_cur_child(Page7Node *n, void **out);
 
 static void *g_vtable[PAGE7_VTAB_LEN];
-static void *g_root_vtable[PAGE7_VTAB_LEN];
 static Page7Node g_tab;
 static Page7Node g_page;
 static Page7Node g_row[PAGE7_ROWS];
@@ -125,42 +138,42 @@ static void *g_page_children[PAGE7_ROWS];
 static void *g_row_children[PAGE7_ROWS][PAGE7_OPTS];
 static Page7Node *g_orig_tab5;
 static Page7Node *g_root;
-static unsigned int g_view;   /* set_root 记下的菜单视图，供按键时刻的状态日志用 */
 static void **g_stock_vtable;
-/* 「LUT刷新」最近一次结果（0 = 还没刷新过），下一帧由 row_draw 写进行值。 */
-static const char *g_row1_value;
+/* 核心 page7 入口表快照（模块成功加载后由 zvc_ui_page7_entries 给出）：
+ * 最多 PAGE7_ROWS 行；无模块时核心返回一行 armed=0 的提示（g_row_n == 1）；
+ * g_row_n == 0 仅表示核心入口表未接入，不挂伪页签。 */
+typedef struct ZvcPage7Item {
+    const char *label;
+    unsigned int armed;
+} ZvcPage7Item;
+static const char *g_row_label[PAGE7_ROWS];
+static unsigned int g_row_armed[PAGE7_ROWS];
+static unsigned int g_row_n;
 
 /* G2：运行期地址表。安装器（G5 的 zvc_boot inject_ui 或 deploy）在 set_root
- * 之前把地址填进来；全 0 = 面板/刷新未接入，两行照常显示但只走原厂弹层。
+ * 之前把地址填进来；全 0 = 面板/page7 入口未接入，不挂伪页签。
  * magic 由构建期写入，安装器只改地址字段。 */
 typedef struct P7Cfg {
-    unsigned int magic;            /* P7_CFG_MAGIC */
+    unsigned int magic;            /* P7_CFG_MAGIC（历史值 "LUT7"，保持稳定） */
     unsigned int fn_open_view;     /* libObj+0x140DDC|1：openView(0x20,0) */
-    unsigned int panel_lv_va;      /* LvState 运行期地址，0 = 面板未部署 */
-    unsigned int fn_patch_rows;    /* 面板 blob 内的行补丁函数 */
-    unsigned int panel_armed_off;  /* LvState.armed 字段偏移：按下时武装用 */
-    unsigned int fn_reload;        /* lut_view 的 reload_bundle */
+    unsigned int panel_state_va;   /* 通用路由状态运行期地址，0 = 未部署 */
+    unsigned int panel_armed_off;  /* 路由状态 armed 字段偏移（固定 0） */
+    unsigned int fn_page7_entries; /* 核心 page7 入口表查询函数 */
 } P7Cfg;
-#define P7_CFG_MAGIC 0x4C555437u   /* "LUT7" */
+#define P7_CFG_MAGIC 0x4C555437u
 /* volatile：表由安装器在运行期填写，编译器不得把这里的零初值折进调用点
- * （否则 fn_open_view/fn_reload 会被当成常量 0 直接优化掉）。 */
-static volatile P7Cfg g_cfg __attribute__((used)) = {P7_CFG_MAGIC, 0, 0, 0, 0, 0};
+ * （否则 fn_open_view/fn_page7_entries 会被当成常量 0 直接优化掉）。 */
+static volatile P7Cfg g_cfg __attribute__((used)) = {P7_CFG_MAGIC, 0, 0, 0, 0};
 
-P7_RODATA static const char g_text_title[] = "LUT";
-P7_RODATA static const char g_text_sel[] = "LUT选择";
-P7_RODATA static const char g_text_reload[] = "LUT刷新";
+P7_RODATA static const char g_text_title[] = "扩展模块";
 P7_RODATA static const char g_text_adjust[] = "调整";
 P7_RODATA static const char g_text_close[] = "关闭";
 P7_RODATA static const char g_text_cancel[] = "取消";
-P7_RODATA static const char g_text_ok[] = "刷新成功";
-P7_RODATA static const char g_text_latest[] = "已是最新";
-P7_RODATA static const char g_text_nofile[] = "未找到LUT包";
-P7_RODATA static const char g_text_bad[] = "LUT包错误";
-P7_RODATA static const char g_text_refused[] = "模块未响应";
-P7_RODATA static const char g_text_io[] = "LUT包读写失败";
 P7_RODATA static const char g_text_blank[] = "";
 P7_RODATA static const char g_path_log[] = "/tmp/page7.log";
+#if PAGE7_DIAG
 P7_RODATA static const char g_path_uptime[] = "/proc/uptime";
+#endif
 
 /* 页面/子项的属性表是常量，不必占 rd。子项文案顺序：0 调整 / 1 关闭 / 2 取消。 */
 P7_RODATA static const P7Prop k_page_items[2] = {
@@ -177,29 +190,40 @@ P7_RODATA static const P7Props k_opt_props[3] = {
     {k_opt_items[0], 2}, {k_opt_items[1], 2}, {k_opt_items[2], 2},
 };
 P7_RODATA static const unsigned char k_row_opt[PAGE7_ROWS][PAGE7_OPTS] = {
-    {0, 2},   /* LUT选择：调整 / 取消 */
-    {1, 2},   /* LUT刷新：关闭 / 取消 */
+    {0, 2},   /* 兜底弹层：调整 / 取消 */
+    {1, 2},   /* 兜底弹层：关闭 / 取消 */
+    {0, 2},   /* 兜底弹层：调整 / 取消 */
 };
-/* row 0「LUT选择」和 row 1 一样是自建值行：OK 走 hook5 → page7_on_enter，
- * 在按下这一刻武装面板（armed=1）再调 fn_open_view(0x20,0) 打开它，然后消费本
- * 次确认。武装只发生在用户真正按这一行的时刻，与页签绘制、屏幕内容无关；退出
- * 时面板自己清 armed，所以原厂「创意风格」入口不会被接管。
- * 两张表放 .rcdata（rc 洞）：rd 只剩 0x512 B，且这两张表是只读的。 */
-P7_RODATA static const P7Prop k_row0_items[4] = {
-    {0, 0, P7_RESID_SEL},
-    {6, 0, P7_RESID_BLANK},
-    {0x0B, 1, 2},
-    {0x0C, 1, 0},
-};
+/* 各行都是自建值行：OK 走 hook5 → page7_on_enter，把核心给的 token 写入
+ * 通用路由状态 armed 再调 fn_open_view(0x20,0)，然后消费本次确认。行文案由核心入口
+ * 表动态提供，每行使用独立 resid，避免第三行先命中前一行标签造成中间态。
+ * 三行属性表放 .rcdata（rc 洞）：rd 只留可写数据，且这些表只读。 */
+#define P7_ROW_ITEMS(resid) \
+    { {0, 0, resid}, {6, 0, P7_RESID_BLANK}, {0x0B, 1, 2}, {0x0C, 1, 0} }
+P7_RODATA static const P7Prop k_row0_items[4] = P7_ROW_ITEMS(P7_RESID_ROW0);
 P7_RODATA static const P7Props k_row0_props = {k_row0_items, 4};
-P7_RODATA static const P7Prop k_row1_items[4] = {
-    {0, 0, P7_RESID_RELOAD},
-    {6, 0, P7_RESID_BLANK},
-    {0x0B, 1, 2},
-    {0x0C, 1, 0},
-};
+P7_RODATA static const P7Prop k_row1_items[4] = P7_ROW_ITEMS(P7_RESID_ROW1);
 P7_RODATA static const P7Props k_row1_props = {k_row1_items, 4};
+P7_RODATA static const P7Prop k_row2_items[4] = P7_ROW_ITEMS(P7_RESID_ROW2);
+P7_RODATA static const P7Props k_row2_props = {k_row2_items, 4};
+P7_RODATA static const P7Props *const k_row_props[PAGE7_ROWS] = {
+    &k_row0_props, &k_row1_props, &k_row2_props,
+};
 static int g_bound;
+/* 根节点 sel 自愈：CautionConfig 重建根子项列表（0x17D90C6A，parent==0）会把
+ * selected_idx 清成 -1，原厂随后的恢复写入（value<7）被 page7_cc_skip 当成回弹
+ * 拦掉，sel 就永久停在 -1 —— 页面空白、7→1 切不动（2026-12-13 干净启动复现）。
+ * 这里记住最后一次合法页签，看到 -1 就当场写回。 */
+static int g_recover_idx = 1;
+static int (*g_stock_cur_child)(Page7Node *n, void **out);
+
+/* ---- raw-syscall fault/diagnostic log (no libc) ---- */
+extern int p7_sys(int n, unsigned int a, unsigned int b, unsigned int c,
+                  unsigned int d);
+
+static int g_log_fd;
+
+#if PAGE7_DIAG
 /* Hot-path log budgets are deliberately tiny.  Every line is a write to the
  * vfat-backed /tmp log, and the row-draw / count-chain calls happen at frame
  * rate.  Earlier builds kept these at 40..160 with O_SYNC, which stalled the
@@ -210,29 +234,12 @@ static int g_clog_left = 6;
 static int g_wlog_left = 40;
 static int g_qlog_left = 6;
 static int g_last_sel = -1;
-/* 根节点 sel 自愈：CautionConfig 重建根子项列表（0x17D90C6A，parent==0）会把
- * selected_idx 清成 -1，原厂随后的恢复写入（value<7）被 page7_cc_skip 当成回弹
- * 拦掉，sel 就永久停在 -1 —— 页面空白、7→1 切不动（2026-12-13 干净启动复现）。
- * 这里记住最后一次合法页签，看到 -1 就当场写回。 */
-static int g_recover_idx = 1;
 static int g_hlog_left = 20;
 static int g_elog_left = 20;
-/* Targeted 2026-12-10 diagnostics: how the popup reads our option nodes. */
-static int g_rlog_left = 12;    /* resid prop id 0 reads */
-static int g_klog_left = 12;    /* child_count/child/cur_child on our nodes */
-static int g_ylog2_left = 12;   /* every CautionConfig store attempt */
-static int g_ulog_left = 6;     /* LUT刷新：热加载返回码 */
-static int g_ilog_left = 24;    /* int props 14/15: what stock asks and we answer */
+static int g_ylog_left = 40;
 static int g_e2log_left = 24;   /* G2 probe: caller LR of those 14/15 reads */
 static int g_nlog_left = 24;    /* G2 probe: vtable[23] 包装层是否真的被调用 */
-static int (*g_stock_cur_child)(Page7Node *n, void **out);
-
-/* ---- raw-syscall diagnostic log (no libc) ---- */
-extern int p7_sys(int n, unsigned int a, unsigned int b, unsigned int c,
-                  unsigned int d);
-
-static int g_log_fd;
-static int g_trace_left = 24;
+#endif
 
 static void p7_write(const char *p, int n)
 {
@@ -291,6 +298,7 @@ static void p7_sync(void)
         p7_sys(118, (unsigned int)g_log_fd, 0u, 0u, 0u);   /* fsync */
 }
 
+#if PAGE7_DIAG
 /* Kernel uptime in whole seconds.  Tells us whether set_root ran at boot or at
  * the MENU press (the two are minutes apart). */
 static unsigned int p7_uptime(void)
@@ -310,6 +318,7 @@ static unsigned int p7_uptime(void)
         v = v * 10u + (unsigned int)(b[i] - '0');
     return v;
 }
+#endif
 
 /* ---- fatal-signal forensics ---- */
 /* ARM kernel struct sigaction: handler, flags, restorer, 8-byte mask. */
@@ -325,6 +334,7 @@ static int g_fault_armed;
 
 extern void p7_sigreturn(void);
 
+#if PAGE7_DIAG
 static void p7_words(const unsigned int *w, int from, int count)
 {
     int i;
@@ -333,13 +343,16 @@ static void p7_words(const unsigned int *w, int from, int count)
         p7_raw(i + 1 == count ? '\n' : ' ');
     }
 }
+#endif
 
-/* SA_SIGINFO handler.  Header layouts differ by one word between kernel/glibc
- * definitions, so dump the first 32 words of the ucontext verbatim: the fault
- * PC and LR appear as text-range pointers and can be matched offline.  Then
- * exit_group so the camera reboots deterministically instead of looping. */
+/* SA_SIGINFO handler.  Then exit_group so the camera reboots deterministically
+ * instead of looping.  Release builds keep a single-line fault record; the
+ * full ucontext dump is compiled in only with PAGE7_DIAG=1 (Header layouts
+ * differ by one word between kernel/glibc definitions, so the dump is matched
+ * offline). */
 static void page7_fatal(int sig, void *si, void *uc)
 {
+#if PAGE7_DIAG
     const unsigned int *w = (const unsigned int *)uc;
 
     p7_tag('F');
@@ -356,7 +369,35 @@ static void page7_fatal(int sig, void *si, void *uc)
         p7_words(w, 0, 16);
         p7_tag('V');
         p7_words(w, 16, 16);
+        {
+            /* w[21] = r13(sp) in the ARM sigcontext word layout: dump 128 words
+             * from sp so return addresses into libc/native frames can be matched
+             * offline (fp is unreliable in -fomit-frame-pointer builds). */
+            unsigned int spv = w[21];
+            if (spv >= 0x00010000u && spv < 0x80000000u && (spv & 3u) == 0u) {
+                const unsigned int *sp = (const unsigned int *)(unsigned long)spv;
+                int i;
+                for (i = 0; i < 8; i++) {
+                    p7_tag('S');
+                    p7_hexv((unsigned int)(unsigned long)(sp + i * 16));
+                    p7_raw(' ');
+                    p7_words(sp + i * 16, 0, 16);
+                }
+            }
+        }
     }
+#else
+    (void)uc;
+    p7_open();
+    p7_tag('F');
+    p7_hexv((unsigned int)sig);
+    p7_raw(' ');
+    p7_hexv(si != 0 ? ((const unsigned int *)si)[2] : 0u);  /* si_code */
+    p7_raw(' ');
+    p7_hexv(si != 0 ? ((const unsigned int *)si)[3] : 0u);  /* si_addr */
+    p7_nl();
+#endif
+    p7_sync();
     p7_sys(248, 1u, 0u, 0u, 0u);  /* exit_group(1) */
     for (;;)
         ;
@@ -377,19 +418,10 @@ static void page7_install_fault_logger(void)
     p7_sys(67, 7u, (unsigned int)&g_sa, 0u, 8u);   /* SIGBUS */
     p7_sys(67, 8u, (unsigned int)&g_sa, 0u, 8u);   /* SIGFPE */
     p7_sys(67, 11u, (unsigned int)&g_sa, 0u, 8u);  /* SIGSEGV */
+#if PAGE7_DIAG
     p7_tag('Z');
     p7_nl();
-}
-
-/* Bounded trace of every call the stock menu makes on the fake node.  The last
- * line in /tmp/page7.log after a reboot is the call that preceded the crash. */
-/* 节点取值器的逐次 trace 已结案（OK 派发点定位完成）。保留空函数以免调用点
- * 大改，但绝不能再往 vfat 写：二级弹层每帧会问几十次属性，一次同步写就足以
- * 把渲染/按键线程拖到假死（2026-12-12 实测）。 */
-static void p7_trace(char tag, int v)
-{
-    (void)tag;
-    (void)v;
+#endif
 }
 
 static unsigned int p7_rd(unsigned int addr)
@@ -435,15 +467,11 @@ void page7_on_row_draw(unsigned int view, int row, unsigned int row_widget)
         return;
     if (row >= PAGE7_ROWS)
         return;
-
-    if (row == 0) {
-        label = g_text_sel;
-        p7_set_text(row_widget + P7_ROW_VALUE_OFF, g_text_blank);
-    } else {
-        label = g_text_reload;
-        p7_set_text(row_widget + P7_ROW_VALUE_OFF,
-                    g_row1_value != 0 ? g_row1_value : g_text_blank);
-    }
+    if ((unsigned int)row < g_row_n && g_row_label[row] != 0)
+        label = g_row_label[row];
+    else
+        label = g_text_blank;
+    p7_set_text(row_widget + P7_ROW_VALUE_OFF, g_text_blank);
     p7_set_text(view + P7_TITLE_LABEL_OFF, g_text_title);
     p7_set_text(row_widget + P7_ROW_LABEL_OFF, label);
 }
@@ -465,10 +493,12 @@ const char *page7_settext_override(unsigned int label, unsigned int resid)
     (void)label;
     if (resid == P7_RESID_TITLE)
         return g_text_title;
-    if (resid == P7_RESID_SEL)
-        return g_text_sel;
-    if (resid == P7_RESID_RELOAD)
-        return g_text_reload;
+    if (resid == P7_RESID_ROW0)
+        return g_row_label[0] ? g_row_label[0] : g_text_blank;
+    if (resid == P7_RESID_ROW1)
+        return g_row_label[1] ? g_row_label[1] : g_text_blank;
+    if (resid == P7_RESID_ROW2)
+        return g_row_label[2] ? g_row_label[2] : g_text_blank;
     if (resid == P7_RESID_ADJUST)
         return g_text_adjust;
     if (resid == P7_RESID_CLOSE)
@@ -482,57 +512,51 @@ const char *page7_settext_override(unsigned int label, unsigned int resid)
 
 /* ---- G2：把两行的行为接到面板与刷新件上 ---- */
 
-/* 按下「LUT选择」这一刻武装面板：先写 LvState.armed=1，再用原厂
- * viewManagerIf::openView(0x20,0) 打开 ViewCreativeStyle（面板）。arm 只在这
- * 一次按下时发生，面板退出（lv_on_exit）自己清零，所以原厂「创意风格」入口
- * 不会被接管。mprotect 返回非 0 = 面板页不存在（未部署），此时不得裸写。
- * 返回 0 = 已打开面板；-1 = 未接入，调用方放行原厂弹层。 */
-static P7_NOINLINE int p7_open_panel(void)
+/* 按下动态入口这一刻：先写核心分配的 page7 token 到 LvState.armed，再用原厂
+ * viewManagerIf::openView(0x20,0) 打开 view 0x20；核心据此分发 PAGE/VIEW 入口。
+ * mprotect 返回非 0 = 面板页不存在（未部署），此时不得裸写。
+ * 返回 0 = 已打开；-1 = 未接入，调用方放行原厂弹层。 */
+static P7_NOINLINE int p7_open_panel(unsigned int armed)
 {
     unsigned int cell;
 
     if (g_cfg.magic != P7_CFG_MAGIC || g_cfg.fn_open_view < 0x00100000u ||
-        g_cfg.panel_lv_va < 0x00100000u)
+        g_cfg.panel_state_va < 0x00100000u)
         return -1;
-    cell = g_cfg.panel_lv_va + g_cfg.panel_armed_off;
+    cell = g_cfg.panel_state_va + g_cfg.panel_armed_off;
     if (p7_sys(125, cell & ~0xFFFu, 0x1000u, 7u, 0u) != 0)
         return -1;
-    *(volatile unsigned int *)cell = 1u;
+    *(volatile unsigned int *)cell = armed;
     ((void (*)(int, int))g_cfg.fn_open_view)(0x20, 0);
     return 0;
 }
 
-/* 触发一次 LUT 包热加载并把返回码映射成行值文案（返回码表见
- * src/style_menu/payload.c 的 reload 分支）。未接入时返回 0 = 行值留空。 */
-static P7_NOINLINE const char *p7_reload_text(void)
+/* 面板退出后重开菜单的回页签请求：lut_view 在 lv_on_exit 清理完后把 armed
+ * 写成 3 再调 openView(0xB4,0)。set_root 在菜单根上看到 3 就清零并把页签钉
+ * 到 7（只消费一次；0x10+ token 与 armed=2 是面板会话，3 只是传递页签的瞬态标记）。 */
+#define P7_LV_REOPEN_TAB7 3u
+static P7_NOINLINE int p7_claim_reopen_tab7(void)
 {
-    int rc;
+    volatile unsigned int *cell;
 
-    if (g_cfg.magic != P7_CFG_MAGIC || g_cfg.fn_reload < 0x00100000u)
+    if (g_cfg.magic != P7_CFG_MAGIC || g_cfg.panel_state_va < 0x00100000u)
         return 0;
-    rc = ((int (*)(void))g_cfg.fn_reload)();
-    if (rc == 0)
-        return g_text_ok;
-    if (rc == 1)
-        return g_text_latest;
-    if (rc == -1)
-        return g_text_nofile;
-    if (rc == -5)
-        return g_text_refused;
-    if (rc == -6)
-        return g_text_io;
-    return g_text_bad;
+    cell = (volatile unsigned int *)(g_cfg.panel_state_va + g_cfg.panel_armed_off);
+    if (*cell != P7_LV_REOPEN_TAB7)
+        return 0;
+    *cell = 0u;
+    return 1;
 }
 
 /* Enter (OK) dispatch, called from page7_hook_enter before the stock function.
  * Returns 1 = consumed (stock handler must not run), 0 = let stock run.
- * 两行都消费：row 0 武装面板并 openView(0x20,0)，row 1 跑热加载、结果写行值，
- * 不再弹原厂「关闭/取消」二级弹层。我们的页签、页面与选项节点也一律消费。 */
+ * 动态行均消费：把核心 token 写入通用路由状态 armed 并 openView(0x20,0)，不再弹
+ * 原厂二级弹层。我们的页签、页面与选项节点也一律消费。 */
 int page7_on_enter(unsigned int view, unsigned int node)
 {
     Page7Node *n = (Page7Node *)node;
-    const char *msg;
 
+#if PAGE7_DIAG
     if (g_elog_left > 0) {
         g_elog_left--;
         p7_open();
@@ -549,40 +573,29 @@ int page7_on_enter(unsigned int view, unsigned int node)
         p7_nl();
     }
     p7_sync();
+#else
+    (void)view;
+#endif
     if (node < 0x00100000u)
         return 0;
     if (n == &g_tab || n == &g_page)
         return 1;
     if (n >= &g_opt[0] && n < &g_opt[PAGE7_ROWS * PAGE7_OPTS])
         return 1;
-    if (n == &g_row[0]) {
-        /* LUT选择：武装面板并打开 view 0x20；未接入则放行原厂弹层。 */
-        return p7_open_panel() == 0 ? 1 : 0;
-    }
-    if (n == &g_row[1]) {
-        /* LUT刷新：跑一次热加载，把结果写到行值并消费确认（不开 关闭/取消 弹层）。 */
-        msg = p7_reload_text();
-        g_row1_value = msg;
-        /* 消费确认后原厂不会重建这一行，row_draw 也就不会再来；这里直接对
-         * 行值标签调 setTextDirect，让结果当帧落到右侧（row_draw 仍会写同值）。 */
-        if (view >= 0x00100000u)
-            p7_set_text(view + P7_ROW0_WIDGET_OFF + P7_ROW_STRIDE + P7_ROW_VALUE_OFF,
-                        msg != 0 ? msg : g_text_blank);
-        if (g_ulog_left > 0) {
-            g_ulog_left--;
-            p7_tag('U');
-            p7_hexv((unsigned int)msg);
-            p7_nl();
-            p7_sync();
-        }
-        return 1;
+    if (n >= &g_row[0] && n < &g_row[PAGE7_ROWS]) {
+        unsigned int i = (unsigned int)(n - &g_row[0]);
+        if (i >= g_row_n)
+            return 0;
+        if (g_row_armed[i] == 0u)
+            return 1;   /* 提示行（无模块）：消费确认，不弹原厂弹层 */
+        return p7_open_panel(g_row_armed[i]) == 0 ? 1 : 0;
     }
     return 0;
 }
 
 /* Screen-action hook (hook6 at 0x16815470). 多轮实测（无 M 日志、无接管）表明
  * 伪页签的 OK 不经过这个动作分派器，因此这里只原样放行；保留站点是为了不改动
- * build.py / deploy_page7.py 里的 manifest 与偏移断言。 */
+ * build.py 里的 manifest 与偏移断言。 */
 int page7_on_activate(unsigned int view, unsigned int code, unsigned int lr)
 {
     (void)view;
@@ -603,7 +616,7 @@ int page7_on_activate(unsigned int view, unsigned int code, unsigned int lr)
  * also swallowed genuine navigation: a real left/right press also arrives as a
  * 0..6 value while selected_idx is still 7 (2026-12-10 log `Y ... 00000006
  * 00000007`), so the user could not leave tab 7 at all.  Use the validated
- * docs/13 五之五 criterion instead: the caller LR distinguishes the two paths.
+ * docs/archive/85-UI菜单方案旧稿/13 五之五 criterion instead: the caller LR distinguishes the two paths.
  * setItemSelected's own `blx` overwrote the register LR, so the real caller LR
  * lives in the frame at [r7,#0x14].
  *   - [0x17D909EC, 0x17D90A6C): wrapper slots 47/48/49, i.e. real navigation
@@ -611,14 +624,11 @@ int page7_on_activate(unsigned int view, unsigned int code, unsigned int lr)
  *   - anything else (0x16807BBx / 0x16807BCx = select_path re-selecting the
  *     stock clone every frame, plus unknown callers) -> skip the store.
  * Returns 1 = skip the stock `str`. */
-static int g_ylog_left = 40;
-
 int page7_cc_skip(unsigned int node, int value, unsigned int caller_lr)
 {
     Page7Node *n = (Page7Node *)node;
     int skip;
 
-    /* 每次 store 的 'y' 日志已删除（弹层期间每帧都有 store，写盘会拖死渲染）。 */
     if (!g_bound || node != (unsigned int)g_root)
         return 0;
     if (n->children == 0 || n->children[6] != &g_tab)
@@ -630,6 +640,7 @@ int page7_cc_skip(unsigned int node, int value, unsigned int caller_lr)
      * resolved through the stock six-entry path).  Only a stock index 1..6 can
      * snap the page back, so keep the LR criterion for those alone. */
     skip = value < 7 && !(caller_lr >= 0x17D909ECu && caller_lr < 0x17D90A6Cu);
+#if PAGE7_DIAG
     if (g_ylog_left > 0) {
         g_ylog_left--;
         p7_tag(skip ? 'Y' : 'x');
@@ -644,6 +655,7 @@ int page7_cc_skip(unsigned int node, int value, unsigned int caller_lr)
         p7_hexv(p7_uptime());
         p7_nl();
     }
+#endif
     return skip;
 }
 
@@ -666,6 +678,32 @@ static int p7_slot_ok(unsigned int slot)
  * clone the 6th slot's widget object (the arrays are sized for seven slots, so
  * the 0x220-byte copy stays inside the view), then lay it out from the patched
  * 7th rectangle.  Tags: '1' cloned, '0' source also unusable. */
+static int g_bg_fixed;
+
+/* 7th-tab separator frame fix: the stock image table indexed by tab count has
+ * no count-7 entry, so the generic fallback frame's dividers drift away from
+ * our 7-slot widgets.  Reuse the stock 6-tab frame (same 7-slot geometry) by
+ * temporarily making the rodata page writable, then restore its R+X mapping. */
+static void p7_fix_tab_bg(void)
+{
+    volatile unsigned int *slot = (volatile unsigned int *)PAGE7_TAB_BG_SLOT7_VA;
+
+    if (g_bg_fixed)
+        return;
+    if (*slot == PAGE7_TAB_BG_6TAB) {
+        g_bg_fixed = 1;
+        return;
+    }
+    if (*slot != PAGE7_TAB_BG_WRONG)
+        return;
+    if (p7_sys(125, PAGE7_TAB_BG_SLOT7_VA & ~0xFFFu, 0x1000u, 3u, 0u) != 0)
+        return;
+    *slot = PAGE7_TAB_BG_6TAB;
+    __asm__ __volatile__("" ::: "memory");
+    p7_sys(125, PAGE7_TAB_BG_SLOT7_VA & ~0xFFFu, 0x1000u, 5u, 0u);
+    g_bg_fixed = 1;
+}
+
 static void p7_fix_slot(unsigned int view, unsigned int base_off,
                         unsigned int rect_va, char tag)
 {
@@ -676,15 +714,21 @@ static void p7_fix_slot(unsigned int view, unsigned int base_off,
 
     if (!p7_slot_ok(dst)) {
         if (!p7_slot_ok(src)) {
+#if PAGE7_DIAG
             p7_tag(tag);
             p7_raw('0');
             p7_nl();
+#else
+            (void)tag;
+#endif
             return;
         }
         p7_copy(dst, src, PAGE7_SLOT_STRIDE);
+#if PAGE7_DIAG
         p7_tag(tag);
         p7_raw('1');
         p7_nl();
+#endif
     }
     ((layout_fn)(PAGE7_LAYOUT_VA | 1u))(view, dst, rect_va + 6u * 8u, 1u);
 }
@@ -696,20 +740,17 @@ int page7_node_ret0(void)
 
 int page7_node_ret1(void)
 {
-    p7_trace('o', 0);
     return 1;
 }
 
 int page7_node_child_count(Page7Node *n, int *out)
 {
-    p7_trace('c', n->child_count);
     *out = n->child_count;
     return 1;
 }
 
 int page7_node_child(Page7Node *n, int idx1, void **out)
 {
-    p7_trace('h', idx1);
     if (idx1 >= 1 && idx1 <= n->child_count) {
         *out = n->children[idx1 - 1];
         return 1;
@@ -722,7 +763,6 @@ int page7_node_cur_child(Page7Node *n, void **out)
 {
     int idx = n->selected_idx;
 
-    p7_trace('w', idx);
     if (idx >= 1 && idx <= n->child_count) {
         *out = n->children[idx - 1];
         return 1;
@@ -739,7 +779,6 @@ int page7_node_cur_idx(Page7Node *n, int *out)
 {
     int idx = n->selected_idx;
 
-    p7_trace('u', idx);
     /* The level-2 popup clears the owner's selected_idx to -1 when it opens
      * (runtime log 2026-12-10: J ffffffff).  Stock's count chain copies
      * cur_idx into view+0x1f8 and then subtracts one, so leaving -1 there
@@ -756,8 +795,7 @@ int page7_node_int_prop(Page7Node *n, int prop, int *out)
     int (*fn)(void *, int, int *);
     int ret;
 
-    p7_trace('i', prop);
-    if (prop == 11) {
+    if (prop == 11 && n != g_root) {
         *out = 0;
         ret = 1;
     } else if (n->props != 0) {
@@ -773,6 +811,7 @@ int page7_node_int_prop(Page7Node *n, int prop, int *out)
     return ret;
 }
 
+#if PAGE7_DIAG
 /* G2 探针：按 OK 后原厂会在建下一层弹层前逐个节点问整型属性 14/15。vtable[23]
  * 换成这一层，记录「包装层是否被调用」（n 行）与「谁问的」（e 行的返回地址），
  * 就能在 .so 里定位真正的 OK 派发点。纯诊断，不改任何行为。 */
@@ -797,18 +836,22 @@ int page7_int_prop_lr(Page7Node *n, int prop, int *out)
     }
     return ret;
 }
+#endif
 
 int page7_node_resid_prop(Page7Node *n, int prop, unsigned int *out)
 {
     int (*fn)(void *, int, unsigned int *);
     int ret;
 
-    p7_trace('r', prop);
     if (n->props != 0) {
         fn = (int (*)(void *, int, unsigned int *))g_stock_vtable[32];
         ret = fn(n, prop, out);
-    } else if (g_orig_tab5 != 0 &&
-        (prop == 2 || prop == 29 || prop == 30 || prop == 31)) {
+    } else if (prop == 29 || prop == 30 || prop == 31) {
+        /* Tab icon: use a distinct stock four-squares glyph from image_cmn_43
+         * instead of reusing another tab's icon. */
+        *out = P7_RESID_TAB_ICON;
+        ret = 1;
+    } else if (g_orig_tab5 != 0 && prop == 2) {
         fn = (int (*)(void *, int, unsigned int *))g_orig_tab5->vtable[32];
         ret = fn(g_orig_tab5, prop, out);
     } else {
@@ -860,7 +903,6 @@ int page7_node_child_prop(Page7Node *n, int idx1, int prop,
 
 int page7_node_is_disabled(Page7Node *n, unsigned char *out)
 {
-    p7_trace('d', 0);
     if (out != 0)
         *out = 0;
     return 0;
@@ -874,14 +916,19 @@ int page7_node_is_disabled(Page7Node *n, unsigned char *out)
  * this also covers the case where the cached index drifted above 7). */
 int page7_root_cur_child(Page7Node *n, void **out)
 {
+#if PAGE7_DIAG
     unsigned int lr;
+#endif
     void *o;
     int ret;
     int idx;
 
+#if PAGE7_DIAG
     __asm__ __volatile__("mov %0, lr" : "=r"(lr));
+#endif
     idx = n->selected_idx;
 
+#if PAGE7_DIAG
     /* Log only state transitions, so a low budget covers the whole session and
      * still shows the exact moment selected_idx gets rewritten. */
     if (g_wlog_left > 0 && idx != g_last_sel) {
@@ -903,6 +950,7 @@ int page7_root_cur_child(Page7Node *n, void **out)
         p7_hexv(lr);
         p7_nl();
     }
+#endif
 
     /* sel = -1 的自愈（见 g_recover_idx 注释）：原厂恢复写入被 cc_skip 拦掉后
      * sel 永久停在 -1，页签高亮消失、页内容空白、导航 wrapper 失败还会再写一
@@ -916,6 +964,7 @@ int page7_root_cur_child(Page7Node *n, void **out)
             rec = 1;
         n->selected_idx = rec;
         idx = rec;
+#if PAGE7_DIAG
         if (g_hlog_left > 0) {
             g_hlog_left--;
             p7_tag('H');
@@ -926,6 +975,7 @@ int page7_root_cur_child(Page7Node *n, void **out)
             p7_hexv(p7_uptime());
             p7_nl();
         }
+#endif
     } else if (idx >= 1 && idx <= 7) {
         g_recover_idx = idx;
     }
@@ -945,6 +995,7 @@ int page7_root_cur_child(Page7Node *n, void **out)
         if (g_stock_cur_child != 0)
             ret = g_stock_cur_child(n, &o);
     }
+#if PAGE7_DIAG
     /* 只在预算内记：伪页签选中后本函数每帧都会被调用，早先的
      * `|| idx >= 7` 会让它每帧写一行 vfat 日志，把渲染/按键线程拖死。 */
     if (g_clog_left > 0) {
@@ -959,8 +1010,18 @@ int page7_root_cur_child(Page7Node *n, void **out)
         p7_hexv(o == &g_tab ? 1u : 0u);
         p7_nl();
     }
+#endif
     *out = o;
     return ret;
+}
+
+/* Unified slot 10 dispatcher: the root and the pseudo nodes now share one
+ * vtable; the root keeps the stock-cur_child fallback/self-heal path. */
+int page7_cur_child(Page7Node *n, void **out)
+{
+    if (n == g_root)
+        return page7_root_cur_child(n, out);
+    return page7_node_cur_child(n, out);
 }
 
 static void page7_bind_vtable(Page7Node *root)
@@ -972,37 +1033,36 @@ static void page7_bind_vtable(Page7Node *root)
          * instrumented root so the stale-snap-back guard and cur_child override
          * keep applying to the live root. */
         g_root = root;
-        root->vtable = g_root_vtable;
+        root->vtable = g_vtable;
         return;
     }
-    /* Keep the stock vtable for the cloned entry: the root gets its own copy so
-     * that only slot 10 (cur_child) is instrumented. */
+    /* Keep the stock vtable for the cloned entry; the shared table inherits it
+     * with the pseudo-node overrides applied. */
     g_stock_vtable = root->vtable;
     g_stock_cur_child = (int (*)(Page7Node *, void **))root->vtable[10];
     /* Inherit the real tab-row vtable (same node layout as ours), so methods we do
      * not implement behave like the stock node instead of returning 0 blindly.
      * Only the property accessors are redirected to the stock 6th tab. */
-    for (i = 0; i < 65; i++) {
+    for (i = 0; i < 65; i++)
         g_vtable[i] = root->vtable[i];
-        g_root_vtable[i] = root->vtable[i];
-    }
-    for (i = 65; i < PAGE7_VTAB_LEN; i++) {
+    for (i = 65; i < PAGE7_VTAB_LEN; i++)
         g_vtable[i] = PAGE7_FN(page7_node_ret0);
-        g_root_vtable[i] = PAGE7_FN(page7_node_ret0);
-    }
     g_vtable[4] = PAGE7_FN(page7_node_child_count);
     g_vtable[9] = PAGE7_FN(page7_node_child);
-    g_vtable[10] = PAGE7_FN(page7_node_cur_child);
+    g_vtable[10] = PAGE7_FN(page7_cur_child);
     g_vtable[12] = PAGE7_FN(page7_node_cur_idx);
+#if PAGE7_DIAG
     g_vtable[23] = PAGE7_FN(page7_int_prop_lr);
+#else
+    g_vtable[23] = PAGE7_FN(page7_node_int_prop);
+#endif
     g_vtable[25] = PAGE7_FN(page7_node_child_prop);
     g_vtable[32] = PAGE7_FN(page7_node_resid_prop);
     g_vtable[34] = PAGE7_FN(page7_node_child_prop);
     g_vtable[35] = PAGE7_FN(page7_node_ret1);
     g_vtable[40] = PAGE7_FN(page7_node_is_disabled);
-    g_root_vtable[10] = PAGE7_FN(page7_root_cur_child);
     g_root = root;
-    root->vtable = g_root_vtable;
+    root->vtable = g_vtable;
     g_bound = 1;
 }
 
@@ -1012,10 +1072,13 @@ int page7_before_set_root(unsigned int root_addr, unsigned int view_addr,
                           unsigned int caller_lr)
 {
     Page7Node *root;
+    const ZvcPage7Item *items;
+    unsigned int rn, ri;
     int i, cc;
 
-    p7_open();
     page7_install_fault_logger();
+#if PAGE7_DIAG
+    p7_open();
     p7_tag('E');
     p7_hexv(root_addr);
     p7_raw(' ');
@@ -1023,19 +1086,20 @@ int page7_before_set_root(unsigned int root_addr, unsigned int view_addr,
     p7_raw(' ');
     p7_hexv(p7_uptime());
     p7_nl();
+#endif
 
     if (root_addr < 0x00100000u) {
+#if PAGE7_DIAG
         p7_tag('X');
         p7_raw('0');
         p7_nl();
+#endif
         return 0;
     }
-    /* 换了一个视图对象：把它的菜单 state 和两条取值链的起点都记下来。空白
-     * 界面就是新视图里画出来的，这里能看出它是哪一类视图。 */
-    if (view_addr >= 0x00100000u && view_addr != g_view)
-        g_view = view_addr;
+    p7_fix_tab_bg();
     root = (Page7Node *)root_addr;
     cc = root->child_count;
+#if PAGE7_DIAG
     p7_tag('R');
     p7_hexv((unsigned int)cc);
     p7_raw(' ');
@@ -1047,85 +1111,130 @@ int page7_before_set_root(unsigned int root_addr, unsigned int view_addr,
     p7_raw(' ');
     p7_hexv(root->layer_depth);
     p7_nl();
+#endif
 
     if (cc != 6 && cc != 7) {
+#if PAGE7_DIAG
         p7_tag('X');
         p7_raw('1');
         p7_nl();
+#endif
         return 0;
     }
     if ((unsigned int)root->vtable < 0x00100000u) {
+#if PAGE7_DIAG
         p7_tag('X');
         p7_raw('2');
         p7_nl();
+#endif
         return 0;
     }
     if ((unsigned int)root->children < 0x00100000u) {
+#if PAGE7_DIAG
         p7_tag('X');
         p7_raw('3');
         p7_nl();
+#endif
         return 0;
     }
 
-    /* 这里不动 armed：武装只在按下「LUT选择」时（p7_open_panel）发生，面板
-     * 退出时自己清零。set_root 在原厂压栈打开新视图时也会被调用，不做任何
-     * 与面板状态相关的动作。 */
+    /* 入口退出后重开菜单：消费 armed==3 标记，把菜单根的当前页签钉到 7。
+     * 其余情况下不动 armed：写入只在按下动态入口时（p7_open_panel）发生，
+     * 退出时由核心清零。 */
+    if (p7_claim_reopen_tab7()) {
+        root->selected_idx = 7;
+        g_recover_idx = 7;
+#if PAGE7_DIAG
+        p7_tag('J');
+        p7_nl();
+#endif
+    }
+
+    /* 每次 set_root（重开菜单）都重查入口表：SD 热插拔后行数与文案可动态更新。 */
+    items = 0;
+    rn = 0;
+    if (g_cfg.magic == P7_CFG_MAGIC &&
+        g_cfg.fn_page7_entries >= 0x00100000u)
+        items = ((const ZvcPage7Item *(*)(unsigned int *))
+                 g_cfg.fn_page7_entries)(&rn);
+    if (items == 0 || rn == 0u) {
+#if PAGE7_DIAG
+        p7_tag('E');
+        p7_raw('4');
+        p7_nl();
+#endif
+        return 0;
+    }
+    if (rn > PAGE7_ROWS)
+        rn = PAGE7_ROWS;
+    g_row_n = rn;
+    for (ri = 0; ri < PAGE7_ROWS; ri++) {
+        if (ri < rn) {
+            g_row_label[ri] = items[ri].label ? items[ri].label : g_text_blank;
+            g_row_armed[ri] = items[ri].armed;
+        } else {
+            g_row_label[ri] = g_text_blank;
+            g_row_armed[ri] = 0u;
+        }
+    }
 
     if (root->children == g_root_children) {
         /* Already rebuilt once: just re-assert slot 6 and the child count. */
+#if PAGE7_DIAG
         p7_tag('A');
         p7_nl();
+#endif
+        g_page.child_count = (int)g_row_n;
         g_tab.parent = root;
         g_root_children[6] = &g_tab;
         root->child_count = 7;
         if (g_bound && g_root == root)
-            root->vtable = g_root_vtable;
-        /* The level-2 popup re-enters set_root with a fresh view.  Refresh the
-         * diagnostic budgets so its reads of our option nodes are visible; the
-         * main page's per-frame count chain would otherwise drain them long
-         * before the popup opens. */
-        g_klog_left = 48;
-        g_rlog_left = 48;
-        g_ylog2_left = 24;
-        g_trace_left = 48;
+            root->vtable = g_vtable;
         return 0;
     }
     if (cc != 6) {
+#if PAGE7_DIAG
         p7_tag('X');
         p7_raw('4');
         p7_nl();
+#endif
         return 0;
     }
 
+#if PAGE7_DIAG
     p7_tag('B');
     p7_nl();
+#endif
     page7_bind_vtable(root);
+#if PAGE7_DIAG
     p7_tag('V');
     p7_nl();
+#endif
 
     for (i = 0; i < 6; i++)
         g_root_children[i] = root->children[i];
     g_orig_tab5 = (Page7Node *)root->children[5];
+#if PAGE7_DIAG
     p7_tag('T');
     p7_hexv((unsigned int)g_orig_tab5);
     p7_nl();
+#endif
 
     /* Build the four-layer pseudo tree: tab(layer 2) -> page(layer 3) ->
-     * row(layer 4, two option children) * 2 -> option(layer 0, i.e. leaf).
+     * row(layer 4, two option children) * N -> option(layer 0, i.e. leaf).
      * The level-2 popup (0x16d13280 -> 0x16d12e58) never reads node+0x14: it
      * derives the row count from vtable[0x10] (child_count) and every label from
      * vtable[0x88](node, idx+1, prop, &out), so the option depth is irrelevant
      * and stays at the stock leaf value 0.
      *
-     * 行 props：两行都是自建值行（见 k_row0_items）。按 OK 走 enter hook：
-     * row 0 武装面板并调 openView(0x20,0)，row 1 跑热加载后消费确认、不弹层。
-     * 面板只在这一次按下时被武装，退出时自己清零，原厂「创意风格」入口永远
-     * 走原厂界面。
+     * 行 props：每行都是自建值行（独立 resid，见 k_row*_items）。按 OK 走
+     * enter hook：把核心 token 写入 LvState.armed 并调 openView(0x20,0)，
+     * 后续路由与返回由 ui_core 处理。
      */
 
-    /* 两行：row 0 = LUT选择（调整/取消），row 1 = LUT刷新（关闭/取消）。每行两个
-     * 子项，原厂菜单才会把它当可确认行派发 enter（notes/03 §二）。 */
-    g_row1_value = 0;
+    /* 初始化全部 PAGE7_ROWS 行（每行两个子项，原厂菜单才会把它当可确认行
+     * 派发 enter，notes/03 §二）；当前可见行数由 g_page.child_count 控制，
+     * 便于 SD 热插拔改变入口数时直接复用节点。 */
     for (i = 0; i < PAGE7_ROWS; i++) {
         int j;
 
@@ -1153,7 +1262,7 @@ int page7_before_set_root(unsigned int root_addr, unsigned int view_addr,
         g_row[i].vtable = g_vtable;
         g_row[i].children = g_row_children[i];
         g_row[i].child_count = PAGE7_OPTS;
-        g_row[i].props = (void *)(i == 0 ? &k_row0_props : &k_row1_props);
+        g_row[i].props = (void *)k_row_props[i];
         g_row[i].parent = &g_page;
         g_row[i].layer_depth = 4;
         g_row[i].selected_idx = 1;
@@ -1163,7 +1272,7 @@ int page7_before_set_root(unsigned int root_addr, unsigned int view_addr,
     }
     g_page.vtable = g_vtable;
     g_page.children = g_page_children;
-    g_page.child_count = PAGE7_ROWS;
+    g_page.child_count = (int)g_row_n;
     g_page.props = (void *)&k_page_props;
     g_page.parent = &g_tab;
     g_page.layer_depth = 3;
@@ -1183,12 +1292,15 @@ int page7_before_set_root(unsigned int root_addr, unsigned int view_addr,
     g_tab.s1c = PAGE7_LABEL_RESID;
     g_tab.s20 = PAGE7_LABEL_RESID;
     g_tab.s24 = 1;
+#if PAGE7_DIAG
     p7_tag('N');
     p7_nl();
+#endif
 
     /* Diagnose/repair the 7th widget slots before raising the tab count, so the
      * stock builder never dereferences an unconstructed widget. */
     if (view_addr >= 0x00100000u) {
+#if PAGE7_DIAG
         p7_tag('S');
         p7_hexv(p7_rd(view_addr + PAGE7_A_OFF + 5u * PAGE7_SLOT_STRIDE));
         p7_raw(' ');
@@ -1198,10 +1310,13 @@ int page7_before_set_root(unsigned int root_addr, unsigned int view_addr,
         p7_raw(' ');
         p7_hexv(p7_rd(view_addr + PAGE7_B_OFF + 6u * PAGE7_SLOT_STRIDE));
         p7_nl();
+#endif
         p7_fix_slot(view_addr, PAGE7_A_OFF, PAGE7_RECT1_VA, 'A');
         p7_fix_slot(view_addr, PAGE7_B_OFF, PAGE7_RECT2_VA, 'B');
+#if PAGE7_DIAG
         p7_tag('L');
         p7_nl();
+#endif
     }
 
     /* Publish the extra child only after the pseudo tab is fully built. */
@@ -1209,6 +1324,8 @@ int page7_before_set_root(unsigned int root_addr, unsigned int view_addr,
     g_root_children[6] = &g_tab;
     root->children = g_root_children;
     root->child_count = 7;
+#if PAGE7_DIAG
     p7_sync();
+#endif
     return 0;
 }

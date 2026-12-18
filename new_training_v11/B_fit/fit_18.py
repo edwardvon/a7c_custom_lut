@@ -38,6 +38,7 @@ import fit_target  # noqa: E402
 import look_layout  # noqa: E402
 import look_schema  # noqa: E402
 from pipeline import replay  # noqa: E402
+from pipeline import meta_gate as MG  # noqa: E402
 import calibrate_a7c as CAL  # noqa: E402
 
 DEFAULT_ARWS = [
@@ -90,11 +91,12 @@ def holdout_labels(holdout_manifest=None):
     return {f["file"]: f.get("label") for f in data.get("frames", [])}
 
 
-def summarise_holdout(protect, labels=None):
-    """汇总 metrics['protect']：逐帧 + 像素加权/帧均值 ΔE00（F1 cross-scene）。"""
+def summarise_holdout(protect, labels=None, groups=None):
+    """汇总 metrics['protect']：逐帧 + 像素加权/帧均值 ΔE00，并按 analysis_group 分层。"""
     if not protect:
         return None
     labels = labels or {}
+    groups = groups or {}
     px = np.asarray([p["pixels"] for p in protect], np.float64)
     de = np.asarray([p["grid_de00"] for p in protect], np.float64)
     pre = np.asarray([p["pre_de00"] for p in protect], np.float64)
@@ -103,9 +105,24 @@ def summarise_holdout(protect, labels=None):
     for p in protect:
         name = Path(p["arw"]).name
         frames.append(dict(
-            file=name, label=labels.get(name), t=p["t"], off_rel=p["off_rel"],
+            file=name, label=labels.get(name), group=groups.get(name),
+            t=p["t"], off_rel=p["off_rel"],
             pixels=p["pixels"], pre_de00=p["pre_de00"], grid_de00=p["grid_de00"],
             grid_de00_p95=p["grid_de00_p95"]))
+    by_group = {}
+    for g in sorted({f["group"] for f in frames if f["group"] is not None}):
+        sel = [i for i, f in enumerate(frames) if f["group"] == g]
+        gp = px[sel]
+        gd = de[sel]
+        gpre = pre[sel]
+        gt = float(gp.sum()) or 1.0
+        by_group[g] = dict(
+            n_frames=len(sel), pixels=int(gp.sum()),
+            pre_de00_mean=float((gpre * gp).sum() / gt),
+            grid_de00_mean=float((gd * gp).sum() / gt),
+            grid_de00_frame_mean=float(gd.mean()),
+            grid_de00_frame_max=float(gd.max()),
+        )
     return dict(
         frames=frames,
         aggregate=dict(
@@ -116,11 +133,12 @@ def summarise_holdout(protect, labels=None):
             grid_de00_frame_p95=float(np.percentile(de, 95)),
             grid_de00_frame_max=float(de.max()),
             grid_de00_p95_mean=float(np.mean([p["grid_de00_p95"] for p in protect])),
-        ))
+        ),
+        groups=by_group)
 
 
 def auto_scene_map(arws):
-    """按拍摄内容自动折叠同场景多曝光（docs/31 E1/F1）。
+    """按拍摄内容自动折叠同场景多曝光（docs/30-色彩与训练/31 E1/F1）。
 
     影棚三档 ISO（iso100/200/6400）同场景 → studio；低照三档 → lowlight；
     其余回收帧各自成组。原实现未传 --scene-map，导致 iso100 与 iso200/iso6400
@@ -162,7 +180,7 @@ def target_args(kind, path, args):
     return argv
 
 
-def summarise(manifest, labels=None):
+def summarise(manifest, labels=None, holdout_groups=None):
     fit = manifest["fit"]
     metrics = manifest["metrics"]
     report = dict(
@@ -175,7 +193,7 @@ def summarise(manifest, labels=None):
                          qualify=metrics[k]["qualify"])
                  for k in ("all", "train", "dev", "test")},
     )
-    holdout = summarise_holdout(metrics.get("protect"), labels)
+    holdout = summarise_holdout(metrics.get("protect"), labels, holdout_groups)
     if holdout is not None:
         report["holdout"] = holdout
     if "base" in fit:
@@ -226,6 +244,8 @@ def main():
     ap.add_argument("--holdout", default="auto",
                     help="F1 独立自然场景留出集：默认 auto 指向 baseline/holdout_2026，"
                          "none 关闭，也可传目录或单文件；帧不参与切分/拟合，只做 protect 回放")
+    ap.add_argument("--metadata-gate", choices=("strict", "warn", "off"), default="strict",
+                    help="前段元数据门禁：strict 校验失败直接退出（默认），warn 仅记录，off 关闭")
     ap.add_argument("--style", default="Standard")
     ap.add_argument("--pack", default=None)
     ap.add_argument("--dcp-kelvin", type=float, default=5200.0)
@@ -355,6 +375,23 @@ def main():
     check_holdout_disjoint(arws, holdout)
     holdout_resolved = [str(p.resolve()) for p in holdout]
     labels = holdout_labels()
+    gate = None
+    if args.metadata_gate != "off":
+        gate = MG.run_gate(arws, holdout_resolved, style=args.style)
+        for w in gate.get("warnings", []):
+            print(f"[meta-gate][warn] {w}", flush=True)
+        for e in gate.get("errors", []):
+            print(f"[meta-gate][error] {e}", flush=True)
+        if not gate.get("ok"):
+            if args.metadata_gate == "strict":
+                raise SystemExit("前段元数据门禁未通过（--metadata-gate warn 可降级为警告）")
+            print("[meta-gate][warn] 门禁存在错误，按 --metadata-gate warn 继续", flush=True)
+        else:
+            print(f"[meta-gate] ok  train={len(gate['train']['frames'])}f "
+                  f"holdout={len(gate['holdout']['frames'])}f"
+                  + (f"  holdout组={len(gate['holdout']['groups']['analysis_group'])}"
+                     if gate.get("holdout") else ""), flush=True)
+    holdout_groups = gate["holdout"].get("by_file", {}) if gate else {}
     wanted = {int(x) for x in args.slots.split(",") if x.strip()}
     calib = CAL.load_calibration(args.calibration) if args.schema == "v2" else None
     scene_map_path = None
@@ -480,7 +517,7 @@ def main():
             look_id=lid, name=name, revision=prev + 1, coef24=coef24)
         (out / f"{lid}.json").write_text(json.dumps(recipe, ensure_ascii=False, indent=1),
                                          encoding="utf-8")
-        report = summarise(manifest, labels)
+        report = summarise(manifest, labels, holdout_groups)
         report.update(dict(slot=slot, source=str(target), source_kind=kind,
                            revision=prev + 1, seconds=round(time.time() - t0, 1),
                            target_fit=manifest["target"],
@@ -502,6 +539,8 @@ def main():
                          holdout_de00_frame_mean=hold.get("grid_de00_frame_mean"),
                          holdout_de00_frame_max=hold.get("grid_de00_frame_max"),
                          holdout_frames=hold.get("n_frames", 0),
+                         holdout_groups={g: v.get("grid_de00_mean") for g, v in
+                                         (report.get("holdout") or {}).get("groups", {}).items()},
                          grid_nz=gnz, grid_n=int(grid.size),
                          endpoints=report["endpoints"],
                          quality_gate=report["quality_gate"]["level"],
@@ -551,8 +590,10 @@ def main():
                                coef_prior=args.coef_prior,
                                f_scale=args.f_scale,
                                holdout=holdout_resolved,
+                               metadata_gate=args.metadata_gate,
                                scene_map=(None if scene_map_path is None
                                           else str(scene_map_path))),
+                   metadata_gate=gate,
                    looks=rows)
     (out / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2),
                                       encoding="utf-8")

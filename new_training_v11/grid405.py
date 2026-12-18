@@ -9,7 +9,7 @@ independent of it.  The constants and formulas are identical:
     trilinear lattice with 8-corner weights, residual added in YCbCr with a /256 scale.
 
 The default ``nonlinear`` lattice (chroma companding) was validated on the A7C
-by the saturated-input grid probes (2026-12-15, docs/14 §6.13): local gain
+by the saturated-input grid probes (2026-12-15, docs/30-色彩与训练/14 §6.13): local gain
 g = dC_out/d rises with input |chroma| on both Cb/Cr axes, and the exact
 finite-difference prediction with the constants below matches all valid probe
 rows (MAE 0.014-0.024, R2 0.90-0.99) while fixed scaling fails (MAE 0.060-0.157).
@@ -42,7 +42,7 @@ M_RGB2YCC = np.array([
 ], dtype=np.float64)
 M_YCC2RGB = np.linalg.inv(M_RGB2YCC)
 
-# Device-validated domain (2026-12-15, docs/14 §6.13): saturated-input probes
+# Device-validated domain (2026-12-15, docs/30-色彩与训练/14 §6.13): saturated-input probes
 # confirm chroma companding on the A7C; see the module docstring.
 DEFAULT_GRID_MODEL = "nonlinear"
 CHROMA_COMPAND_A = np.array([0.2601, 0.2539], dtype=np.float64)
@@ -203,7 +203,7 @@ def fit_grid(pre_rgb: np.ndarray, target_rgb: np.ndarray, train: np.ndarray, tun
     is the balanced inverse-density weight times an IRLS robust term (3/max(ΔE, eps)); the
     best ``lam`` is chosen by the tune score ``mean(ΔE) + 0.12 * p95``.  ``metric_fn``
     defaults to ΔE76 for backward compatibility; the pipeline passes ΔE00 so lam selection
-    matches acceptance (docs/31 E9/F8).
+    matches acceptance (docs/30-色彩与训练/31 E9/F8).
 
     ``neutral_anchor`` > 0 adds a ridge pulling the five neutral-axis nodes
     (Cb = Cr = 0) toward a zero residual, i.e. identity on the grey axis.

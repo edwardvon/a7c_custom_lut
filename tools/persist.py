@@ -3,10 +3,12 @@
 
 install   write verified payloads flat into /setting/zvc/ and (unless
           --skip-preload) add the ld.so.preload line. A legacy releases/ tree
-          is removed after the new files are verified. User state survives:
-          zvc.cfg, a7c_looks.bin (unless --replace-bundle) and a7c.disable.
+          is removed after the new files are verified. LUT data lives in
+          /setting/a7c/ (migrated from old /setting/zvc state); zvc_fl4.ko and
+          a7c_looks.bin are SD-deployed under B:/7CM/LUTSEL/ and no longer
+          written to flash. User state survives: a7c.cfg and a7c.disable.
 uninstall disable auto-start, remove the preload line, or purge /setting/zvc
-          entirely (--purge [--dry-run]).
+          and /setting/a7c entirely (--purge [--dry-run]).
 verify    read /version.txt on the camera (optionally require a substring, --device
           adds runtime object checks).
 status    dump a read-only diagnostic report (JSON to stdout or --output).
@@ -21,8 +23,9 @@ import shutil
 import sys
 
 from camera_install import (
-    BUNDLE, CONFIG, CameraError, DEVICE_DIR, DISABLED, FILES, GUARD, LOCK, MANIFEST,
-    PRELOAD, PRELOAD_LINE, ROOT, SvcCamera, UnknownResult, Progress,
+    BUNDLE, CONFIG, CameraError, DEVICE_DIR, DISABLED, FILES, GUARD, LOCK,
+    LUT_CONFIG, LUT_DATA_DIR, MANIFEST, PRELOAD, PRELOAD_LINE, ROOT, SvcCamera,
+    UnknownResult, Progress,
     add_transport_args, camera_for, check_space, cleanup, cli_errors, device_entries,
     device_path, installed_matches, log, maintenance_lock, md5, prune_after_install,
     quote, read_payloads, remove_leftovers, remove_preload_entry,
@@ -42,6 +45,119 @@ def clean_previous_backups():
     """Drop the local rollback backups left by the previous install."""
     for path in (ROOT / "tmp").glob("zvc-backup-*"):
         shutil.rmtree(path, ignore_errors=True)
+
+
+def migrate_lut_data(camera):
+    """把旧 /setting/zvc 下的 LUT 数据复制到 /setting/a7c。
+
+    只补缺失文件，不覆盖新目录已有内容，也不删除旧文件；迁移失败只告警。
+    """
+    script = (
+        f"busybox mkdir -p {LUT_DATA_DIR}; "
+        f"busybox mkdir -p {LUT_DATA_DIR}/packs; "
+        f"busybox mkdir -p {LUT_DATA_DIR}/import; "
+        "for f in last-sd-lut look_adj.bin pack_sel.bin a7c_looks.bin; do "
+        f"if [ -f {DEVICE_DIR}/$f ] && [ ! -f {LUT_DATA_DIR}/$f ]; then "
+        f"busybox cp {DEVICE_DIR}/$f {LUT_DATA_DIR}/$f; fi; done; "
+        f"if [ -f {DEVICE_DIR}/zvc.cfg ] && [ ! -f {LUT_CONFIG} ]; then "
+        f"busybox cp {DEVICE_DIR}/zvc.cfg {LUT_CONFIG}; fi; "
+        f"for f in {DEVICE_DIR}/packs/*.bin; do [ -f \"$f\" ] || continue; "
+        f"n=${{f##*/}}; if [ ! -f {LUT_DATA_DIR}/packs/$n ]; then "
+        f"busybox cp \"$f\" {LUT_DATA_DIR}/packs/$n; fi; done; "
+        f"for f in {DEVICE_DIR}/import/*.bin; do [ -f \"$f\" ] || continue; "
+        f"n=${{f##*/}}; if [ ! -f {LUT_DATA_DIR}/import/$n ]; then "
+        f"busybox cp \"$f\" {LUT_DATA_DIR}/import/$n; fi; done; "
+        "sync && echo __a7c_migrated__"
+    )
+    out = camera.shell(script)
+    if "__a7c_migrated__" not in (out or ""):
+        log(f"Warning: LUT 数据目录迁移失败（{out!r}）", error=True)
+        return False
+    return True
+
+
+def migrate_look_conf(camera):
+    """把旧活动包状态迁移到 /setting/a7c/look.conf（已存在则绝不覆盖）。
+
+    旧版 last-sd-lut 存包名，实际文件在 /setting/a7c/packs/<name>.bin；新契约
+    look.conf 存设备绝对路径（<=80 B）。无法安全迁移时保留缺失状态，LUTSEL
+    会按契约回退 a7c_looks.bin。
+    """
+    conf = f"{LUT_DATA_DIR}/look.conf"
+    try:
+        files = camera.pull_files([conf, f"{LUT_DATA_DIR}/last-sd-lut"])
+    except (CameraError, UnknownResult) as exc:
+        log(f"Warning: 无法读取 look.conf 现状（{exc}），跳过迁移", error=True)
+        return False
+    if files.get(conf) is not None:
+        return False
+    raw = files.get(f"{LUT_DATA_DIR}/last-sd-lut") or b""
+    name = raw.decode("utf-8", "replace").strip()
+    if (not name or len(name.encode("utf-8")) > 56 or name[0] == "." or
+            any(ord(c) < 0x20 or c in "/\\" for c in name) or ".." in name):
+        if raw:
+            log(f"Warning: last-sd-lut={name!r} 不是可迁移的包名，跳过 look.conf 迁移",
+                error=True)
+        return False
+    cache = f"{LUT_DATA_DIR}/packs/{name}.bin"
+    try:
+        if camera.digest(cache) is None:
+            log(f"Warning: 旧活动包 {cache} 不存在，跳过 look.conf 迁移", error=True)
+            return False
+    except (CameraError, UnknownResult) as exc:
+        log(f"Warning: 无法确认旧活动包 {cache}（{exc}），跳过 look.conf 迁移",
+            error=True)
+        return False
+    if len(cache.encode("utf-8")) > 79:
+        log(f"Warning: 旧活动包路径超过 look.conf 上限，跳过迁移：{cache}", error=True)
+        return False
+    out = camera.shell(
+        f"printf '%s\\n' {quote(cache)} > {conf}.tmp && "
+        f"busybox mv {conf}.tmp {conf} && sync && echo __a7c_look_conf__"
+    )
+    if "__a7c_look_conf__" not in (out or ""):
+        log(f"Warning: look.conf 迁移写入失败（{out!r}），保留旧状态", error=True)
+        return False
+    log(f"迁移活动包指针：last-sd-lut -> look.conf ({cache})")
+    return True
+
+
+def seed_default_pack(camera):
+    """迁移旧 /setting/zvc/a7c_looks.bin 到多包存储并把旧活动名迁为 look.conf。
+
+    仅当 /setting/a7c/a7c_looks.bin（旧版本迁移源）存在且尚无多包状态时，把它
+    复制成 packs/Default.bin 并把活动包设为 Default；全新安装不再包含该旧单包，
+    运行时回退由 SD 7CM/LUTSEL/a7c_looks.bin 提供。已有活动包名或任意包文件时
+    不动用户状态。最后按新契约把旧 last-sd-lut 迁移为 /setting/a7c/look.conf
+    （已有 look.conf 不动）。
+    """
+    migrate_lut_data(camera)
+    probe = camera.shell(
+        f"if [ -e {LUT_DATA_DIR}/last-sd-lut ]; then echo active; "
+        f"elif busybox ls {LUT_DATA_DIR}/packs/*.bin >/dev/null 2>&1; then echo packs; "
+        f"elif [ -f {LUT_DATA_DIR}/a7c_looks.bin ]; then echo legacy; "
+        "else echo none; fi"
+    )
+    lines = [line.strip() for line in (probe or "").splitlines() if line.strip()]
+    state = lines[-1] if lines else "none"
+    seeded = False
+    if state == "legacy":
+        log("初始化多包目录：a7c_looks.bin -> packs/Default.bin（活动包 Default）")
+        out = camera.shell(
+            f"busybox mkdir -p {LUT_DATA_DIR}/packs && "
+            f"busybox cp {LUT_DATA_DIR}/a7c_looks.bin {LUT_DATA_DIR}/packs/Default.bin.tmp && "
+            f"busybox mv {LUT_DATA_DIR}/packs/Default.bin.tmp {LUT_DATA_DIR}/packs/Default.bin && "
+            f"printf Default > {LUT_DATA_DIR}/last-sd-lut.tmp && "
+            f"busybox mv {LUT_DATA_DIR}/last-sd-lut.tmp {LUT_DATA_DIR}/last-sd-lut && "
+            "sync && echo __a7c_seeded__"
+        )
+        if "__a7c_seeded__" not in (out or ""):
+            log(f"Warning: 多包目录初始化失败，运行期回退旧 a7c_looks.bin（{out!r}）",
+                error=True)
+        else:
+            seeded = True
+    migrate_look_conf(camera)
+    return seeded
 
 
 def pull_snapshot(camera, paths):
@@ -94,11 +210,16 @@ def install(camera, payloads, replace_bundle=False, skip_preload=False, progress
                 log(f"已清理残留 {path}")
             log("相机上的文件已与安装清单一致，无需改动。"
                 if not leftovers else "相机上的文件已与安装清单一致；旧残留已清理。")
+            seed_default_pack(camera)
             progress.done()
             return "unchanged"
+        # 先迁移旧 /setting/zvc 用户态：a7c_looks.bin 不再在安装清单内，prune 会在
+        # install_locked 内删除它，必须在此之前复制到 /setting/a7c/。
+        migrate_lut_data(camera)
         digests = install_locked(camera, payloads, replace_bundle, skip_preload, snapshot, progress)
         progress.step("写入安装清单并清理旧残留")
         write_manifest(camera, digests)
+        seed_default_pack(camera)
     progress.done()
     return "installed"
 
@@ -123,9 +244,7 @@ def install_locked(camera, payloads, replace_bundle, skip_preload, snapshot, pro
         return None if data is None else md5(data)
 
     protected = {config: stored(config)}
-    bundle = stored(paths[BUNDLE])
-    if not replace_bundle and bundle is not None:
-        protected[paths[BUNDLE]] = bundle
+    # a7c_looks.bin 已迁到 SD（B:/7CM/LUTSEL/a7c_looks.bin），不再作为 flash 载荷保护。
     previous = {path: stored(path) for path in paths.values() if path not in protected}
     preload = None
     if not skip_preload:
@@ -480,13 +599,13 @@ def collect_diagnostics(camera):
         "boot_log": _safe_shell(camera, "cat /tmp/zvc_boot.log"),
         # E01：确认真值落盘且原子临时文件已清理。A7C 的 busybox 没有 od，
         # 用 xxd -p 输出连续十六进制（实测 2026-12-01：od/hexdump 均 applet not found）。
-        "zvc_cfg": {
-            "ls": _safe_shell(camera, f"ls -la {DEVICE_DIR}/zvc.cfg {DEVICE_DIR}/zvc.cfg.new"),
-            "hex": _safe_shell(camera, f"busybox xxd -p {DEVICE_DIR}/zvc.cfg"),
+        "a7c_cfg": {
+            "ls": _safe_shell(camera, f"ls -la {LUT_CONFIG} {LUT_CONFIG}.new"),
+            "hex": _safe_shell(camera, f"busybox xxd -p {LUT_CONFIG}"),
         },
     }
-    for name in (*FILES, "zvc.cfg"):
-        path = f"{DEVICE_DIR}/{name}"
+    for name in (*FILES, "a7c.cfg"):
+        path = LUT_CONFIG if name == "a7c.cfg" else f"{DEVICE_DIR}/{name}"
         report["md5"][name] = _safe_shell(camera, f"busybox md5sum {path}")
     return report
 
@@ -551,19 +670,20 @@ def main(argv=None):
     sp.add_argument("--skip-preload", action="store_true",
                     help="Do not add the ld.so.preload line (manual activation only)")
     sp.add_argument("--replace-bundle", action="store_true",
-                    help="Install the bundled looks over an existing bundle")
+                    help="兼容保留（looks 包已改为 SD 部署，不再写入 /setting/zvc）")
     sp.add_argument("--allow-boot-mismatch", action="store_true",
                     help="developer override: accept a hand-assembled package whose zvc_boot.elf "
                          "was not linked against these payloads")
     sp.set_defaults(func=cmd_install, parser=sp,
                     hint="Inspect backups and current file hashes before retrying.")
 
-    sp = subs.add_parser("uninstall", help="Disable auto-start, drop preload, or purge /setting/zvc")
+    sp = subs.add_parser("uninstall",
+                         help="Disable auto-start, drop preload, or purge /setting/zvc and /setting/a7c")
     add_transport_args(sp)
     sp.add_argument("--remove-preload", action="store_true",
                     help="Also remove the plugin's preload entry")
     sp.add_argument("--purge", action="store_true",
-                    help="Remove /setting/zvc entirely (implies --remove-preload)")
+                    help="Remove /setting/zvc and /setting/a7c entirely (implies --remove-preload)")
     sp.add_argument("--dry-run", action="store_true",
                     help="With --purge: list what would be removed and change nothing")
     sp.set_defaults(func=cmd_uninstall, parser=sp, hint="")

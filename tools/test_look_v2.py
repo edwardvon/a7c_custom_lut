@@ -1,6 +1,6 @@
 """P1 offline acceptance tests for the zve10-look/2 (24-coef) container.
 
-Covers docs/19 §2.1 F1-F5 and F7:
+Covers docs/30-色彩与训练/19 §2.1 F1-F5 and F7:
   F1 entry round-trip (18 slots),  F2 reference-state zero drift,
   F3 R_{+1} rotation consistency,  F4 endpoint overflow rejection,
   F5 v1 -> v2 legacy upgrade,       F7 grid permute round-trip.
@@ -18,6 +18,13 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
+FIXTURES = HERE / "testdata"
+
+
+def fixture(rel):
+    """Resolve a legacy bundle fixture; archived copies live in tools/testdata/."""
+    path = ROOT / rel
+    return path if path.is_file() else FIXTURES / Path(rel).name
 sys.path.insert(0, str(HERE / "look"))
 sys.path.insert(0, str(HERE.parent / "new_training" / "pipeline"))
 
@@ -62,7 +69,10 @@ def make_grid(seed):
 
 
 def make_base(seed, zero_delta=False):
-    base = [((seed * 37 + i * 11) % 401) - 200 for i in range(8)]
+    # 基值需满足设备域约束：前 4 项加 reference_t(-32) 落在 [-256,255]，
+    # 后 4 项加 reference_t(+128) 落在 [0,255]。
+    base = [((seed * 37 + i * 11) % 401) - 200 for i in range(4)]
+    base += [((seed * 37 + i * 11) % 256) - 128 for i in range(4, 8)]
     if zero_delta:
         return base + [0] * 16
     return (base
@@ -84,7 +94,7 @@ def recipe_v1(seed):
     return {
         "schema": L.SCHEMA, "id": f"v1-{seed:02d}", "name": f"V1 Look {seed}",
         "revision": seed + 1, "matrix": list(IDENTITY),
-        "coef": [((seed * 13 + i * 7) % 401) - 200 if i < 4 else (seed + i) % 256
+        "coef": [((seed * 13 + i * 7) % 401) - 200 if i < 4 else (seed + i) % 128
                  for i in range(8)],
         "gamma96": list(GAMMA), "grid_enabled": seed % 2 == 0,
         "grid_1620": pack_grid(make_grid(seed)) if seed % 2 == 0 else [], "defaults": {},
@@ -202,6 +212,19 @@ class F4EndpointOverflow(unittest.TestCase):
         coef24[8 + 4] = 1
         self._expect(coef24, "endpoint 5 (base+delta1")
 
+    def test_device_domain_bound(self):
+        # 设备域 effective = rot_dev(base) + reference_t 必须与内核 stage 校验一致。
+        coef24 = [0] * 24
+        coef24[5] = 128  # rot_dev -> device[4] = 128, effective = 256 > 255
+        with self.assertRaises(ValueError) as ctx:
+            L.validate_recipe(recipe_v2(0, grid=False, coef24=coef24))
+        self.assertIn("device coef 5", str(ctx.exception))
+        coef24 = [0] * 24
+        coef24[1] = -225  # rot_dev -> device[0] = -225, effective = -257 < -256
+        with self.assertRaises(ValueError) as ctx:
+            L.validate_recipe(recipe_v2(0, grid=False, coef24=coef24))
+        self.assertIn("device coef 1", str(ctx.exception))
+
 
 class F5LegacyUpgrade(unittest.TestCase):
     def test_upgrade_preserves_reference_state(self):
@@ -213,7 +236,10 @@ class F5LegacyUpgrade(unittest.TestCase):
         for slot, original in enumerate(recipes):
             entry = v2_bundle[20 + slot * V2: 20 + (slot + 1) * V2]
             d = decode_v2(entry)
-            self.assertEqual(rot_model(d["stored"][:8]), original["coef"])
+            self.assertEqual([b + t for b, t in
+                              zip(rot_model(d["stored"][:8]),
+                                  P.DEFAULT_REFERENCE_T)],
+                             original["coef"])
             self.assertEqual(d["stored"][8:16], [0] * 8)
             self.assertEqual(d["stored"][16:24], [0] * 8)
             expected = original["grid_1620"] if original["grid_enabled"] else [0] * 405
@@ -248,9 +274,9 @@ class F7GridRoundTrip(unittest.TestCase):
 
 
 class P2A7CCalibration(unittest.TestCase):
-    """P2: the measured A7C reference/Δ must keep the reference state exact."""
+    """v2 coef24 用上游参考点：条目 base = 有效 coef - REFERENCE_T，Δ = 0。"""
 
-    BUNDLES = ("looks/a7c_looks.bin", "looks/a7c_retrained18_new_v2.bin")
+    BUNDLES = ("looks/a7c_looks.bin", "looks/a7c_retrained18_newV3.2-1209-529fb574.bin")
 
     @classmethod
     def setUpClass(cls):
@@ -259,11 +285,11 @@ class P2A7CCalibration(unittest.TestCase):
         cls.calib = CAL.load_calibration()
         cls.cases = []
         for rel in cls.BUNDLES:
-            entries, v1_recipes = CAL.load_v1_bundle(ROOT / rel)
+            entries, v1_recipes = CAL.load_v1_bundle(fixture(rel))
             v2_recipes = [CAL.build_v2_recipe(r, cls.calib) for r in v1_recipes]
             cls.cases.append((rel, entries, v1_recipes, v2_recipes,
                               L.pack_bundle(v2_recipes)))
-        cls.d_ref = cls.calib["d_ref"]
+        cls.reference_t = cls.calib["reference_t"]
 
     def test_bundle_header(self):
         for rel, _e, _v1, _v2, bundle in self.cases:
@@ -279,12 +305,15 @@ class P2A7CCalibration(unittest.TestCase):
                     entry = bundle[20 + slot * V2: 20 + (slot + 1) * V2]
                     d = decode_v2(entry)
                     v1_dev = list(struct.unpack_from("<8h", entries[slot], 132))
-                    effective = [b + r for b, r in zip(d["stored"][:8], self.d_ref)]
+                    effective = [b + r for b, r in zip(d["stored"][:8], self.reference_t)]
                     self.assertEqual(effective, v1_dev, "reference drift")
-                    # 模型域同样成立：base_model + rot_model(D_ref) == v1 模型域 coef
+                    # 上游形态：条目存的就是「有效 coef - REFERENCE_T」。
+                    self.assertEqual(d["stored"][:8],
+                                     [v - t for v, t in zip(v1_dev, self.reference_t)])
+                    # 模型域同样成立：base_model + rot_model(reference_t) == v1 模型域 coef
                     self.assertEqual(
                         [b + r for b, r in
-                         zip(rot_model(d["stored"][:8]), rot_model(self.d_ref))],
+                         zip(rot_model(d["stored"][:8]), rot_model(self.reference_t))],
                         v1_recipes[slot]["coef"])
 
     def test_f3_rotation_applied_once(self):
@@ -295,20 +324,14 @@ class P2A7CCalibration(unittest.TestCase):
                     stored = list(struct.unpack_from("<8h", entry, 2152))
                     self.assertEqual(stored, rot_dev(recipe["coef24"][:8]))
 
-    def test_deltas_written_verbatim(self):
+    def test_deltas_are_zero(self):
         for rel, entries, _v1, _v2, bundle in self.cases:
             for slot in range(len(entries)):
                 with self.subTest(bundle=rel, slot=slot + 1):
                     entry = bundle[20 + slot * V2: 20 + (slot + 1) * V2]
                     stored_d = list(struct.unpack_from("<16h", entry, 2152 + 16))
+                    self.assertEqual(stored_d, [0] * 16)
                     self.assertEqual(stored_d, self.calib["delta1"] + self.calib["delta2"])
-
-    def test_mono_slot_zeroes_deltas(self):
-        for rel, _e, v1_recipes, _v2, _b in self.cases:
-            with self.subTest(bundle=rel):
-                recipe = self.CAL.build_v2_recipe(v1_recipes[0], self.calib, mono=True)
-                self.assertEqual(decode_v2(L.pack_recipe_entry(recipe))["stored"][8:],
-                                 [0] * 16)
 
     def test_wrong_reference_is_detected(self):
         """Discriminating power: a zero reference must NOT reproduce v1."""
@@ -323,7 +346,7 @@ class P2A7CCalibration(unittest.TestCase):
 class P3RuntimeInjection(unittest.TestCase):
     """P3: module constants mirror the calibration and the Δ picker is sane."""
 
-    BUNDLES = ("looks/a7c_looks.bin", "looks/a7c_retrained18_new_v2.bin")
+    BUNDLES = ("looks/a7c_looks.bin", "looks/a7c_retrained18_newV3.2-1209-529fb574.bin")
 
     @classmethod
     def setUpClass(cls):
@@ -340,7 +363,6 @@ class P3RuntimeInjection(unittest.TestCase):
     def test_kmod_constants_match_calibration(self):
         self.assertEqual(self._c_ints("zvc_a7c_reference_t"),
                          self.calib["reference_t"])
-        self.assertEqual(self._c_ints("zvc_a7c_d_ref"), self.calib["d_ref"])
 
     def _pick(self, native, margin=16):
         """Mirror of a7c_pick_delta(): nearest template, reference on ties."""
@@ -361,24 +383,26 @@ class P3RuntimeInjection(unittest.TestCase):
     def test_selection_templates(self):
         ref = self.calib["reference_t"]
         self.assertEqual(self._pick(ref), 0)
-        self.assertEqual(self._pick([r + d for r, d in
-                                     zip(ref, self.calib["delta1"])]), 1)
-        self.assertEqual(self._pick([r + d for r, d in
-                                     zip(ref, self.calib["delta2"])]), 2)
+        # 上游形态：Δ1 / Δ2 全 0，模板与参考态重合，任何输入都不会选中 Δ。
+        for native in (ref,
+                       [r + d for r, d in zip(ref, self.calib["delta1"])],
+                       [r + d for r, d in zip(ref, self.calib["delta2"])],
+                       [v + 7 for v in ref]):
+            self.assertEqual(self._pick(native), 0)
 
     def test_reference_noise_stays_reference(self):
         self.assertEqual(self._pick([v + 1 for v in self.calib["reference_t"]]), 0)
 
     def test_v2_effective_base_inside_device_domain(self):
         for rel in self.BUNDLES:
-            entries, v1_recipes = self.CAL.load_v1_bundle(ROOT / rel)
+            entries, v1_recipes = self.CAL.load_v1_bundle(fixture(rel))
             bundle = L.pack_bundle(
                 [self.CAL.build_v2_recipe(r, self.calib) for r in v1_recipes])
             for slot in range(len(entries)):
                 with self.subTest(bundle=rel, slot=slot + 1):
                     d = decode_v2(bundle[20 + slot * V2: 20 + (slot + 1) * V2])
                     eff = [b + r for b, r in zip(d["stored"][:8],
-                                                 self.calib["d_ref"])]
+                                                 self.calib["reference_t"])]
                     for i, v in enumerate(eff):
                         low = -256 if i < 4 else 0
                         self.assertTrue(low <= v <= 255,
@@ -390,17 +414,17 @@ class P3HostLoadSimulation(unittest.TestCase):
 
     Runs the real v2 bundle through the same checks the device performs before
     a slot is staged: 20-byte header, bundle/entry CRC, 2096-byte packet
-    assembly, coef24 endpoints, base+D_ref device domain and the gamma range.
+    assembly, coef24 endpoints, base+REFERENCE_T device domain and the gamma range.
     """
 
     V2_REAL = "looks/a7c_looks_v2.bin"
-    V2_BASE = "looks/a7c_retrained18_new_v2.bin"
+    V2_BASE = "looks/a7c_looks.bin"
 
     @classmethod
     def setUpClass(cls):
         import calibrate_a7c as CAL
         cls.calib = CAL.load_calibration()
-        cls.d_ref = cls.calib["d_ref"]
+        cls.reference_t = cls.calib["reference_t"]
 
     @staticmethod
     def _read_bundle(raw):
@@ -458,7 +482,7 @@ class P3HostLoadSimulation(unittest.TestCase):
             for j in (8, 16):
                 if base + c24[j + i] < low or base + c24[j + i] > high:
                     return False, f"coef24 endpoint {i}", None
-            v = base + self.d_ref[i]
+            v = base + self.reference_t[i]
             if v < (-256 if i < 4 else 0) or v > 255:
                 return False, f"device domain {i}", None
             rebuilt[i] = v
@@ -468,7 +492,7 @@ class P3HostLoadSimulation(unittest.TestCase):
         return True, "ok", rebuilt
 
     def test_real_v2_bundle_loads_and_stages(self):
-        is_v2, cnt, esz, entries = self._read_bundle((ROOT / self.V2_REAL).read_bytes())
+        is_v2, cnt, esz, entries = self._read_bundle(fixture(self.V2_REAL).read_bytes())
         self.assertTrue(is_v2)
         self.assertEqual((cnt, esz), (18, V2))
         self.assertTrue(all(ok for _e, ok in entries), "entry CRC failed")
@@ -486,9 +510,9 @@ class P3HostLoadSimulation(unittest.TestCase):
                 self.assertEqual(len(rebuilt), 8)
 
     def test_real_v2_rebuild_matches_v1_pack(self):
-        _, cnt, _e, entries = self._read_bundle((ROOT / self.V2_REAL).read_bytes())
+        _, cnt, _e, entries = self._read_bundle(fixture(self.V2_REAL).read_bytes())
         is_v1, c1, _e1, v1_entries = self._read_bundle(
-            (ROOT / self.V2_BASE).read_bytes())
+            fixture(self.V2_BASE).read_bytes())
         self.assertFalse(is_v1)
         self.assertEqual(c1, cnt)
         for slot, ((entry, _), (v1, crc_ok)) in enumerate(zip(entries, v1_entries)):
@@ -509,7 +533,7 @@ class P3HostLoadSimulation(unittest.TestCase):
                                  struct.unpack_from("<I", v1, 100)[0] & 1)
 
     def test_loader_rejects_bad_headers(self):
-        raw = (ROOT / self.V2_REAL).read_bytes()
+        raw = fixture(self.V2_REAL).read_bytes()
         cases = {
             "magic": b"XXXXXXXX" + raw[8:],
             "version": raw[:8] + struct.pack("<I", 3) + raw[12:],
@@ -525,7 +549,7 @@ class P3HostLoadSimulation(unittest.TestCase):
                     self._read_bundle(data)
 
     def test_bad_entry_is_skipped_so_commit_aborts(self):
-        raw = bytearray((ROOT / self.V2_REAL).read_bytes())
+        raw = bytearray(fixture(self.V2_REAL).read_bytes())
         raw[20 + 112] ^= 0xFF  # corrupt slot 1 matrix, keep bundle CRC valid
         struct.pack_into("<I", raw, len(raw) - 4,
                          zlib.crc32(bytes(raw[:-4])) & 0xFFFFFFFF)
@@ -534,7 +558,7 @@ class P3HostLoadSimulation(unittest.TestCase):
         self.assertLess(loaded, cnt, "corrupt entry must not be staged")
 
     def test_stage_look_rejects_bad_packets(self):
-        _v2, cnt, _e, entries = self._read_bundle((ROOT / self.V2_REAL).read_bytes())
+        _v2, cnt, _e, entries = self._read_bundle(fixture(self.V2_REAL).read_bytes())
         good = self._packet(entries[0][0], 0, True)
         self.assertTrue(self._stage(good, cnt)[0], "baseline packet must pass")
 
@@ -563,7 +587,7 @@ class P3HostLoadSimulation(unittest.TestCase):
         reject(delta_over, "coef24 endpoint 0")
 
         def device_over(p):
-            p["coef24"][0] = 320  # 320 + d_ref[0] = 256 > 255
+            p["coef24"][0] = 320  # 320 + reference_t[0](-32) = 288 > 255
         reject(device_over, "device domain 0")
 
 
@@ -612,7 +636,7 @@ class P4BootFeedSimulation(unittest.TestCase):
         return v2, cnt, packets
 
     def test_v2_bundle_feeds_2096_packets(self):
-        raw = (ROOT / self.V2_REAL).read_bytes()
+        raw = fixture(self.V2_REAL).read_bytes()
         v2, cnt, packets = self._feed(raw)
         self.assertTrue(v2)
         self.assertEqual(cnt, 18)
@@ -630,7 +654,7 @@ class P4BootFeedSimulation(unittest.TestCase):
 
     def test_v1_bundle_still_feeds_2048_packets(self):
         """v2 entries truncated to the v1 body remain loadable (R9)."""
-        raw = (ROOT / self.V2_REAL).read_bytes()
+        raw = fixture(self.V2_REAL).read_bytes()
         _, cnt, _ = self._feed(raw)
         body = []
         for i in range(cnt):
@@ -649,7 +673,7 @@ class P4BootFeedSimulation(unittest.TestCase):
             self.assertEqual(pkt[26:42], body[i][132:148])
 
     def test_boot_feed_rejects_bad_headers(self):
-        raw = bytearray((ROOT / self.V2_REAL).read_bytes())
+        raw = bytearray(fixture(self.V2_REAL).read_bytes())
 
         def reject(blob, needle):
             with self.assertRaises(ValueError) as cm:
@@ -832,7 +856,7 @@ class P4HostReloadSimulation(unittest.TestCase):
         return rc, names, ids
 
     def _real(self):
-        return (ROOT / self.V2_REAL).read_bytes()
+        return fixture(self.V2_REAL).read_bytes()
 
     @staticmethod
     def _digest(data):

@@ -7,37 +7,48 @@
 
 | 项 | 内容 |
 |---|---|
-| 目标 | 菜单页签栏出现第 7 个页签；进入后是当前「自定义」页那两行（`LUT选择` / `LUT刷新`），行为不变 |
+| 目标 | 菜单页签栏出现第 7 个页签（标题「扩展模块」、四宫格图标）；进入后按已加载模块动态直列功能入口（2026-12-18 起：最多 3 行，当前模块提供 `LUT选择` / `LUT管理` / `LCD校准` / `Wi-Fi` 四条；≤3 条直列，>3 条显示前 2 条 + 末行「更多功能」走 hub 兜底；无模块仍保留页签并只显示一行不可操作提示） |
 | 终态 | 这些行从 tab1 第 14 页（`TGT_PAGE 13`）迁到 tab7，`src/style_menu` 的嫁接逻辑退役 |
 | 非目标 | 社区的 mod 动态加载（`.mod` 扫描、重定位、热插拔、SD 策略、v1 导入、多语言） |
-| 非目标 | 不改面板（`src/lut_view_v2`）逻辑；不改编码表、不写 flash（全程 L3 内存补丁） |
+| 非目标 | 不改面板（`src/lut_view_v2`）逻辑；不改编码表；不直接改写固件分区（载荷经 L4 持久化安装后由 `zvc_boot` 在启动期注入进程内存） |
 
 ## 目录
 
 | 路径 | 内容 |
 |---|---|
-| `shim/` | 原型源码（`shim.c` / `shim_hook.S`）、构建 `build.py`（生成链接脚本 `build/shim.ld`，产出 `regions/*.bin` + `shim_manifest.json`）、安装 `deploy_page7.py`（`--emit` 渲染 `page7_apply.sh` 副本，运行期暂存写到 `build/staging/`）；`build/`、`regions/`、`shim_manifest.json` 是产物，已在 `.gitignore` 排除 |
+| `shim/` | 源码（`shim.c` / `shim_hook.S`）、构建 `build.py`（生成链接脚本 `build/shim.ld`，产出 `regions/*.bin` + `shim_manifest.json`）；旧 L3 部署脚本 `deploy_page7.py` / `page7_apply.sh` 已移除，正式注入统一走 `zvc_boot`；`build/`、`regions/`、`shim_manifest.json` 是产物，已在 `.gitignore` 排除 |
 | `notes/` | 01 事实与地址表、02 社区对照与裁剪、03 原型现状与差距、04 落点核查 |
 | `evidence/` | 验收日志 `run_20261210a.log`、`run_20261210e.log`（`*.log` 不入库） |
 
 ## 两条基线
 
-**退役线**：`src/style_menu` 把 `row2`/`row3` 嫁接到 `root->kids[0]->kids[13]`，
+**退役线**：`src/style_menu`（已删除，历史见 git）曾把 `row2`/`row3` 嫁接到 `root->kids[0]->kids[13]`，
 只注入 `0x800BC0`（set_root）+ `0x8015BC`（enter）两个站点，cave A 1584 B。
-源码保留作对照与调用手册，但已不在构建链里（`page7.bin` 取代 `style_menu.bin`）。
+源码已删除（历史见 git），不再在构建链里（`page7.bin` 取代 `style_menu.bin`）。
 
 **当前线**：源码在 `src/page7_menu/shim/`，五个分片并成 `page7.bin` 由 `zvc_boot` 注入。
-zig freestanding，入口 `page7_hook_set_root`，已实机跑通「第 7 页签出现 + 左右切换正常 +
-一页一行可交互」；两行真实菜单（`LUT选择` / `LUT刷新`）与行为接线已上机验证
-（2026-12-12：`LUT选择` 进面板；`LUT刷新` 热加载写行值，12-13 起按 OK 直接消费、不弹层）。
-注入 **2 个矩形槽 + 5 个站点**；载荷按 **P1 五分片**落进 `viewUnified2` 段 1 的五个固定零洞：
-`ra` 891/1331、`rb` 1054/1314、`rc` 1046/1314、`rbig` 2606/3368（`0x9E6260` 起，接面板 blob 尾部）、
-`rd` 1102/1298（写入/洞长），合计 6699 / 8625 B。`rd` 整片同 4 KiB 页，是唯一 mprotect 目标，
-内含 `g_cfg`（boot 或 `deploy_page7.py` 在运行期填五个指针；只写 `+4` 起 20 B，`+0` 的 magic `LUT7` 必须保留）。
-构建与安装链路：`build.py` → `build/regions/*.bin` + `shim_manifest.json`
-→ `deploy_page7.py --dry-run/--emit/--apply/--undo`（Wi-Fi，`a7c_wifi_agent/cam.py`）或 service mode
-`page7_apply.sh`（逐片按「整洞 MD5」判定 stock / 本版本 / boot 填过 `g_cfg` 三种状态）。
-验收日志在 `evidence/`。
+zig freestanding，入口 `page7_hook_set_root`，注入 **2 个矩形槽 + 5 个站点**（set_root / row_draw /
+setText / CautionConfig / enter；另有兼容保留的 activate 站点）；载荷按 **P1 五分片**落进
+`viewUnified2` 段 1 的五个固定零洞（2026-12-18 三行动态版）：
+`ra` 395/1331、`rb` 698/1314、`rc` 834/1314、`rbig` 2032/3368、`rd` 899/1298，合计 4858 B。
+
+- 页签标题「扩展模块」由私有 resid `0x0204FFF1` 映射；图标三态（prop 29/30/31）统一返回
+  `image_cmn_43` 的四宫格资源 `0x0205CB1B`（105×66，不与原厂 6 个页签重复）。
+- 第 7 页签分隔线底图：原厂按页签数索引的底图表在 index7 用了 `0x0205CB44`（与 7 槽几何错位），
+  shim 在 `set_root` 前临时 `mprotect` 只读页写入 `0x020CC146`（原厂 6 页签帧）再恢复 R+X。
+- `PAGE7_ROWS=3` 为当前行数上限（2026-12-18 容量优化：合并根/伪节点 vtable 省 288 B、
+  诊断日志改由 `PAGE7_DIAG` 默认关闭，`rd` 余 399 B；未来扩到 4~5 行需先评估节点/属性表预算，
+  见 `docs/40-UI与菜单/43` §5/§6）；`rd` 整片同 4 KiB 页，是唯一 mprotect 目标，
+  内含 `g_cfg`（boot 在运行期填四个字段：`fn_open_view` / 通用路由状态地址 / `armed_off` /
+  `fn_page7_entries`；只写 `+4` 起 16 B，`+0` 的历史 magic `0x4C555437` 必须保留）。
+- 当前 shim 只做原厂适配：入口 label/token 来自核心 `zvc_ui_page7_entries()`，每行按下把 token
+  写入 `zvc_ui_route_state.armed`（经 P7Cfg.panel_state_va）并 `openView(0x20,0)`；三行分别使用
+  `P7_RESID_ROW0/1/2`，不再硬编码业务行文案。
+- 根节点与伪节点共用单张 `g_vtable`，slot 10 `page7_cur_child` 按 `n==g_root` 分发；
+  `PAGE7_DIAG=1` 可恢复旧诊断数据，默认只保留 fatal 一行日志。
+- 构建与安装链路：`build.py` → `build/regions/*.bin` + `shim_manifest.json`
+  → `tools/build_all.py` 聚合为 `page7.bin`，由 `zvc_boot` 原子注入并逐片校验零洞/原厂字节。
+  验收日志在 `evidence/`。
 
 ## 硬结论
 
@@ -55,24 +66,32 @@ zig freestanding，入口 `page7_hook_set_root`，已实机跑通「第 7 页签
 6. **文本在 row_draw 钩子里写**（不是 refresh）：钩子先执行原厂 `setValue`，从 `0x16D29F68` 续跑，
    再写 `view+0x5470` / `row+0x7C8` / `row+0xB60`；门控是 `root->children[6]==&g_tab && selected_idx>=7`。
    这里的 `selected_idx` 只用于保证文案不污染原厂六页，**不能**用来判定「用户从哪一页按的 OK」。
-7. **图标只能克隆**：A7C 没有 ModsTabLook hook，第 7 页签沿用第 6 个图标（克隆控件对象自带）。
+7. **图标只能克隆控件**：A7C 没有 ModsTabLook hook，第 7 页签控件对象仍克隆第 6 槽；图标三态 resid（prop 29/30/31）现统一返回 `image_cmn_43` 的四宫格资源 `0x0205CB1B`（105×66，与 6 个原厂页签均不重复）。
 
 细节与证据等级见 [notes/01-事实与地址表.md](notes/01-事实与地址表.md)，
 社区实现对照与裁剪见 [notes/02-社区实现对照与裁剪.md](notes/02-社区实现对照与裁剪.md)，
 原型逐项现状、五条被纠正的认识与差距见 [notes/03-原型现状与差距.md](notes/03-原型现状与差距.md)。
 
-## 本轮结论（2026-12-12 ~ 12-13）
+## 当前实现（2026-12-18，动态三行）
 
-**当前基线（已上机注入，`INJECT_OK` + `RESULT_OK`）**
+- `PAGE7_ROWS=3`；`k_row0/1/2_items` 分别绑定 `P7_RESID_ROW0/1/2`（第三行专用 `0x0204FFF7`），`k_row_props[3]` 按行选择；`page7_on_enter` 对 `g_row[0..2]` 范围判定。
+- 入口 label/token 来自核心 `zvc_ui_page7_entries()`（Host ABI v7 / `a7c_mod_page7`），`set_root` 每次重开菜单都刷新快照并更新 `g_page.child_count`（支持 SD 热插拔后入口数动态变化）；无模块时核心返回 1 条 `armed=0` 提示行（`ZVC_TXT_NO_MODULES`），页签保留、按 OK 被消费；`g_row_n==0`（核心未接入）才不挂伪页签。
+- `build.py` 断言 `PAGE7_ROWS==3`、`P7_RESID_ROW2` 存在，`shim_manifest.json` 记录 `page7_rows=3`；`rd` 899/1298（余 399 B），`rc` 834/1314。
+- 容量优化：根节点与伪节点共用单张 `g_vtable`（slot 10 `page7_cur_child` 按 `n==g_root` 分发）；诊断日志/`ucontext` 取证由 `PAGE7_DIAG` 编译开关控制（默认 0，只保留 fatal 一行 `F <sig> <code> <addr>` 到 `/tmp/page7.log`；置 1 恢复旧诊断数据）。
+- 实机验收（2026-12-18，L4 持久化安装 + 冷启动）：标题「扩展模块」、四宫格图标、分隔线对齐、三行动态入口布局/焦点/弹层与四入口 hub 兜底均通过；部署页签 `page7.bin` 4858 B、`zvc_boot.elf` 18128 B。
+
+## 历史结论（2026-12-12 ~ 12-13）
+
+**当时基线（已上机注入，`INJECT_OK` + `RESULT_OK`）**
 
 - 两行仍是自建值行（`k_row0_items` / `k_row1_items`，`{0,0,私有 resid},{6,0,blank},{0x0B,1,2},{0x0C,1,0}`）。
 - `LUT选择` 按 OK 走 hook5（`page7_on_enter`）→ `p7_open_panel()`：先 `mprotect` 面板页、
-  写 `LvState.armed=1`，再调原厂 `openView(0x20,0)`（libObj `+0x140DDC`，签名
+  写 `zvc_ui_route_state.armed=1`，再调原厂 `openView(0x20,0)`（libObj `+0x140DDC`，签名
   `void(*)(int,int)`），并消费这次确认。
 - `LUT刷新` 同走 hook5：先调 `fn_reload`、把返回码写进行值，再返回 1 消费；
   消费后原厂不重建该行，故钩子里对行值标签补一次 `setTextDirect`，结果当帧显示；
   12-13 实机确认不再弹原厂「关闭/取消」二级弹层。
-- 面板侧 `lv_takeover()` 只读 `g_lv.armed`，`lv_on_exit()` 清 `armed`。原厂「创意风格」
+- 基座侧 `ui_core` 只读 `zvc_ui_route_state.armed`，`zvc_ui_on_exit()` 清 `armed`。原厂「创意风格」
   入口打开同一视图时 `armed==0`，五站点全透传，不会被误接管。
 
 **行属性决定原厂按 OK 打开哪一页（实测）**
@@ -120,18 +139,17 @@ G4 核查结论见 [notes/04-落点核查.md](notes/04-落点核查.md)：
 **B** 搬迁已发布面板、**E** 换库都已否决。其余四片放在另外四个独立零洞（`ra`/`rb`/`rc`/`rd`），
 因此不再需要把 shim 压到 3200 B。
 
-实机现状（2026-12-12，`192.168.1.88` 只读）：设备是持久化 `style_menu` + 面板，**新 `page7.bin` 尚未安装**
-（矩形槽全零、row_draw/CautionConfig 为原厂）；设备上的菜单 blob 与仓库旧 `style_menu` 构建 md5 不同
-（同尺寸、不同版本）。因此上机前要先卸载持久化 `style_menu`（`rbig` 洞须整片为 0），
-否则 `deploy_page7.py --apply` 会在 `rbig` 或 set_root 窗口处中止。
+实机现状（2026-12-18）：已持久化安装 `page7.bin` 4858 B + `zvc_boot.elf` 18128 B（冷启动
+`ui inject: page7 shim + view shell + setText installed`、`boot done ... rc=0`）；标题「扩展模块」、
+四宫格图标、分隔线对齐、三行动态入口及四入口 hub 兜底均已上机验收通过。旧持久化 `style_menu`
+已在此前卸载，`rbig` 洞保持全零可注入。
 
 ## 未决问题
 
-- ~~shim 瘦身预算~~：已由 P1 五分片解决，原型功能全量保留（6699 B 分布在五个零洞）。
+- ~~shim 瘦身预算~~：已由 P1 五分片解决；当前总量 4858 B，分布在五个零洞。
 - ~~`.bss` 稀疏子区是否真的整段无人写~~：已用实机只读抽样否决（04 §七）。
-- 伪页只有 2 行，其余 4 个绘制槽的残留文本清空策略尚未实机验证。
-- 面板内按 MENU 回到拍摄画面而非第 7 页签（`openView` 直开、未压菜单返回栈），
-  下一轮从原厂返回栈机制入手。
-- ~~`LUT刷新` 的结果回写~~：已改为 shim 自己持有 `g_row1_value`，`fn_reload` 返回码映射成行值。
-- `docs/13` 列的 CautionConfig 判据已由原型用调用者 LR 落地，是否还需要 `select_path` 侧兜底。
+- 伪页按 `g_row_n` 动态显示 1~3 行动态入口，未用行槽不绘制；三行布局已在 2026-12-18 实机验收通过。
+- ~~面板内按 MENU 回到拍摄画面而非第 7 页签~~：已由核心统一路由的 `reopen_menu_tab7` 标记（armed=3）回第 7 页签。
+- ~~`LUT刷新` 的结果回写~~：两行时代的 `fn_reload`/`g_row1_value` 已移除，入口与行为改由核心模块表提供。
+- `docs/archive/85-UI菜单方案旧稿/13` 列的 CautionConfig 判据已由原型用调用者 LR 落地，是否还需要 `select_path` 侧兜底。
 - 发布分支：`src/` 会同步到 `public`，本目录含内部地址，要么发布时排除，要么把研究笔记移到 `docs/`。

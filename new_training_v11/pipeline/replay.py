@@ -77,7 +77,7 @@ def unpack_grid(words) -> np.ndarray:
 def _rot_coef(dev):
     """设备域 coef -> 模型域 coef（与 look_schema 写入端 R_{+1} 互逆）。
 
-    设备结果 coef[i] = bundle[(i-1)%4]（两个半区独立，见 docs/14 §6.9），
+    设备结果 coef[i] = bundle[(i-1)%4]（两个半区独立，见 docs/30-色彩与训练/14 §6.9），
     因此 c[i] = d[(i-1)%4]。
     """
     d = list(dev)

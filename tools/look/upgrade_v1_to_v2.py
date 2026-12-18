@@ -2,8 +2,9 @@
 """把 v1（8 项色度）look 包升级为 v2（24 项）容器。
 
 两种模式：
-  calibrated（默认）：按 tools/look/a7c_calibration.json 写入 `base + D_ref` 与
-                      Δ1/Δ2，参考态与 v1 逐字节等价（与 calibrate_a7c.py 同源）。
+  calibrated（默认）：按 tools/look/a7c_calibration.json 写入 `effective - REFERENCE_T`
+                      与 Δ1/Δ2（上游形态，Δ 全 0），参考态与 v1 逐字节等价
+                      （与 calibrate_a7c.py 同源）。
   reference         ：Δ 全 0，仅把容器扩成 2204 B（与 pack_bundle.py
                       --upgrade-v1-bundle 同源），适合只做格式迁移。
 
@@ -28,11 +29,11 @@ import calibrate_a7c as CAL  # noqa: E402
 import pack_bundle as P  # noqa: E402
 
 
-def upgrade_calibrated(path: Path, calib_path: Path, mono_ids: set[str],
+def upgrade_calibrated(path: Path, calib_path: Path,
                        report: Path | None) -> tuple[bytes, int]:
     calib = CAL.load_calibration(calib_path)
     entries, v1_recipes = CAL.load_v1_bundle(path)
-    v2_recipes = [CAL.build_v2_recipe(r, calib, mono=r["id"] in mono_ids) for r in v1_recipes]
+    v2_recipes = [CAL.build_v2_recipe(r, calib) for r in v1_recipes]
     bundle = L.pack_bundle(v2_recipes)
 
     table = []
@@ -41,13 +42,12 @@ def upgrade_calibrated(path: Path, calib_path: Path, mono_ids: set[str],
         stored_base = list(struct.unpack_from("<8h", body, 2152))
         stored_delta = list(struct.unpack_from("<16h", body, 2152 + 16))
         v1_stored = list(struct.unpack_from("<8h", v1_entry, 132))
-        effective = [b + d for b, d in zip(stored_base, calib["d_ref"])]
+        effective = [b + t for b, t in zip(stored_base, calib["reference_t"])]
         if effective != v1_stored:
             raise SystemExit(f"槽 {i + 1} {v1_recipe['id']}: 参考态漂移 {effective} != {v1_stored}")
         if stored_delta != v2_recipe["coef24"][8:]:
             raise SystemExit(f"槽 {i + 1}: Δ 往返不一致")
         table.append(dict(slot=i + 1, id=v1_recipe["id"],
-                          mono=v1_recipe["id"] in mono_ids,
                           base=stored_base, delta=stored_delta))
     if report:
         report.write_text(json.dumps({"schema": "v1-to-v2-upgrade/1",
@@ -62,15 +62,13 @@ def main() -> int:
     ap.add_argument("--out", type=Path, help="输出 v2 包（默认 <输入名>.v2.bin）")
     ap.add_argument("--mode", choices=("calibrated", "reference"), default="calibrated")
     ap.add_argument("--calibration", type=Path, default=CAL.DEFAULT_CALIB)
-    ap.add_argument("--mono-ids", default="", help="逗号分隔，Δ 置 0 的 look id")
     ap.add_argument("--report", type=Path, help="可选 JSON 明细")
     args = ap.parse_args()
 
     out = args.out or args.v1.with_suffix(".v2.bin")
-    mono_ids = {x.strip() for x in args.mono_ids.split(",") if x.strip()}
 
     if args.mode == "calibrated":
-        bundle, count = upgrade_calibrated(args.v1, args.calibration, mono_ids, args.report)
+        bundle, count = upgrade_calibrated(args.v1, args.calibration, args.report)
         note = "参考态与 v1 逐字节等价"
     else:
         bundle, recipes = P.upgrade_v1_bundle(args.v1.read_bytes())

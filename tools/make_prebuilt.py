@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """Assemble a prebuilt/ payload directory from the current build outputs.
 
-The result is exactly what tools/persist.py install expects: six payloads plus a
-manifest.json holding each file's byte count and SHA-256.
+The result is exactly what tools/persist.py install expects: four persistent
+payloads plus a manifest.json holding each file's byte count and SHA-256.
+zvc_fl4.ko and a7c_looks.bin are no longer installed to /setting/zvc; they are
+staged for manual SD deployment under prebuilt/sd/7CM/LUTSEL/ (LUTSEL loads
+B:/7CM/LUTSEL/zvc_fl4.ko and falls back to B:/7CM/LUTSEL/a7c_looks.bin).
 
 Usage:
     python tools/make_prebuilt.py [--out prebuilt] [--bundle <look 包>]
-    python tools/make_prebuilt.py --refresh   # re-seal manifest.json in place
+    python tools/make_prebuilt.py --refresh   # validate/refresh manifest in place
 
---refresh never touches the payload files or needs src/*/build outputs. Use it
-after dropping a tested ZVLOOK01 bundle over prebuilt/a7c_looks.bin.
+--refresh never touches payload files or needs src/*/build outputs; the SD
+fallback bundle is validated from prebuilt/sd/7CM/LUTSEL/a7c_looks.bin.
 """
 
 import argparse
@@ -26,12 +29,16 @@ import hot_import  # noqa: E402
 from camera_install import BOOT_KEYS, BUNDLE, FILES  # noqa: E402
 
 SOURCES = {
-    "zvc_fl4.ko": ROOT / "src" / "fl4_kmod" / "build" / "zvc_fl4.ko",
     "page7.bin": ROOT / "src" / "zvc_boot" / "build" / "page7.bin",
     "lut_view.bin": ROOT / "src" / "lut_view_v2" / "build" / "lut_view_v2.bin",
     "zvc_boot.elf": ROOT / "src" / "zvc_boot" / "build" / "zvc_boot.elf",
     "libzvc_preload.so": ROOT / "src" / "zvc_boot" / "build" / "libzvc_preload.so",
 }
+# SD-only selector runtime files staged outside the persistent manifest.
+SD_SOURCES = {
+    "zvc_fl4.ko": ROOT / "src" / "fl4_kmod" / "build" / "zvc_fl4.ko",
+}
+SD_REL_DIR = Path("sd") / "7CM" / "LUTSEL"
 BOOT_MANIFEST = ROOT / "src" / "zvc_boot" / "build" / "boot_manifest.json"
 
 
@@ -73,28 +80,25 @@ def write_manifest(out, manifest):
 
 def refresh(out):
     """Recompute manifest.json from the files already in *out*, without rebuilding."""
-    order = (*SOURCES, BUNDLE)  # same key order as the normal assembly below
+    order = tuple(SOURCES)  # same key order as the normal assembly below
     missing = [str(out / name) for name in order if not (out / name).is_file()]
+    sd_bundle = out / SD_REL_DIR / BUNDLE
+    if not sd_bundle.is_file():
+        missing.append(str(sd_bundle))
     if missing:
         raise SystemExit("missing prebuilt files:\n  " + "\n  ".join(missing))
     payloads = {name: (out / name).read_bytes() for name in order}
+    sd_data = sd_bundle.read_bytes()
     try:
-        _, digest = hot_import.check_bundle(payloads[BUNDLE])
+        _, digest = hot_import.check_bundle(sd_data)
     except hot_import.HotImportError as exc:
-        raise SystemExit(f"{out / BUNDLE}: {exc}")
+        raise SystemExit(f"{sd_bundle}: {exc}")
     check_boot(payloads)
     manifest = manifest_for(payloads)
     path = out / "manifest.json"
-    old = None
-    if path.is_file():
-        try:
-            old = json.loads(path.read_text(encoding="utf-8"))["files"][BUNDLE]["sha256"]
-        except (ValueError, KeyError, TypeError):
-            old = None
     write_manifest(out, manifest)
-    print(f"{BUNDLE} sha256: {old or '(none)'} -> {manifest['files'][BUNDLE]['sha256']}")
-    print(f"{BUNDLE} md5:    {hashlib.md5(payloads[BUNDLE]).hexdigest()}  "
-          f"({len(payloads[BUNDLE])} B, catalog CRC32 {digest:08x})")
+    print(f"{BUNDLE} md5: {hashlib.md5(sd_data).hexdigest()}  "
+          f"({len(sd_data)} B, catalog CRC32 {digest:08x})  [SD {SD_REL_DIR / BUNDLE}]")
     print(f"  {path}")
 
 
@@ -111,7 +115,8 @@ def main():
         refresh(args.out)
         return
 
-    missing = [str(s) for s in (*SOURCES.values(), args.bundle) if not s.is_file()]
+    missing = [str(s) for s in (*SOURCES.values(), *SD_SOURCES.values(),
+                                args.bundle) if not s.is_file()]
     if missing:
         raise SystemExit("missing build outputs:\n  " + "\n  ".join(missing))
 
@@ -120,12 +125,24 @@ def main():
         payloads[name] = source.read_bytes()
 
     bundle = args.bundle.read_bytes()
-    payloads["a7c_looks.bin"] = bundle
+    try:
+        _, digest = hot_import.check_bundle(bundle)
+    except hot_import.HotImportError as exc:
+        raise SystemExit(f"{args.bundle}: {exc}")
     check_boot(payloads)
 
     args.out.mkdir(parents=True, exist_ok=True)
     for name, data in payloads.items():
         (args.out / name).write_bytes(data)
+    sd_dir = args.out / SD_REL_DIR
+    sd_dir.mkdir(parents=True, exist_ok=True)
+    for name, source in SD_SOURCES.items():
+        data = source.read_bytes()
+        (sd_dir / name).write_bytes(data)
+        print(f"  {name:20s} {len(data):7d} B  {sd_dir / name}  (SD only)")
+    (sd_dir / BUNDLE).write_bytes(bundle)
+    print(f"  {BUNDLE:20s} {len(bundle):7d} B  {sd_dir / BUNDLE}  "
+          f"(SD only, CRC32 {digest:08x})")
 
     manifest = manifest_for(payloads)
     write_manifest(args.out, manifest)

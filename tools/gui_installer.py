@@ -40,24 +40,20 @@ CHANNELS = (
 )
 MODES = (
     ("full", "持久化完整安装",
-     "写入 /setting/zvc，重启后生效；任一步失败自动回滚。"),
+     "写入 /setting/zvc 与 /setting/a7c，重启后生效；任一步失败自动回滚。"),
     ("temp", "临时安装（重启恢复）",
      "写入 /setting/zvc 整套组件但不写 /etc/ld.so.preload，随后为本次开机激活；"
      "无需重启即可生效，关机或重启后恢复原厂 UI。仍会写 flash。"),
-    ("looks", "仅替换 look 文件",
-     "只覆盖设备上的 a7c_looks.bin，其余组件不动，重启后生效。"),
 )
-# 与 camera_install.FILES 一致的完整组件清单。
+# 与 camera_install.FILES 一致的完整组件清单（zvc_fl4.ko / a7c_looks.bin 已改为 SD 部署，不再写入 /setting/zvc）。
 COMPONENTS = (
     ("zvc_boot.elf", "启动注入器", "完整安装必需"),
-    ("zvc_fl4.ko", "成像接管模块", "完整安装必需"),
     ("page7.bin", "设置菜单第 7 页签", "完整安装必需"),
     ("lut_view.bin", "LUT 面板", "完整安装必需"),
     ("libzvc_preload.so", "启动预加载钩子", "完整安装可选：取消则不自动启用"),
-    ("a7c_looks.bin", "滤镜数据", "完整安装可选：取消则保留设备现有 looks"),
 )
-REQUIRED = ("zvc_boot.elf", "zvc_fl4.ko", "page7.bin", "lut_view.bin")
-OPTIONAL = ("libzvc_preload.so", "a7c_looks.bin")
+REQUIRED = ("zvc_boot.elf", "page7.bin", "lut_view.bin")
+OPTIONAL = ("libzvc_preload.so",)
 FONT = ("Microsoft YaHei UI", 9)
 
 
@@ -195,7 +191,7 @@ class InstallerApp:
         ttk.Label(
             box,
             text="USB 服务模式走 service mode 终端 shell（pmca_control.py exec）；"
-                 "Wi-Fi Agent 走 TCP 7777，需要填 IP。持久化操作会写 /setting/zvc。",
+                 "Wi-Fi Agent 走 TCP 7777，需要填 IP。持久化操作会写 /setting/zvc 与 /setting/a7c。",
             foreground="#666666", font=("Microsoft YaHei UI", 8),
         ).grid(row=2, column=0, columnspan=8, sticky="w", pady=(6, 0))
 
@@ -240,11 +236,11 @@ class InstallerApp:
             ttk.Label(comp, textvariable=size, width=12, anchor="e").grid(
                 row=row, column=2, sticky="e")
 
-        ttk.Label(box, text="looks 包").grid(row=2, column=0, sticky="w", pady=(8, 0))
-        self.bundle_entry = ttk.Entry(box, textvariable=self.bundle_path)
-        self.bundle_entry.grid(row=2, column=1, sticky="ew", padx=6, pady=(8, 0))
-        self._button(box, "选择…", self._pick_bundle).grid(
-            row=2, column=2, columnspan=2, sticky="ew", pady=(8, 0))
+        ttk.Label(
+            box,
+            text="zvc_fl4.ko 与 a7c_looks.bin 已改为 SD 部署（SD 卡 7CM/LUTSEL/），不在此写入 flash。",
+            foreground="#666666", font=("Microsoft YaHei UI", 8),
+        ).grid(row=2, column=0, columnspan=4, sticky="w", pady=(8, 0))
 
     def _build_actions(self):
         box = ttk.LabelFrame(self.config, text="操作", padding=8)
@@ -261,7 +257,7 @@ class InstallerApp:
 
         ttk.Label(
             box,
-            text="持久化操作会写 flash 并重启生效；临时安装会写 /setting/zvc 做运行期激活，"
+            text="持久化操作会写 flash 并重启生效；临时安装会写 /setting/zvc 与 /setting/a7c 做运行期激活，"
                  "不写启动钩子，关机或重启后恢复。",
             foreground="#666666", font=("Microsoft YaHei UI", 8),
         ).grid(row=1, column=0, columnspan=4, sticky="w", pady=(6, 0))
@@ -293,9 +289,6 @@ class InstallerApp:
         chosen = filedialog.askdirectory(initialdir=self.payload_dir.get() or str(ROOT))
         if chosen:
             self.payload_dir.set(chosen)
-            candidate = Path(chosen) / ci.BUNDLE
-            if candidate.is_file():
-                self.bundle_path.set(str(candidate))
             self._refresh_sizes()
 
     def _pick_bundle(self):
@@ -348,27 +341,18 @@ class InstallerApp:
                 self.mode_desc.set(desc)
                 break
         full = mode == "full"
-        temp = mode == "temp"
         for name, desc, note in COMPONENTS:
             var = self.comp_vars[name]
             check = self.comp_checks[name]
-            if full or temp:
-                # 运行期激活同样需要整套组件，只是不写启动钩子。
-                optional = name == "libzvc_preload.so"
-                enabled = full or not optional
-                var.set(enabled)
-                check.configure(state="normal" if enabled else "disabled")
-                if enabled:
-                    self.note_vars[name].set(f"{desc}（{note}）")
-                else:
-                    self.note_vars[name].set(f"{desc}（临时安装不写启动钩子）")
+            # 运行期激活同样需要整套组件，只是不写启动钩子。
+            optional = name == "libzvc_preload.so"
+            enabled = full or not optional
+            var.set(enabled)
+            check.configure(state="normal" if enabled else "disabled")
+            if enabled:
+                self.note_vars[name].set(f"{desc}（{note}）")
             else:
-                var.set(name == ci.BUNDLE)
-                check.configure(state="disabled")
-                if name == ci.BUNDLE:
-                    self.note_vars[name].set(f"{desc}（本模式必需，使用下方 looks 包）")
-                else:
-                    self.note_vars[name].set(f"{desc}（本模式不需要）")
+                self.note_vars[name].set(f"{desc}（临时安装不写启动钩子）")
 
     # ---------- 参数与校验 ----------
     def _args(self):
@@ -396,10 +380,8 @@ class InstallerApp:
         count, digest = hot_import.check_bundle(data)
         return path, data, count, digest
 
-    def _load_payloads(self, bundle=None):
-        payloads = ci.read_payloads(Path(self.payload_dir.get().strip()))
-        payloads[ci.BUNDLE] = bundle if bundle is not None else payloads[ci.BUNDLE]
-        return payloads
+    def _load_payloads(self):
+        return ci.read_payloads(Path(self.payload_dir.get().strip()))
 
     # ---------- 具体任务（在后台线程执行） ----------
     def task_detect(self):
@@ -503,30 +485,24 @@ class InstallerApp:
 
     def task_install(self):
         args = self._args()
-        _, bundle, count, digest = self._load_bundle()
-        replace = self.comp_vars[ci.BUNDLE].get()
         skip_preload = not self.comp_vars["libzvc_preload.so"].get()
-        payloads = self._load_payloads(bundle if replace else None)
+        payloads = self._load_payloads()
         camera = self._camera(args)
-        print(f"持久化安装：{count} 条 looks，CRC32 {digest:08x}，"
-              f"覆盖设备 looks={replace}，启用启动钩子={not skip_preload}")
-        persist.install(camera, payloads, replace_bundle=replace, skip_preload=skip_preload)
+        print(f"持久化安装：{len(payloads)} 个载荷，启用启动钩子={not skip_preload}")
+        persist.install(camera, payloads, replace_bundle=False, skip_preload=skip_preload)
         return "持久化安装完成。请退出服务模式并重启相机。"
 
     def task_temp_install(self):
         """运行期激活：整套组件写入 /setting/zvc，不写启动钩子，仅本次开机生效。"""
         args = self._args()
-        _, bundle, count, digest = self._load_bundle()
-        replace = self.comp_vars[ci.BUNDLE].get()
-        payloads = self._load_payloads(bundle if replace else None)
+        payloads = self._load_payloads()
         camera = self._camera(args)
         if ci.preload_has_line(camera):
             raise RuntimeError(
                 f"{ci.PRELOAD} 已含 zvc 自启动行，临时安装会变成开机自启；"
                 "请先执行“卸载并清理”，或改用“持久化完整安装”。")
-        print(f"临时安装（运行期激活）：{count} 条 looks，CRC32 {digest:08x}，"
-              f"覆盖设备 looks={replace}，不写启动钩子")
-        persist.install(camera, payloads, replace_bundle=replace, skip_preload=True)
+        print(f"临时安装（运行期激活）：{len(payloads)} 个载荷，不写启动钩子")
+        persist.install(camera, payloads, replace_bundle=False, skip_preload=True)
         runtime.run(camera)
         return "临时安装完成：本次开机已生效；关机或重启后恢复原厂 UI。"
 
@@ -590,15 +566,6 @@ class InstallerApp:
             if not messagebox.askyesno("再次确认", "再次确认：现在开始写入相机？"):
                 return
             self._start(self.task_install)
-        elif mode == "looks":
-            if not messagebox.askyesno(
-                    "风险提示",
-                    "即将只覆盖设备上的 a7c_looks.bin（写 flash，重启后生效），"
-                    "其余组件不动。\n\n写入中断可能导致 looks 文件损坏。\n\n继续？"):
-                return
-            if not messagebox.askyesno("再次确认", "再次确认：现在开始写入相机？"):
-                return
-            self._start(self.task_replace_bundle)
         else:
             if not messagebox.askyesno(
                     "风险提示",
@@ -620,7 +587,7 @@ class InstallerApp:
 
     def act_cleanup(self):
         self._start(self.task_cleanup,
-                    "将从 /setting/zvc 删除全部安装内容并移除 ld.so.preload 行。\n继续？")
+                    "将从 /setting/zvc 与 /setting/a7c 删除全部安装内容并移除 ld.so.preload 行。\n继续？")
 
     # ---------- 后台执行与日志 ----------
     def _start(self, fn, confirm=None):

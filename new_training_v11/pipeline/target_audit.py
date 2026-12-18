@@ -121,5 +121,5 @@ def audit_target(target) -> dict:
                     f"--base-dcp {getattr(inner, 'base_dcp', '')} does not report "
                     "ILCE-7C; the base colour matrix may still be cross-camera")
         if getattr(inner, "white", None) is not None and getattr(inner, "tone", None) != "full":
-            warnings.append("raw DCP target requires tone='full' (docs/31 E4)")
+            warnings.append("raw DCP target requires tone='full' (docs/30-色彩与训练/31 E4)")
     return dict(kind=name, ok=not warnings, warnings=warnings, notes=notes, checks=checks)

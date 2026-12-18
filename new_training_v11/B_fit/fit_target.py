@@ -6,8 +6,8 @@ Targets (a target is required; the Edit teacher path was removed)
     DCP look        ``--dcp file.dcp [--dcp-kelvin K] [--dcp-tone color-only|full]``
 
 Both are applied without a fitted teacher.  ``--dcp`` layers the DCP look on the
-camera's own Edit render (``look.render`` from ``ET.load``, see ``docs/14``);
-``--cube`` keeps the scene-linear base verified in ``docs/09`` v5.
+camera's own Edit render (``look.render`` from ``ET.load``, see ``docs/30-色彩与训练/14``);
+``--cube`` keeps the scene-linear base verified in ``docs/archive/70-训练管线旧笔记/09`` v5.
 
 Data split follows M4: whole scenes (one ARW each) go to train / dev / test.
 ``--scene-map`` folds several exposures of one scene into a single group.
@@ -145,8 +145,8 @@ def collect(arws, style, scale, target_obj, pack, forward, protect, scene_map=No
         lin, look, looks = _load_cached(arw, style, scale) if cache else ET.load(
             arw, style, scale=scale)
         lin_flat = np.asarray(lin, np.float64).reshape(-1, 3)
-        # DCP targets layer their look on the Edit render (docs/14); cubes keep
-        # the scene-linear base verified in docs/09 v5.
+        # DCP targets layer their look on the Edit render (docs/30-色彩与训练/14); cubes keep
+        # the scene-linear base verified in docs/archive/70-训练管线旧笔记/09 v5.
         target01 = target_obj.render(lin, look=(look if target_obj.edit_base else None))
         t, off_axis, seed = pack.coef8_for(look.ycc_params)
         frames.append(dict(
@@ -189,7 +189,7 @@ def _project_row_band(matrix_q10, band):
 
     ``matrix_q10`` 的元素与行和都以 q10 计（单位阵行和 1024，band 也是 q10 行和）。
     旧写法用 ``rs``（q10 行和）与 ``band/1024``（归一化）比较、再乘 1024，等价于
-    把每个超出 1.19 的行都缩放到上限 1215，造成 18/18 槽矩阵行和顶死（docs/31 F5）。
+    把每个超出 1.19 的行都缩放到上限 1215，造成 18/18 槽矩阵行和顶死（docs/30-色彩与训练/31 F5）。
     """
     m = np.asarray(matrix_q10, np.float64).reshape(3, 3)
     rs = m.sum(axis=1)

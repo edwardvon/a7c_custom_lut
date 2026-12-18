@@ -4,7 +4,7 @@
 对同一场景、同一构图，分别用 v2 包与 v1 包各拍 18 张（`slot01.jpg` … `slot18.jpg`），
 本脚本按槽配对，比较 ROI 内逐像素 ΔE00，输出逐槽与总体结论。
 
-判定（docs/19 §2.2 D1）：总体均值 ≤ 1.5，单槽均值 ≤ 2.5。
+判定（docs/30-色彩与训练/19 §2.2 D1）：总体均值 ≤ 1.5，单槽均值 ≤ 2.5。
 
 用法：
   python tools/accept/d1_slot_ab.py --v2 tmp/accept/D1/v2 --v1 tmp/accept/D1/v1

@@ -5,7 +5,7 @@ A7C 的 Edit 教师真值工具与目标拟合管线，与旧的 `training/` 管
 分层架构、与 M4 的差异和分阶段计划见 [`ARCHITECTURE.md`](ARCHITECTURE.md)；
 **拿到新 cube / DCP 后如何训练、如何判定**见 [`GUIDE.md`](GUIDE.md)；
 分析背景、逐段管线与实测数据见
-[`docs/14-Edit旧路径-色彩管线分析与移植.md`](../docs/14-Edit旧路径-色彩管线分析与移植.md)。
+[`docs/30-色彩与训练/14-Edit旧路径-色彩管线分析与移植.md`](../docs/30-色彩与训练/14-Edit旧路径-色彩管线分析与移植.md)。
 
 ## 当前状态（2026-12-07）
 
@@ -14,7 +14,7 @@ A7C 的 Edit 教师真值工具与目标拟合管线，与旧的 `training/` 管
   [`looks/README.md`](../looks/README.md)。
 - 单槽/18 槽拟合、整数搜索、2156B 重放、打包链路均已跑通；18 槽约 134 s/槽。
 - 主要缺口：网格缺旧管线 `refine_grid_de00` 的 ΔE00 精修，重训版在高饱和场景仍落后
-  v8；机内 JPG 低饱和另有归因（`docs/14` §6.10）。待办见 [`TODO.md`](TODO.md)。
+  v8；机内 JPG 低饱和另有归因（`docs/30-色彩与训练/14` §6.10）。待办见 [`TODO.md`](TODO.md)。
 
 ## 文件
 
@@ -147,7 +147,7 @@ A 线（target 生成与对拍）在 `A_target/`；B 线（拟合、出包、验
 - `--white-point none|auto|<float>`：cube 目标的曝光锚点，target 输入先除以该值再进
   LUT（DCP 路径不受影响）。`auto` 取 9 帧 `ET.white_for_matrix` 均值；设备域定值用
   **0.250015**（new_v1 起），v8 旧包训练域是 0.513957，二者差 2.055705×，详见
-  `docs/14` §6.11。不加该参数即旧口径（无锚点），跨包比较前先确认域一致。
+  `docs/30-色彩与训练/14` §6.11。不加该参数即旧口径（无锚点），跨包比较前先确认域一致。
 - `--synthetic-chroma-weight k` / `--synthetic-chroma-ref ref`：给合成样本按
   `1 + k*(C*/ref)^2` 加权（`C*` 由 `srgb_to_lab(srgb*255)` 计算），用于加强高饱和色域；
   `ref` 默认 50。pilot 结果见 `TODO.md`（单纯加权未追上 v8）。
@@ -184,7 +184,7 @@ A 线（target 生成与对拍）在 `A_target/`；B 线（拟合、出包、验
   R_{+1}；解码端 `replay._rot_coef` 逆变换。离线评估/训练一律用模型域，不要重复旋转。
 - v2 包（现在是默认）：`fit_18`/`fit_target`/`run_18` 默认 `--schema v2`，仍只拟合模型域 `C`，打包时按
   `base = C - rot_model(D_ref)` 与标定 `Δ1/Δ2` 生成 24 项 `coef24`，条目 2204 B、
-  18 槽包 39696 B（规格见 `docs/25`）。参考态下 `base + D_ref == C`，与 v1 逐字节等价；
+  18 槽包 39696 B（规格见 `docs/30-色彩与训练/25`）。参考态下 `base + D_ref == C`，与 v1 逐字节等价；
   `replay` 会同时校验 `coef24` 与重建的 `coef8`。需要旧的 8 项条目时显式传 `--schema v1`。
 - 已知短板：新管线网格只有加权最小二乘（+ 整数搜索），没有 v8 旧管线的
   `refine_grid_de00` 直接 ΔE00 精修；这是重训版目前追不上 v8 的主要原因，见 `TODO.md`。

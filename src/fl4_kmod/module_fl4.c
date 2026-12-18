@@ -35,6 +35,15 @@ extern unsigned long kallsyms_lookup_name(const char *name);
 volatile ZvcLiveSnapshot snapshots[2];
 volatile uint32_t generation;
 volatile uint32_t zvc_photo_gamma_active;
+/* M1: 网格曾下发过的粘性标记；配合 stub 的 ZERO_GRID 冲刷 ISP 残留。 */
+volatile uint32_t zvc_grid_was_selected;
+/* M1: 双静态网格 bank 的发布序号，每次切换 bank 递增。 */
+volatile uint32_t zvc_grid_publish_seq;
+/* M1: EC Gamma 四槽轮转记录（与上游 v0.4.1 同布局）。 */
+volatile ZvcEcGammaRecord zvc_ec_gamma_std[ZVC_EC_GAMMA_SLOTS];
+volatile ZvcEcGammaRecord zvc_ec_gamma_g0s1[ZVC_EC_GAMMA_SLOTS];
+volatile uint32_t zvc_ec_gamma_state __attribute__((aligned(4)));
+volatile uint32_t zvc_ec_gamma_guards[ZVC_EC_GAMMA_SLOTS];
 static volatile uint32_t load_busy;
 static ZvcLookAdjust adjust = { 0, 0, 0, 0, 0, 10 };
 static uint32_t *syscall_table;
@@ -50,20 +59,32 @@ static ZvcLookSlotPacket catalog[MAX_DYN_LOOKS];
  * A v1 LOAD leaves these zeroed, so the 8-item runtime is unchanged. */
 static int16_t catalog_coef24[MAX_DYN_LOOKS][24];
 static uint8_t catalog_v2[MAX_DYN_LOOKS];
-static uint32_t catalog_count, catalog_digest, staging_count, staging_slots;
+static uint32_t catalog_count, catalog_digest, catalog_empty, staging_count, staging_slots;
+/* M1 热目录协议（对齐上游 v0.4.1）：
+ *  - 初始提交（COMMIT / 空目录 EMPTY）封存当前目录后不可再走初始协议；
+ *  - HOT_BEGIN 用旧 digest 校验后在 staging 中装新目录，
+ *    HOT_SELECT 选定要发布的槽与微调，HOT_COMMIT 一次性切换 catalog。
+ * A7C 仍把 LOAD 写进 shadow（stage_pkt），COMMIT/HOT_COMMIT 时才拷入 catalog。 */
+static uint32_t hot_staging, hot_prepared, hot_selection;
+static ZvcLookAdjust hot_adjust;
 /* Hot reload: LOAD writes a per-slot shadow, COMMIT copies it into the live
  * catalog. Staging never touches live state, so a failed batch cannot leave a
  * half-written slot behind. */
 static ZvcLookSlotPacket24 stage_pkt[MAX_DYN_LOOKS];
 static uint8_t stage_v2[MAX_DYN_LOOKS];
 
-/* M6.6 strength-scaled grids. A rendering task may keep the descriptor pointer
- * alive after the next APPLY, so each (look, strength) pair owns its own bank
- * until the next boot; a bank is only built when that pair is first selected. */
+/* M1 strength-scaled grids: two static banks selected by grid_bank_active.
+ * A COMMIT/HOT_COMMIT clears grid_ready on the inactive bank, bumps
+ * zvc_grid_publish_seq and flips the active bank before publish(), so the
+ * previous snapshot keeps pointing at an intact bank (no in-place rewrite
+ * tearing window) and no vmalloc/-28 allocation failure exists. A bank is
+ * built lazily per (look, strength). */
 #define ZVC_GRID_STRENGTHS 10u
-static uint32_t boot_grids[ZVC_VISIBLE_LOOKS][ZVC_GRID_STRENGTHS][405]
-                          __attribute__((aligned(16)));
-static uint16_t grid_ready[ZVC_VISIBLE_LOOKS];
+typedef uint32_t ZvcGridRow[ZVC_GRID_STRENGTHS][405];
+static ZvcGridRow grid_banks[2][MAX_DYN_LOOKS] __attribute__((aligned(16)));
+static uint16_t grid_ready[2][MAX_DYN_LOOKS];
+static volatile uint32_t grid_bank_active;
+const uint32_t ZERO_GRID_1620[405] __attribute__((aligned(16))) = { 0u };
 
 static inline int scale_s7(int v, int s_q10)
 {
@@ -172,14 +193,25 @@ static void build_color(volatile ZvcLiveSnapshot *out,
 }
 
 extern void stub_entry(void);
+extern void coord_entry_stub(void);
 extern void photo_gamma_entry(void);
 extern void preview_gamma_entry(void);
+extern void ec_gamma_entry(void);
+extern void ec_gamma_return(void);
 extern void grid_adapter_entry(uint8_t *dest, const uint8_t *compact);
+/* Repoint the live grid descriptor on a selection change (the adapter itself
+ * only runs on a native style rebuild). Defined in stub_fl4.c. */
+extern void zvc_grid_sync(uint32_t sel, uint32_t grid_ptr, uint32_t mask);
+/* 关闭 look 时把协调器采到的原厂矩阵/色度写回（见 stub_fl4.c）。 */
+extern void zvc_restore_native_color(void);
 
 static uint8_t grid_patch[ZVC_GRID_LEN];
 static uint8_t photo_gamma_patch[ZVC_PHOTO_GAMMA_LEN];
 static uint8_t coord_patch[ZVC_COORD_LEN];
+static uint8_t coord_entry_patch[ZVC_COORD_ENTRY_LEN];
 static uint8_t pgamma_patch[ZVC_PGAMMA_LEN];
+static uint8_t ec_gamma_patch[ZVC_EC_GAMMA_LEN];
+static uint8_t ec_return_patch[ZVC_EC_RETURN_LEN];
 
 typedef struct {
     const char *name;
@@ -197,7 +229,13 @@ static const PatchSite zvc_sites[] = {
       photo_gamma_patch },
     { "coord",       ZVC_COORD_VA,       ZVC_COORD_LEN,       zvc_coord_orig,  coord_patch },
     { "grid",        ZVC_GRID_VA,        ZVC_GRID_LEN,        zvc_grid_orig,   grid_patch },
+    { "ec_return",   ZVC_EC_RETURN_VA,   ZVC_EC_RETURN_LEN,   zvc_ec_return_orig,
+      ec_return_patch },
+    { "ec_gamma",    ZVC_EC_GAMMA_VA,    ZVC_EC_GAMMA_LEN,    zvc_ec_gamma_orig,
+      ec_gamma_patch },
     { "pgamma",      ZVC_PGAMMA_VA,      ZVC_PGAMMA_LEN,      zvc_pgamma_orig, pgamma_patch },
+    { "coord_entry", ZVC_COORD_ENTRY_VA, ZVC_COORD_ENTRY_LEN, zvc_coord_entry_orig,
+      coord_entry_patch },
 };
 #define ZVC_SITE_COUNT (sizeof(zvc_sites) / sizeof(zvc_sites[0]))
 
@@ -232,6 +270,15 @@ static void build_movwt_jump(uint8_t out[12], uint32_t target, int use_blx)
     out[10] = nop; out[11] = nop >> 8;
 }
 
+/* ldr.w pc, [pc, #0] | literal (Thumb-2, 8 bytes): full replacement for the
+ * EC Gamma return epilogue (upstream build_literal_jump). */
+static void build_literal_jump(uint8_t out[8], uint32_t target)
+{
+    out[0] = 0xdf; out[1] = 0xf8; out[2] = 0x00; out[3] = 0xf0;
+    for (unsigned int i = 0; i < 4; i++)
+        out[4 + i] = (uint8_t)(target >> (8u * i));
+}
+
 static void build_all_patches(void)
 {
     build_movwt_jump(coord_patch,  (uint32_t)(uintptr_t)&stub_entry, 1);
@@ -243,6 +290,15 @@ static void build_all_patches(void)
      * address that the displaced push saves. */
     build_movwt_jump(photo_gamma_patch, (uint32_t)(uintptr_t)&photo_gamma_entry, 0);
     photo_gamma_patch[12] = 0x00; photo_gamma_patch[13] = 0xbf;
+
+    /* M1 EC Gamma: 12B mid-function hook (bx, resume computed in stub) and 8B
+     * return epilogue replacement via literal jump. */
+    build_movwt_jump(ec_gamma_patch, (uint32_t)(uintptr_t)&ec_gamma_entry, 0);
+    build_literal_jump(ec_return_patch, (uint32_t)(uintptr_t)&ec_gamma_return);
+
+    /* M1 style immunity: coordinator entry 0x63dfd1d8 is a function entry, so
+     * jump with bx (not blx) to keep the stock caller LR intact. */
+    build_movwt_jump(coord_entry_patch, (uint32_t)(uintptr_t)&coord_entry_stub, 0);
 }
 
 static void flush_line(uint32_t addr)
@@ -316,6 +372,41 @@ static inline void data_barrier(void)
     __asm__ volatile(".inst 0xf57ff05b" ::: "memory"); /* dmb ish */
 }
 
+/* The control lock serializes writers. Reserve before changing a catalog or
+ * adjustments, since a suspended EC reader can keep a slot pinned. Mirrors
+ * upstream v0.4.1 reserve_gamma_slot (4-slot rotation, low byte guard). */
+static int reserve_gamma_slot(uint32_t sel, uint32_t mask)
+{
+    if (!sel || !(mask & 4u))
+        return 0;
+    uint32_t state = zvc_ec_gamma_state;
+    unsigned int current = (state >> 1) & (ZVC_EC_GAMMA_SLOTS - 1u);
+    for (unsigned int i = 1; i <= ZVC_EC_GAMMA_SLOTS; i++) {
+        unsigned int slot = (current + i) & (ZVC_EC_GAMMA_SLOTS - 1u);
+        if ((state & 1u) && slot == current)
+            continue;
+        uint32_t guard, failed;
+        __asm__ volatile(
+            ".arch armv7-a\n"
+            "ldrex %0, [%2]\n"
+            "tst %0, #255\n"
+            "bne 1f\n"
+            "strex %1, %3, [%2]\n"
+            "b 2f\n"
+            "1: clrex\n"
+            "mov %1, #1\n"
+            "2:\n"
+            ".arch armv5te\n"
+            : "=&r"(guard), "=&r"(failed)
+            : "r"(&zvc_ec_gamma_guards[slot]), "r"(0u) : "cc", "memory");
+        if (!failed) {
+            data_barrier();
+            return (int)slot;
+        }
+    }
+    return -16;
+}
+
 /* Single-writer seqlock. The payload is double-buffered, so readers never see
  * a torn snapshot: they retry only when the generation moved underneath them. */
 static int try_lock_writer(void)
@@ -381,6 +472,32 @@ int zvc_read_coord(ZvcCoordSnapshot *snapshot)
     return 0;
 }
 
+int zvc_read_chroma_snapshot(ZvcChromaSnapshot *out)
+{
+    for (unsigned int retry = 0; retry < 8u; retry++) {
+        uint32_t observed = generation;
+        data_barrier();
+        const volatile ZvcLiveSnapshot *src = &snapshots[observed & 1u];
+        out->coord.generation = observed;
+        out->coord.sel = src->sel;
+        out->coord.mask = src->mask;
+        out->coord.coef_mode = src->coef_mode;
+        for (unsigned int i = 0; i < 9; i++)
+            out->coord.matrix[i] = src->matrix[i];
+        for (unsigned int i = 0; i < 8; i++)
+            out->coord.coef[i] = src->coef[i];
+        for (unsigned int i = 0; i < 24; i++)
+            out->coord.coef24[i] = src->coef24[i];
+        out->applied = observed;
+        out->strength10 = src->strength10;
+        out->saturation = src->saturation;
+        data_barrier();
+        if (observed == generation)
+            return 1;
+    }
+    return 0;
+}
+
 int zvc_read_gamma(ZvcGammaSnapshot *snapshot)
 {
     for (unsigned int retry = 0; retry < 8u; retry++) {
@@ -416,7 +533,7 @@ int zvc_read_grid(ZvcGridSnapshot *snapshot)
     return 0;
 }
 
-static void publish(uint32_t sel, uint32_t mask)
+static void publish(uint32_t sel, uint32_t mask, unsigned int gamma_slot)
 {
     uint32_t next = generation + 1u;
     volatile ZvcLiveSnapshot *out = &snapshots[next & 1u];
@@ -437,7 +554,8 @@ static void publish(uint32_t sel, uint32_t mask)
     out->tone_low = low;
     out->tone_high = high;
     out->fade_floor = floor;
-    out->pad = 0;
+    out->chroma_mode = ZVC_CHROMA_FIXED;
+    out->saturation = (int8_t)adjust.saturation;
 
     build_color(out, look, blend, adjust.saturation);
 
@@ -454,21 +572,28 @@ static void publish(uint32_t sel, uint32_t mask)
                                              : ZVC_COEF_MODE_NONE;
         else if (mask & ZVC_MASK_ADAPTIVE)
             out->coef_mode = ZVC_COEF_MODE_ADAPTIVE;
+        if ((mask & 2u) && catalog_v2[idx])
+            out->chroma_mode = ZVC_CHROMA_FULL;
         for (unsigned int i = 0; i < 24; i++)
             out->coef24[i] = catalog_coef24[idx][i];
     }
 
     if (look) {
         if (look->grid_enabled) {
-            uint32_t *grid = boot_grids[sel - 1u][strength - 1u];
+            uint32_t bank = grid_bank_active;
+            if (bank > 1u)
+                bank = 0;
+            uint32_t *grid = grid_banks[bank][sel - 1u][strength - 1u];
             uint16_t bit = (uint16_t)(1u << (strength - 1u));
-            if (!(grid_ready[sel - 1u] & bit)) {
+            if (!(grid_ready[bank][sel - 1u] & bit)) {
                 scale_grid(grid, look->grid1620, blend);
-                grid_ready[sel - 1u] |= bit;
+                grid_ready[bank][sel - 1u] |= bit;
             }
+            if (mask & 8u)
+                zvc_grid_was_selected = 1u;
             out->grid = grid;
         } else {
-            out->grid = 0;
+            out->grid = ZERO_GRID_1620;
         }
         /* Publish the final 10-bit curve: blend against STOCK_GAMMA and apply
          * the tone curve once, so hooks only gate, copy, or resample (T5). */
@@ -483,10 +608,57 @@ static void publish(uint32_t sel, uint32_t mask)
     } else {
         for (unsigned int i = 0; i < 96; i++)
             out->gamma[i] = 0;
-        out->grid = 0;
+        out->grid = ZERO_GRID_1620;
+    }
+    /* M1 EC Gamma: publish std / g0s1 12-bit records on the reserved slot,
+     * then atomically advertise slot + active + style bits via state. */
+    {
+        uint32_t gamma_state = next << 8;
+        if (out->sel && (mask & 4u)) {
+            static const uint32_t exps_std[9]  = { 2u, 2u, 3u, 4u, 4u, 4u, 4u, 3u, 3u };
+            static const uint32_t exps_g0s1[9] = { 2u, 2u, 3u, 4u, 4u, 4u, 3u, 3u, 4u };
+            uint32_t gamma10[96], g0s1_y[96];
+            for (unsigned int i = 0; i < 96; i++)
+                gamma10[i] = out->gamma[i];
+            int g0s1_ok = zvc_resample_gamma_g0s1(g0s1_y, gamma10);
+            volatile ZvcEcGammaRecord *rstd  = &zvc_ec_gamma_std[gamma_slot];
+            volatile ZvcEcGammaRecord *rg0s1 = &zvc_ec_gamma_g0s1[gamma_slot];
+            for (unsigned int i = 0; i < 96; i++) {
+                rstd->y[i]  = gamma10[i] << 6;
+                rg0s1->y[i] = (g0s1_ok ? g0s1_y[i] : gamma10[i]) << 6;
+            }
+            for (unsigned int i = 0; i < 9; i++) {
+                rstd->exps[i]  = exps_std[i];
+                rg0s1->exps[i] = exps_g0s1[i];
+            }
+            rstd->bit_depth = 12u;  rstd->gamma_id = 0u;
+            rstd->sub_flag = 1u;    rstd->tail_flag = 1u;
+            rg0s1->bit_depth = 12u; rg0s1->gamma_id = 0u;
+            rg0s1->sub_flag = 0u;   rg0s1->tail_flag = 1u;
+            data_barrier();
+            zvc_ec_gamma_guards[gamma_slot] = gamma_state;
+            gamma_state |= (gamma_slot << 1) | 1u;
+        }
+        if (out->sel)
+            gamma_state |= ZVC_STYLE_STD_ACTIVE;
+        data_barrier();
+        zvc_ec_gamma_state = gamma_state;
     }
     data_barrier();
     generation = next;
+
+    /* sel 0 时协调器不再被状态事件触发，没人刷新 b3+0x50 / *(*(B))+0xae /
+     * b3+0x36 / *(B+8)+0x6a，取景器就沿用上一个 look 的色彩；这里把关闭前
+     * 采到的原厂值写回去。 */
+    if (!out->sel)
+        zvc_restore_native_color();
+
+    /* Repoint the live preview grid descriptor now that the new selection is
+     * published, so committing "off" (or switching looks) updates the preview
+     * without waiting for a native style rebuild. out->grid is ZERO_GRID_1620
+     * when sel==0 or the look has no grid; the stub falls back to zero grid
+     * when the native descriptor has no enabled grid and one was selected. */
+    zvc_grid_sync(out->sel, (uint32_t)(uintptr_t)out->grid, mask);
 }
 
 /* A loader stages one 2048-byte packet per visible slot, then commits. The
@@ -494,7 +666,7 @@ static void publish(uint32_t sel, uint32_t mask)
 static long stage_look(const void *buf, unsigned long count)
 {
     static ZvcLookSlotPacket24 packet;
-    if (!staging_count || !buf)
+    if (!staging_count || hot_prepared || !buf)
         return -22;
     if (!fn_copy_from_user)
         return -38;
@@ -519,10 +691,10 @@ static long stage_look(const void *buf, unsigned long count)
         if (!zvc_coef24_valid(packet.coef24))
             return -22;
         /* The v2 entry zeroes the v1 coef field; rebuild the reference-state
-         * device coef from the stored base plus the calibrated D_ref. Reject
-         * anything that would leave the device domain. */
+         * device coef from the stored base plus REFERENCE_T (upstream form).
+         * Reject anything that would leave the device domain. */
         for (unsigned int i = 0; i < 8; i++) {
-            int v = (int)packet.coef24[i] + (int)zvc_a7c_d_ref[i];
+            int v = (int)packet.coef24[i] + (int)zvc_a7c_reference_t[i];
             int low = (i < 4) ? -256 : 0;
             if (v < low || v > 255)
                 return -22;
@@ -552,47 +724,138 @@ static long stage_look(const void *buf, unsigned long count)
     return 0;
 }
 
+static void clear_staging(void)
+{
+    staging_count = staging_slots = 0;
+    hot_staging = hot_prepared = 0;
+    hot_selection = 0;
+    hot_adjust = (ZvcLookAdjust){ 0, 0, 0, 0, 0, 10 };
+}
+
+/* M1: 双静态网格 bank 切换。清空非活跃 bank 的 ready 位，递增发布序号并
+ * 在 barrier 下翻转 active；旧快照仍指向旧 bank，内容不被就地改写。 */
+static void grid_bank_switch(void)
+{
+    uint32_t next = (grid_bank_active == 1u) ? 0u : 1u;
+    for (unsigned int i = 0; i < MAX_DYN_LOOKS; i++)
+        grid_ready[next][i] = 0;
+    data_barrier();
+    zvc_grid_publish_seq++;
+    data_barrier();
+    grid_bank_active = next;
+    data_barrier();
+}
+
+static void catalog_copy_staged(void)
+{
+    for (unsigned int i = 0; i < staging_count; i++) {
+        volatile uint8_t *dst = (volatile uint8_t *)&catalog[i];
+        const uint8_t *src = (const uint8_t *)&stage_pkt[i].fixed;
+        for (unsigned int j = 0; j < sizeof(ZvcLookSlotPacket); j++)
+            dst[j] = src[j];
+        for (unsigned int j = 0; j < 24; j++)
+            catalog_coef24[i][j] = stage_pkt[i].coef24[j];
+        catalog_v2[i] = stage_v2[i];
+    }
+}
+
+/* M1 hot catalog protocol (upstream v0.4.1).  A7C stages into shadows and
+ * copies them at HOT_COMMIT; grid banks are static (no vmalloc/-28). */
+static long hot_catalog_control(unsigned long command, uint32_t arg)
+{
+    if (command > ZVC_CATALOG_HOT_BEGIN &&
+        command <= ZVC_CATALOG_HOT_BEGIN + ZVC_VISIBLE_LOOKS) {
+        if (staging_count)
+            return -16;
+        if (!((catalog_count || catalog_empty) && catalog_digest == arg))
+            return -22;
+        uint32_t count = (uint32_t)(command - ZVC_CATALOG_HOT_BEGIN);
+        if (!count || count > ZVC_VISIBLE_LOOKS)
+            return -22;
+        staging_count = count;
+        staging_slots = 0;
+        hot_staging = 1;
+        hot_prepared = 0;
+        hot_selection = 0;
+        hot_adjust = (ZvcLookAdjust){ 0, 0, 0, 0, 0, 10 };
+        return 0;
+    }
+    if (!hot_staging)
+        return -22;
+    if (command == ZVC_CATALOG_HOT_ABORT) {
+        clear_staging();
+        return 0;
+    }
+    if (command >= ZVC_CATALOG_HOT_SELECT &&
+        command <= ZVC_CATALOG_HOT_SELECT + staging_count) {
+        if (hot_prepared ||
+            staging_slots != (1u << staging_count) - 1u ||
+            (arg >> 28))
+            return -22;
+        ZvcLookAdjust a = zvc_unpack_adjust(arg);
+        if (!zvc_adjust_valid(a))
+            return -22;
+        hot_selection = (uint32_t)(command - ZVC_CATALOG_HOT_SELECT);
+        hot_adjust = a;
+        hot_prepared = 1;
+        return 0;
+    }
+    if (command != ZVC_CATALOG_HOT_COMMIT || !hot_prepared)
+        return -22;
+    if (generation >= ZVC_EC_GAMMA_GENERATION_MAX)
+        return -75;
+    {
+        uint32_t sel = hot_selection;
+        uint32_t mask = snapshots[generation & 1u].mask;
+        int gamma_slot = reserve_gamma_slot(sel, mask);
+        if (gamma_slot < 0)
+            return (long)gamma_slot;
+        grid_bank_switch();
+        catalog_copy_staged();
+        catalog_count = staging_count;
+        catalog_digest = arg;
+        catalog_empty = 0;
+        adjust = hot_adjust;
+        clear_staging();
+        publish(sel, mask, (unsigned int)gamma_slot);
+    }
+    return 0;
+}
+
 static long catalog_control(unsigned long command, uint32_t digest)
 {
+    if (command > ZVC_CATALOG_HOT_BEGIN)
+        return hot_catalog_control(command, digest);
     if (command == ZVC_CATALOG_MATCH)
-        return catalog_count && catalog_digest == digest ? 0 : -22;
-    /* A committed set can be replaced: LOAD stages into shadows, COMMIT swaps
-     * them in. Only one batch may be staged at a time. */
+        return (catalog_count || catalog_empty) && catalog_digest == digest
+                   ? 0 : -22;
+    /* M1: 初始目录一旦提交即封存（对齐上游）。后续更新走 hot 协议。 */
+    if (catalog_count || catalog_empty)
+        return -16;
+    if (command == ZVC_CATALOG_EMPTY) {
+        if (staging_count)
+            return -16;
+        catalog_digest = digest;
+        catalog_empty = 1;
+        return 0;
+    }
     if (command == ZVC_CATALOG_ABORT) {
         staging_count = staging_slots = 0;
         return 0;
     }
     if (command == ZVC_CATALOG_COMMIT) {
-        if (!staging_count || staging_count > ZVC_VISIBLE_LOOKS ||
+        if (!staging_count || staging_count > MAX_DYN_LOOKS ||
             staging_slots != (1u << staging_count) - 1u)
             return -22;
-        for (unsigned int i = 0; i < staging_count; i++) {
-            volatile uint8_t *dst = (volatile uint8_t *)&catalog[i];
-            const uint8_t *src = (const uint8_t *)&stage_pkt[i].fixed;
-            for (unsigned int j = 0; j < sizeof(ZvcLookSlotPacket); j++)
-                dst[j] = src[j];
-            for (unsigned int j = 0; j < 24; j++)
-                catalog_coef24[i][j] = stage_pkt[i].coef24[j];
-            catalog_v2[i] = stage_v2[i];
-        }
-        /* Every (look, strength) bank is stale now; publish rebuilds lazily. */
-        for (unsigned int i = 0; i < ZVC_VISIBLE_LOOKS; i++)
-            grid_ready[i] = 0;
+        grid_bank_switch();
+        catalog_copy_staged();
         catalog_count = staging_count;
         catalog_digest = digest;
+        catalog_empty = 0;
         staging_count = staging_slots = 0;
-        {
-            uint32_t sel = snapshots[generation & 1u].sel;
-            uint32_t mask = snapshots[generation & 1u].mask;
-            if (sel > catalog_count)
-                sel = catalog_count;
-            publish(sel, mask);
-        }
         return 0;
     }
-    /* The grid banks are sized for the visible slots; a larger catalog would
-     * index boot_grids[] out of bounds in publish(). */
-    if (!command || command > ZVC_VISIBLE_LOOKS)
+    if (!command || command > MAX_DYN_LOOKS)
         return -22;
     if (staging_count)
         return -16;
@@ -613,6 +876,8 @@ static long control(unsigned int fd, const void *buf, unsigned long count)
     if (fd == ZVC_FD_LOAD || fd == ZVC_FD_CATALOG)
         return fd == ZVC_FD_LOAD ? stage_look(buf, count)
                                  : catalog_control(count, packed);
+    if (hot_staging && fd != ZVC_FD_STAT)
+        return -16;
 
     switch (fd) {
     case ZVC_FD_APPLY:
@@ -651,19 +916,31 @@ static long control(unsigned int fd, const void *buf, unsigned long count)
         next.strength10 = (uint8_t)((count >> 24) & 255);
         break;
     case ZVC_FD_STAT:
+        if (count == ZVC_STAT_DIGEST)
+            return (long)catalog_digest;
+        if (count == ZVC_STAT_SEALED)
+            return catalog_count ? 2 : (catalog_empty ? 1 : 0);
+        if (count == ZVC_STAT_PAUSED)
+            return (long)zvc_paused_read();
         printk("zvc_fl4: generation=%u sel=%u mask=%x strength=%u "
-               "catalog=%u/%08x\n", generation, sel, mask,
-               (unsigned int)adjust.strength10, catalog_count, catalog_digest);
+               "catalog=%u/%08x hot=%u\n", generation, sel, mask,
+               (unsigned int)adjust.strength10, catalog_count, catalog_digest,
+               hot_staging);
         return 0;
     default:
         return -22;
     }
     if (!zvc_adjust_valid(next))
         return -22;
-    if (generation == UINT32_MAX)
+    if (generation >= ZVC_EC_GAMMA_GENERATION_MAX)
         return -75;
-    adjust = next;
-    publish(sel, mask);
+    {
+        int gamma_slot = reserve_gamma_slot(sel, mask);
+        if (gamma_slot < 0)
+            return (long)gamma_slot;
+        adjust = next;
+        publish(sel, mask, (unsigned int)gamma_slot);
+    }
     return 0;
 }
 
@@ -672,6 +949,8 @@ long zvc_write_hook(unsigned int fd, const void *buf, unsigned long count)
     if (fd < ZVC_FD_SEL || fd > ZVC_FD_CATALOG)
         return ((long (*)(unsigned int, const void *, unsigned long))
                 (uintptr_t)orig_write)(fd, buf, count);
+    if (fd == ZVC_FD_STAT && count == ZVC_STAT_PAUSED)
+        return (long)zvc_paused_read();
     if (!try_lock_writer())
         return -16;
     long result = control(fd, buf, count);
@@ -707,7 +986,7 @@ int init_module(void)
     }
     orig_write = syscall_table[NR_WRITE];
 
-    publish(0, 15);
+    publish(0, 15, 0);
     build_all_patches();
 
     int ret = stop_machine(do_patch_all, 0, 0);
@@ -727,6 +1006,6 @@ int init_module(void)
     flush_line((uint32_t)(uintptr_t)&syscall_table[NR_WRITE]);
     data_barrier();
 
-    printk("zvc_fl4: M6.6 patched 4/4 sites, fd 0x7e57-0x7e5e, grid perm ok\n");
+    printk("zvc_fl4: M1 patched 6/6 sites (incl. EC gamma), fd 0x7e57-0x7e5e, grid bank/perm ok\n");
     return 0;
 }

@@ -21,31 +21,45 @@
 
 | 路径 | 作用 | 关键点 |
 |---|---|---|
-| `src/zvc_boot/libzvc_preload.c` | `ld.so.preload` 拉起的最小 .so | 在 `im.elf` 早期入口 `SIGSTOP` 主线程，执行 `/setting/zvc/zvc_boot.elf`，超时放行；`/setting/zvc/a7c.disable` 存在时直接放行 |
-| `src/zvc_boot/zvc_boot.c` | freestanding ARM 启动器/注入器 | 守卫记录（28 B，`pending_cnt>=2` 熔断）、逐产物长度+CRC、`gate_sites()`（av-cam 4 窗口）、`gate_ui()`（viewUnified2.so 8 窗口）、`SIGSTOP`+全 tid 轮询、journal 回滚（`UndoWrite[24]`，失败保持冻结）、原子写 |
-| `src/zvc_boot/build_boot.py` | 生成 `boot_cfg.h` + `zvc_boot.elf` | 从 `src/sites/av-cam-sites.tsv`、固件与各组件 `build/*_manifest.json` 读取站点与 CRC；写入 `ZVC_HAVE_INJECT 1` |
-| `src/zvc_boot/build_preload.py` | 构建 `libzvc_preload.so` | 工具链解析顺序：`ZVC_ARM_TOOLCHAIN` → `ZVC_ZIG` → PATH |
-| `src/fl4_kmod/module_fl4.c` | 内核模块主体 | 四站点打补丁、双缓冲、参数混合、fd 通道 |
+| `src/zvc_boot/libzvc_preload.c` | `ld.so.preload` 拉起的 .so（链接 `zvc_runtime.c` + `lut_view.c` 薄转发 + `zvc_lang.h` + `ui_core/*` + 通用服务） | 在 `im.elf` 早期入口 `SIGSTOP` 主线程，执行 `/setting/zvc/zvc_boot.elf`，超时放行；`/setting/zvc/a7c.disable` 存在时直接放行；仅保留通用路由状态 `zvc_ui_route_state`（36 B，`armed`/`diag`）与 `lv_on_*` 五站点薄转发桩、通用服务（FS v2/SD/KMOD/MEM/TIME/LOG/IPC）；LUT 面板状态（`LvState` 1444 B）在 `src/mods/lutsel/lutsel_state.h` 模块私有，LUT 业务、pack 引擎、FL4 装载与面板站点已迁入 SD 模块，preload 不再含 `a7c_ui_biz.c`/`pack_store.c`/`pack_import*.c` |
+| `src/zvc_boot/pack_store.c` / `.h` | （历史/离线测试）多包存储与状态记忆 | 旧统一 LUT 的包库逻辑；方案 46 后新模块不再链接它，管理端实现迁入 `src/mods/lutmgr/lutmgr_store.c`（`/setting/a7c/look.conf` 契约）；离线 `test_pack_offline.py` 仍用其作为回归夹具 |
+| `src/zvc_boot/pack_import.c` / `.h` | （历史/离线测试）离线包导入引擎 | 旧 `/setting/a7c/import/` 导入实现；新管理端在 `src/mods/lutmgr/` 内经通用 FS/SD/MEM 服务重写（SD+收件箱合并列表、缓存原子写与回滚） |
+| `src/zvc_boot/pack_import_sd.c` / `.h` | （历史/离线测试）SD 扫描源 | Fsys 表已移到 `src/sd_import/zvc_fsys.{h,c}` 的 `zvc_a7c_fsys_api()`，由 `host_svc/a7c_ui_svc.c` 的 SD 服务使用；新管理端/选择器经 SD 服务访问 `B:/7CM/LUTS` 与模块/KO |
+| `src/zvc_boot/look_bundle.h` | 包编解码 ABI | `ZVLOOK01` 头/条目布局、v1/v2 条目尺寸、CRC 与字段偏移；新模块各带一份模块私有副本（`src/mods/lutsel/`、`src/mods/lutmgr/`） |
+| `src/zvc_lang.h` | 管理页三语语言表 | 按系统语言选简中（7）/繁中（8）/英文回退，其他语言统一 ASCII 英文；文案含标题、当前包、包已满、旧版需转换、包损坏等 |
+| `src/zvc_platform.h` | A7C 平台常量与 `ZvcUiBinding` ABI | 32 B 绑定结构（abi/view/libobj/route_state/两个保留/stage_route/保留）、view/libObj 固定基址、cave 与能力位；`src/zvc_crc32.h` 为通用 CRC32 |
+| `src/zvc_boot/zvc_runtime.c` | 预加载器运行期骨架 | 定义 `zvc_ui_binding`、语言表占位 |
+| `src/zvc_boot/zvc_boot.c` | freestanding ARM 启动器/注入器 | 守卫记录（28 B，`pending_cnt>=2` 熔断）、逐产物长度+CRC（仅 page7/view/preload；KO 已移出基座载荷）、`gate_sites()`（av-cam 4 窗口）、`gate_ui()`（viewUnified2 仅 3 个 page7 窗口，面板五站点由 LUTSEL 注入）、`SIGSTOP`+全 tid 轮询、journal 回滚、原子写；运行期写 `ZvcUiBinding`、5 个薄壳函数 cell 与 cave 暂存 binding/通用路由状态（不再播种 LUT 状态）；不再 insmod/读包/灌 catalog |
+| `src/zvc_boot/build_boot.py` | 生成 `boot_cfg.h` + `zvc_boot.elf` | 从 `src/sites/av-cam-sites.tsv`、固件与各组件 `build/*_manifest.json`（含 preload 符号偏移）读取站点与 CRC；PAYLOADS 为 P7/VIEW/PRELOAD；`tools/gen_lutsel_plan.py` 从 view 清单生成 LUTSEL 面板计划头 |
+| `src/zvc_boot/build_preload.py` | 构建 `libzvc_preload.so` | 多源构建（preload/runtime + Thumb PIC `lut_view.c` 薄转发 + `ui_core/*` + `host_svc/a7c_ui_svc.c`/`a7c_ui_wifi.c` + `sd_import/zvc_fsys.c`；功能模块不编入 preload，`LUTSEL`/`LUTMGR`/`lcd_cal`/`wifi_shell` 均为 SD 动态 `.7CM`；`a7c_ui_modules` 仅剩 `zvc_mod_hub`），生成 `preload_manifest.json`；工具链解析顺序：`ZVC_ARM_TOOLCHAIN` → `ZVC_ZIG` → PATH |
+| `src/fl4_kmod/module_fl4.c` | 内核模块主体 | 7 站点打补丁（四管道 + EC Gamma/EC_RETURN + COORD_ENTRY）、双缓冲、v2 三组色度/网格、fd 通道 |
 | `src/fl4_kmod/stub_fl4.c` | 站点旁路桩 | 站点原始字节的二次断言，漂移即编译失败 |
 | `src/fl4_kmod/build_fl4.py` | 生成 `fl4_sites.h` + `zvc_fl4.ko` | 站点表与 `av-cam.bin` 逐字节比对；唯一性检查 |
 | `src/fl4_kmod/build/fl4_sites.h` | 生成的站点常量 | 不要手改，由构建重写 |
 | `src/fl4_kmod/dyn_look.h` | 运行期 ABI | fd 码、`ZvcLookSlotPacket`、`ZvcLookAdjust`、`ZvcLiveSnapshot` |
 | `src/fl4_kmod/fl4_ctl.c` | 设备侧控制 CLI | `sel N` / `stat` / `mask` / `adj` / `tone` / `load` / `apply` / `catalog` |
 | `src/fl4_kmod/load_looks.c` | 设备侧滤镜包加载器 | 解码 `ZVLOOK01` 并与 `catalog` 控制码交互 |
-| `src/style_menu/` | 退役的原生菜单载荷 | 曾在 tab1 第 14 页追加两行；已不在构建链（被 `src/page7_menu` 取代），源码保留作对照 |
-| `src/page7_menu/` | 设置菜单第 7 页签载荷 | 五个固定零洞的分片（`shim/`，`page7.bin`）；两行 `LUT选择`/`LUT刷新`，经 `g_cfg` 调面板 `fn_open_view` / `fn_reload` |
-| `src/lut_view_v2/` | 微调面板 v2 | 18 槽 UI、提交写 `/setting/zvc/zvc.cfg`；`lut_view_v2.bin` 安装时改名为 `lut_view.bin` |
-| `src/sd_import/` | SD 热导入源码 | **预留，未接入任何构建**；改动前先确认是否要正式接线 |
+| `src/page7_menu/` | 设置菜单第 7 页签载荷 | 五个固定零洞的分片（`shim/`，`page7.bin` 4858 B）；页签标题为「扩展模块」，图标使用 `image_cmn_43` 的四宫格资源 `0x0205CB1B`（105×66），第 7 页签底图分隔线改用原厂 6 页签帧；根与伪节点共用单张 vtable（统一 slot 10 分发），诊断日志由 `PAGE7_DIAG` 控制（默认 0，仅保留 fatal 一行日志）；`set_root` 经 `P7Cfg.fn_page7_entries` 查询核心动态入口表，按模块定义渲染 1~3 行动态入口（当前模块提供 `LUT选择`/`LUT管理`/`LCD校准`/`Wi-Fi` 四条，>3 条时显示前 2 条 + 末行「更多功能」经 hub 进入其余项）；无任何模块时仍保留第 7 页签，仅显示一行不可操作提示（`ZVC_TXT_NO_MODULES`，按 OK 被消费）；原厂六页签不变。≤3 条直列，>3 条末行「更多功能」走 hub 兜底（`armed=2`）。`PAGE7_ROWS=3` 为当前行数上限（`rd` 899/1298，余 399 B；扩行前需重新核对节点/属性表预算） |
+| `src/lut_view_v2/` | 通用 VIEW 转发壳（preload 引导壳） | `lut_view_v2.bin` 是 `shell-v2` 薄壳（无 LUT2 头），安装时改名为 `lut_view.bin`；`lut_view.c` 只保留通用路由状态 `zvc_ui_route_state`（`src/ui_core/zvc_ui_route.h`，36 B）与五站点薄转发桩（交 `ui_core` 按 token/hub 路由），不再含 `lv_patch_rows`/`lv_reload_bundle`；原生 `ViewCreativeStyle` 选择/微调接管在 `src/mods/lutsel/lut_select.c`（`LUTSEL.7CM`，boot，`route=1` 五个 VIEW_* 钩子，私有状态 `lutsel_state.h`） |
+| `src/ui_core/` | 纯自绘菜单框架与模块 SDK/装载器 | S0 控件原语（`zvc_ui_widget.{h,c}`：libObj 常量唯一出处、图层/控件池/Panel/Label、颜色 token）；S1 分发核心（`zvc_ui.h`、`ui_core.c`、`ui_internal.h`：路由/lifecycle、page7 动态入口 token 分发（`0x10+`）、`VIEW`/`PAGE` 直接入口与核心统一回第 7 页签、hub 首页 `armed=2` 仅作 >3 条溢出兜底且仅列 PAGE 模块、`a7c_ui_module_hub_visible`）、注册表（`ui_registry.c`）；阶段 B 动态模块 SDK/装载器（`a7c_ui_mod.h`、`a7c_ui_mod_shim.c`、`a7c_mod_parse.c`、`a7c_mod_loader.c`、`a7c_ui_arena.c`、`a7c_ui_services.c`：Host 表 **ABI v7（188 B = v1-v4 184 B + `service_get`；v2–v4 业务字段置 NULL 废弃、wifi 字段已迁出，v5=184/v6=200 兼容视图）**，容器 flags bit0=boot / on_demand 两阶段加载，`a7c_mod_init` 可选导出，`A7cPage7Entry {title, route, kind, order}` 16 B / Def 68 B，`a7c_mod_page7` 可选导出，VIEW_* 钩子；UI 预算上限 48 Panel + 65 Label = 89 KB）；不承载模块业务语义；模块只 include 核心头，不互相 include |
+| `src/host_svc/` | 宿主通用服务层（从 ui_core 拆出） | `a7c_ui_svc.c`：v7 通用服务注册表，FS v2（读 `/tmp/wifi_shell`、`/setting/a7c`、`/setting/zvc`；写 `/tmp/wifi_shell`、`/setting/a7c`；write/remove/replace/mkdir/sync_dir）、TIME、LOG、IPC、SD（B: Fsys 原语）、KMOD（.ko 装载/控制通道）、MEM（工作区/进程内存读写保护），经 `service_get` 按 ID/版本提供；`a7c_ui_wifi.c` 仅旧 v6 兼容视图（200 B）遗留适配器；`a7c_ui_biz.c` 已删除，Host v2–v4 业务字段置 NULL 废弃；LUT 选择/微调在 `src/mods/lutsel/`，管理/包库在 `src/mods/lutmgr/` |
+| `src/mods/` | 自绘菜单模块目录（S2 起） | `lcd_cal/`（`ui_lcd_cal.c`、`lcd_hud.c/.h` 与引擎 `lcd_cal.c/.h`+`lcd_a7c.c/.h`；导出 `a7c_mod_page7` 声明 `LCD校准` PAGE route=0 order=30）；`lutsel/`（`LUTSEL.7CM`，`A7C_UI_MOD_POLICY 1u` boot，导出 `a7c_mod_init` + `a7c_mod_page7` 声明 `LUT选择` VIEW route=1 order=10；读 `look.conf`、经 KMOD/MEM 加载 FL4/catalog 并注入 viewUnified2 五站点、选择/微调接管与 `a7c.cfg`，1 Panel/1 Label、`ram_budget=4096`；`lutsel_plan.h` 由 `tools/gen_lutsel_plan.py` 生成；面板选择/微调状态 `LvState` 1444 B 为模块私有 `lutsel_state.h`）；`lutmgr/`（`LUTMGR.7CM`，on_demand，16 Panel/21 Label、`ram_budget=12288`，导出 `a7c_mod_page7` 声明 `LUT管理` PAGE route=0 order=20；SD/缓存/收件箱包库、导入/切换/删除回滚、三页签管理页、原子写 `/setting/a7c/look.conf`）；`wifi_shell/`（`ui_wifi.c` + `wifi_snap.{h,c}`：PAGE、route=0、14 Panel + 13 Label、`ram_budget=12288`；经通用 FS 服务分块读 `/tmp/wifi_shell/state/*` 与 `profiles.conf` 并在模块内解析，经 IPC 通道 WIFI 投递 `scan/connect/disconnect` 异步命令，状态/扫描两页，导出 `a7c_mod_page7` 声明 `Wi-Fi` PAGE route=0 order=40；不停止 daemon/不清 profiles）。模块经 `python tools/build_ui_mod.py src/mods/<id>` 编译为 `.7CM`（**Host ABI v7**）放 SD 卡 `B:/7CM/MODS/`（`LUTSEL.7CM`/`LUTMGR.7CM`/`LCDCAL.7CM`/`WIFI.7CM`）、由 `a7c_mod_loader` 按 boot/on_demand 装载；说明见 `docs/40-UI与菜单/46-LUT架构划分与基座边界方案.md`、`47-LUT选择与LUT管理说明.md`、`42`/`43` |
+| `src/sd_import/` | SD Fsys 数据层 | `zvc_fsys.{h,c}` 编入 preload 并导出 `zvc_a7c_fsys_api()` 固定地址表（A7C 2.02），供 `host_svc/a7c_ui_svc.c` 的 SD 服务与离线测试使用；模块本身不直接引用 Fsys |
 | `src/sites/av-cam-sites.tsv` | 站点表（VA/长度/原始字节/门禁签名） | 构建期唯一真源，boot 与模块共享 |
 | `src/zvc_cfg.h` | 微调持久化 ABI | magic `ZVCA`、268 B、19 槽、CRC32 |
 | `tools/look/look_schema.py` | `.zvelook`/`ZVLOOK01` 编解码与校验 | 所有配方字段的合法区间都在这里 |
-| `tools/camera_install.py` | 设备布局、三种传输、原子安装/清理 | `FILES`、`DEVICE_DIR`、`device_path()` 的定义处（全部扁平写在 `/setting/zvc/`） |
-| `tools/persist.py` | 持久化流程：install / uninstall / verify / status | 修改 `/setting/zvc` 与 preload；用 `install.json`（`zvc-install/2`）做增量/回滚；`verify` 只读设备 `/version.txt`（可选 `--expect-version` 子串），`--device` 追加运行期检查 |
-| `tools/runtime.py` | 运行期流程：activate / recon / import | 不改持久化安装；默认 Wi-Fi，USB 走 `svc` 服务模式终端（`jiritsu` 仅供本地开发显式指定） |
+| `tools/camera_install.py` | 设备布局、三种传输、原子安装/清理 | `FILES`、`DEVICE_DIR`（`/setting/zvc` 插件载荷）、`LUT_DATA_DIR`（`/setting/a7c` LUT 数据）、`device_path()` 的定义处 |
+| `tools/persist.py` | 持久化流程：install / uninstall / verify / status | 修改 `/setting/zvc`、`/setting/a7c` 与 preload；用 `install.json`（`zvc-install/2`）做增量/回滚；`migrate_lut_data` 把旧 `/setting/zvc` LUT 数据复制到 `/setting/a7c`，`seed_default_pack` 首次把 `a7c_looks.bin` 复制为 `/setting/a7c/packs/Default.bin`；`verify` 只读设备 `/version.txt`（可选 `--expect-version` 子串），`--device` 追加运行期检查 |
+| `tools/uninstall.py` | 分级卸载 CLI | 默认写 `a7c.disable`；`--remove-preload` 删本项目 preload 行；`--purge`（先用 `--dry-run` 预览）删 `/setting/zvc` 并清 preload 行；任何档位保留其他 preload 行与 `/setting/wifi_agent` |
+| `tools/diagnose.py` | 只读诊断 CLI | 调用 `persist.collect_diagnostics`，追加 `packs/`、`import/`、活动包、状态 MD5、Wi-Fi agent 目录；`--json` / `--output`，不写相机 |
+| `tools/runtime.py` | 运行期流程：activate / recon / import | 不改持久化安装；默认 Wi-Fi，USB 走 `svc` 服务模式终端（`jiritsu` 仅供本地开发显式指定）；`import` 仅调试当前开机的模块加载，不写多包目录 |
 | `tools/setup.py` | 交互式一键向导 | 启动时先选择 USB（默认）/ Wi-Fi 通道，再只读扫描残留（版本/条目/preload/模块/锁），然后执行持久化安装、运行期激活、体检或一键清理；默认载荷 `prebuilt/`，`--yes` 可无人值守 |
-| `tools/look/pack_bundle.py` | 1..18 个 `.zvelook` → `ZVLOOK01` | 输出 CRC32/MD5 |
+| `tools/look/pack_bundle.py` | 1..18 个 `.zvelook` → `ZVLOOK01` | 输出 CRC32/MD5；`--v2`/`--out` 等参数见 `--help` |
+| `tools/check_look_bundle.py` | 校验 `ZVLOOK01` 包 | 检查头/条目/CRC 与 look 字段合法性；`--manifest` 额外核对 `prebuilt/manifest.json` |
+| `tools/test_look_v2.py` / `test_pack_offline.py` / `test_upstream_import.py` / `test_install.py` | 离线回归测试 | 包格式 38 项、离线包/导入 21 项（含伪 Fsys SD 源）、上游导入兼容 10 项、安装器 `FakeCamera` 11 项（含 4 载荷新装、旧 FL4/looks 清理与 `Default.bin` 迁移、升级保留、失败回滚、旧版回装、卸载不触 Wi-Fi agent）；夹具在 `tools/testdata/` |
 | `tools/make_prebuilt.py` | 把 `src/*/build/` 组装成 `prebuilt/` | 生成 `manifest.json`；用 boot 内嵌的 bytes+CRC 拒绝过期载荷；换包后用 `--refresh` 就地重封 manifest（不重建、不改载荷） |
 | `tools/build_all.py` | 清空 `src/*/build/` 后全链重建并校验 boot 门禁 | 发布前唯一推荐入口；`--prebuilt` 顺带刷新 `prebuilt/` |
+| `tools/build_release.py` | 离线测试 + 发布打包 | 默认先 `build_all.py --prebuilt` 再跑离线测试（`--skip-build` / `--skip-tests` 可跳过）；按白名单收集公开源码树 + `prebuilt/`，排除 `docs/training/tmp/baseline/reports` 与构建中间物，输出 `tmp/release/a7c-custom-lut-<时间>-<sha>/`、`.zip`、`SHA256SUMS` 与 `release.json`（schema `a7c-release/1`） |
 
 ## 3. 构建链
 
@@ -67,45 +81,56 @@ python src/zvc_boot/build_boot.py     # → zvc_boot.elf（消费上面所有 ma
 python tools/make_prebuilt.py         # → prebuilt/ + manifest.json
 ```
 
-`make_prebuilt.py` 会用 `boot_manifest.json` 里三个伴生载荷的 bytes+CRC 反查当前载荷；不一致说明 boot 是旧的，直接失败。
+`make_prebuilt.py` 会用 `boot_manifest.json` 里持久化载荷（`page7.bin` / `lut_view.bin` / `libzvc_preload.so`）的 bytes+CRC 反查当前载荷；不一致说明 boot 是旧的，直接失败。
 
-顺序不能乱：`build_boot.py` 会把菜单/面板/模块的字节数与 CRC 烧进 `boot_cfg.h`，任何上游产物变化都必须重跑它。所有构建都会对固件做门禁校验，校验失败即中止。
+顺序不能乱：`build_boot.py` 会把页签/VIEW 壳/preload 的字节数与 CRC 烧进 `boot_cfg.h`，并把 preload 符号偏移烘焙进 `ui_plan.h`，任何上游产物变化都必须重跑它。所有构建都会对固件做门禁校验，校验失败即中止。SD `.7CM` 模块由 `tools/build_ui_mod.py` 独立构建，不进 boot 清单。
 
-**载荷门禁**：boot 把 `zvc_fl4.ko` / `page7.bin` / `lut_view.bin` 的字节数与 CRC32 烧进 `boot_cfg.h`，启动时逐个比对；任何一项不符就拒绝加载并回滚。所有载荷与启动器都平铺在 `/setting/zvc/`，没有代际子目录。
+**载荷门禁**：boot 把 `page7.bin` / `lut_view.bin` / `libzvc_preload.so` 的字节数与 CRC32 烧进 `boot_cfg.h`，启动时逐个比对；任何一项不符就拒绝加载并回滚。`zvc_fl4.ko` 与 `a7c_looks.bin` 已彻底移出 flash 安装清单，改为 SD 目录 `B:/7CM/LUTSEL/` 部署（构建产物 `prebuilt/sd/7CM/LUTSEL/`，LUTSEL 只从该目录加载；缺失时保持原厂关闭态；旧 `/setting/zvc/` 同名文件安装时会被清理）。其余载荷与启动器平铺在 `/setting/zvc/`，没有代际子目录。
 
 ## 4. 运行期拓扑
 
 设备文件布局：
 
 ```
-/etc/ld.so.preload                     # 只有一行：/setting/zvc/libzvc_preload.so
-/setting/zvc/
+/etc/ld.so.preload                     # 本项目一行：/setting/zvc/libzvc_preload.so（可能还有其他行，必须原样保留）
+/setting/zvc/                          # 插件载荷目录
 ├─ libzvc_preload.so  zvc_boot.elf
-├─ a7c_looks.bin                       # ZVLOOK01 滤镜包（热导入替换的就是它）
-├─ zvc.cfg                             # 微调持久化（268 B）
-├─ install.json                        # 安装清单 zvc-install/2
+├─ install.json                        # 安装清单 zvc-install/2（安装器管理 4 个载荷；FL4 与 a7c_looks 改 SD 部署）
 ├─ a7c_boot.guard                      # 28 B 启动守卫记录
 ├─ a7c.disable                         # 存在即整体旁路
+├─ page7.bin  lut_view.bin
+/setting/a7c/                          # LUT 数据目录（插件/安装器迁移目标）
+├─ packs/                              # 机身包缓存/老包（活动包缓存写入这里）
+├─ import/                             # 临时收件箱（导入成功后删除暂存文件）
+├─ look.conf                           # 活动 look 包设备路径契约（LUTMGR 原子写，LUTSEL 读）
+├─ a7c.cfg                             # 选择器微调/选中记忆（268 B，按 look_id；旧 zvc.cfg 迁移源）
+├─ a7c_looks.bin                       # 旧版迁移遗留（仅升级时作 Default 包初始化源；运行时回退走 SD）
 ├─ a7c.notri                           # 存在则 v2 包只开四路（不启用三组色度）
-├─ zvc_fl4.ko  page7.bin  lut_view.bin
+├─ last-sd-lut / look_adj.bin / pack_sel.bin  # 旧版状态（新模块不再读写，保留不动）
+B:/7CM/LUTS/*.bin                      # SD 卡 LUT 包库（最多 18 个 v2 包，Fsys 直接读写）
+B:/7CM/LUTSEL/zvc_fl4.ko               # SD 选择器运行目录：FL4（唯一来源，LUTSEL KMOD 加载）
+B:/7CM/LUTSEL/a7c_looks.bin            # 单包兼容回退（look.conf 缺失/非法/损坏时 LUTSEL 读取）
+B:/7CM/MODS/{LUTSEL,LUTMGR,LCDCAL,WIFI}.7CM  # SD 动态 UI 模块（Host ABI v7）
 ```
 
-启动序列：`ld.so` 读 preload → `libzvc_preload.so` 在 `im.elf` 早期入口停住主进程 → 执行 `zvc_boot.elf` → 校验守卫/长度/CRC/站点 → 读取 `/setting/zvc/` 下的模块/菜单/面板 → `insmod` 模块并注入菜单与面板 → 恢复进程。任一步失败：反向回滚已写项，保持冻结，不继续启动。成功一轮后清除守卫。
+安装器 `persist.install` 只替换 4 个持久化载荷并清理 `backup-*`/`stage-*`/`.install-*`/`preload-*` 等临时物（旧的 `/setting/zvc/zvc_fl4.ko` 与 `/setting/zvc/a7c_looks.bin` 会因不在清单内被清理）；`prune_after_install` / `installed_matches` 必须保留 `/setting/a7c/` 数据与 `/setting/zvc/a7c_boot.guard` 等状态，否则升级会丢用户的包与微调。旧 `/setting/zvc` 下的 LUT 状态由 `persist.migrate_lut_data` 复制到 `/setting/a7c/`（不覆盖、不删旧文件；在 prune 前执行），`persist.migrate_look_conf` 负责把旧活动包迁为 `look.conf`。SD 选择器运行文件经 `prebuilt/sd/7CM/LUTSEL/`（`zvc_fl4.ko` + `a7c_looks.bin`）整体复制到 SD `7CM/LUTSEL/` 部署。
+
+启动序列：`ld.so` 读 preload → `libzvc_preload.so` 在 `im.elf` 早期入口停住主进程 → 执行 `zvc_boot.elf` → 校验守卫/长度/CRC/站点 → 读取 `/setting/zvc/` 下的 page7/view/preload → 绑定 `ZvcUiBinding` 与 5 个薄壳 cell，注入菜单与通用 UI 壳 → 恢复进程；首次 page7 查询时装载器装 boot 模块（LUTSEL `a7c_mod_init` 读 `look.conf`、经 KMOD 加载 FL4/灌 catalog、经 MEM 注入 viewUnified2 五站点并负责失败回滚）。任一步失败：反向回滚已写项，保持冻结，不继续启动。成功一轮后清除守卫。
 
 **fd 控制通道**（`dyn_look.h`）：`0x7E57 SEL`、`0x7E58 MASK`、`0x7E59 STAT`、`0x7E5A ADJ`、`0x7E5B TONE`、`0x7E5C LOAD`、`0x7E5D APPLY`、`0x7E5E CATALOG`；catalog 控制码 `0x100 COMMIT` / `0x101 ABORT` / `0x102 MATCH`。
 
-**四个 hook**（枚举顺序 `ZVC_COORD / ZVC_PHOTO_GAMMA / ZVC_PREVIEW_GAMMA / ZVC_GRID`）：站点在 `av-cam.bin` 中，地址/长度/原始字节由 `src/fl4_kmod/build/fl4_sites.h` 生成（VA `0x63DFD206` 12 B、`0x63C43778` 14 B、`0x63E2F24C` 14 B、`0x63E00E84` 12 B），`MASK` 位与枚举顺序一一对应。UI 侧另有 8 个窗口在 `viewUnified2.so`（运行期基址 `0x16529000`，无 ASLR），由 `gate_ui()` 校验。
+**七个补丁站点**（`src/sites/av-cam-sites.tsv`，由 `build_fl4.py` 生成 `fl4_sites.h` 并逐字节门禁）：`PHOTO_GAMMA` `0x63C43778` 14 B、`COORD` `0x63DFD206` 12 B、`GRID` `0x63E00E84` 12 B、`EC_GAMMA` `0x63BF490A` 12 B、`EC_RETURN` `0x63BF4D20` 8 B、`PGAMMA` `0x63E2F24C` 14 B、`COORD_ENTRY` `0x63DFD1D8` 12 B（成功日志沿用历史文案 `M1 patched 6/6 sites (incl. EC gamma)`，实际为 7 站）。UI 侧另有 8 个窗口在 `viewUnified2.so`（运行期基址 `0x16529000`，无 ASLR），由 `gate_ui()` 校验。
 
 ## 5. 数据格式（ABI）
 
 **配方 `.zvelook`（`zve10-look/1`）**：`matrix` 9 个 int16 ∈[-4096,4096]；`coef` 8 项，前 4 项 ∈[-256,255]，后 4 项 ∈[0,255]；`gamma96` 96 点 0..1023 且单调不减（**10-bit**）；`grid_1620` 405 个打包 7-bit 三元组（保留位必须为 0）；`defaults` 里 contrast/saturation/highlights/shadows ∈[-9,9]、fade ∈[0,9]、strength10 ∈[1,10]。`payload_sha256` 是规范化后的载荷指纹。
 
-**包条目（2156 B）**：
+**包条目**（v1 2156 B；v2 2204 B）：
 
 | 偏移 | 长度 | 字段 |
 |---|---|---|
 | 0 | 32 | look id（ASCII，可为空） |
-| 32 | 64 | name（UTF-8，可为空） |
+| 32 | 64 | name（UTF-8，可为空；面板另显示短码标题） |
 | 96 | 4+4 | revision / 载荷长度（u32） |
 | 104 | 6 | adjust：contrast, saturation, highlights, shadows（int8）、fade、strength10（uint8） |
 | 110 | 2 | 对齐填充 |
@@ -113,33 +138,41 @@ python tools/make_prebuilt.py         # → prebuilt/ + manifest.json
 | 132 | 16 | coef：`<8h` |
 | 148 | 384 | gamma96：`<96I`（值域 0..1023） |
 | 532 | 1620 | grid：`<405I`，每项 3×7-bit 打包 |
-| 2152 | 4 | 条目 CRC32 |
+| 2152 | 48 | **v2 新增** `coef24`：`<24h`（base / Δ1 白炽灯 / Δ2 阴影三组） |
+| 2152（v1）/ 2200（v2） | 4 | 条目 CRC32 |
 
-**包容器 `ZVLOOK01`**：`<8sIII` = magic + version(1) + count + entry_size(2156)，随后 count 个条目，最后整体 CRC32。
+**包容器 `ZVLOOK01`**：`<8sIII` = magic + version（v2 = 2）+ count + entry_size（v1 2156 / v2 2204），随后 count 个条目，最后 4 B 整体 CRC32。多包目录 `packs/` 只收 v2；旧单包 `a7c_looks.bin` 的 v1 仍可启动（缺少动态色度组）。
 
-**槽包（2048 B，模块 fd `LOAD/APPLY` 用）**：`slot_idx u32 | grid_enabled u32 | matrix[9] i16 | coef[8] i16 | pad u16 | gamma96[96] u32 | grid1620[405] u32`。
+**槽包（2096 B，模块 fd `LOAD/APPLY` 用）**：`slot_idx u32 | grid_enabled u32 | matrix[9] i16 | coef[8] i16 | pad u16 | gamma96[96] u32 | grid1620[405] u32 | coef24[24] i16`（最后 48 B 由 v2 包提供，v1 回退时为零）。
 
 **adjust 打包**：`contrast+9 | (saturation+9)<<5 | (highlights+9)<<10 | (shadows+9)<<15 | fade<<20 | strength10<<24`，每项 5/5/5/5/4/4 bit。
 
-**`zvc.cfg`（268 B）**：`magic "ZVCA" | version 1 | selected_id u32 | count u32 | looks[19]（id u32 + adjust 6 B + pad 2 B）| sharpness[19] i8 | sel_slot u8 | crc32`；magic/version 不符即丢弃，原子替换写入。
+**`a7c.cfg`（268 B，旧名 `zvc.cfg`）**：`magic "ZVCA" | version 1 | selected_id u32 | count u32 | looks[19]（id u32 + adjust 6 B + pad 2 B）| sharpness[19] i8 | sel_slot u8 | crc32`；magic/version 不符即丢弃，原子替换写入。
 
 **网格索引**：405 节点顺序为 `y*81 + u*9 + v`（y/u/v 各 9 级）。这是蓝本继承的物理置换约定，已对本机固件复核过，不要在未验证的情况下改序。
 
 ## 6. 常见修改路线
 
-- **新增一个配方字段**：`look_schema.py`（校验 + 规范化 + 指纹）→ 条目布局（偏移表与 2156 尺寸）→ `dyn_look.h`（槽包/快照）→ `module_fl4.c`（下发给管道）→ 面板与 `zvc.cfg`（持久化）→ `tools/test_look_v2.py` → 重建全链（含 boot，因 CRC 变）。
-- **改面板 UI**：只动 `src/lut_view_v2/`，重建面板与 boot；`tools/persist.py install` 会逐文件比对并替换 `/setting/zvc/` 下变化的载荷。
-- **开放更多槽位**：当前可见 18、动态 24、`zvc.cfg` 19（含关闭）。三处常量必须一起改，并检查面板布局与 `look_id` 表长度。
-- **提升配方精度**：离线拟合管线在 `training/`（`training/output/` 为本地产物，不跟踪）；改机内参数时不要假设 `405` 顺序、9/32 轴采样、`/256` 缩放、limited601 半格偏移等常量一定成立，必须用实拍复核。
+- **新增一个配方字段**：`look_schema.py`（校验 + 规范化 + 指纹）→ 条目布局（偏移表、v1 2156 / v2 2204 尺寸与 `look_bundle.h`）→ `dyn_look.h`（槽包/快照）→ `module_fl4.c`（下发给管道）→ 面板、`pack_store.c` 与迁移逻辑 → `tools/test_look_v2.py` / `test_pack_offline.py` → 重建全链（含 boot，因 CRC 变）。
+- **改 LUT 选择/微调**：`src/mods/lutsel/`（`LUTSEL.7CM`，boot）：`lut_select.c` 原生 ViewCreativeStyle 接管、`lutsel_backend.c` 读 `look.conf`/加载 FL4 灌 catalog/五站点注入/`a7c.cfg`；改完 `python tools/build_ui_mod.py src/mods/lutsel` 生成 `build/ui_mods/lutsel.7CM` 放 SD `B:/7CM/MODS/LUTSEL.7CM`；若改动 `lut_view_v2` 站点或 preload 布局，先跑 `python tools/gen_lutsel_plan.py`（`build_all.py` 会自动生成）。详见 `docs/40-UI与菜单/47-LUT选择与LUT管理说明.md`。
+- **改 LUT 管理页/包库**：`src/mods/lutmgr/`（`LUTMGR.7CM`，on_demand）：`lut_manage.c` 三页签管理 UI、`lutmgr_store.c` 经 FS v2/SD/MEM 服务实现包库/导入/切换/删除，只原子写 `/setting/a7c/look.conf`（不加载 FL4）；改完 `python tools/build_ui_mod.py src/mods/lutmgr` 生成 `build/ui_mods/lutmgr.7CM` 放 SD `B:/7CM/MODS/LUTMGR.7CM`。
+- **改 LCD HUD / Wi-Fi 页**：`src/mods/lcd_cal/`、`src/mods/wifi_shell/`（快照解析/命令在 `wifi_snap.c`，通用 FS/IPC 服务在 `src/host_svc/a7c_ui_svc.{h,c}`），分别重建 `LCDCAL.7CM`/`WIFI.7CM`。
+- **模块基座与通用服务**：模块经 Host 服务表/通用服务访问平台能力（**ABI v7**：`A7cUiHost` 188 B = v1-v4 + `service_get`；服务含 FS v2/TIME/LOG/IPC/SD/KMOD/MEM；v2–v4 业务字段置 NULL 废弃，v5/v6 旧 `.7CM` 经兼容视图运行；`A7cPage7Entry {title, route, kind, order}`；模块可选导出 `a7c_mod_page7` 与 `a7c_mod_init`；加载策略 `A7C_UI_MOD_POLICY` boot/on_demand；page7 直列表 ≤3 条、>3 条「更多功能」走 hub 兜底且 hub 仅列 PAGE 模块；模块运行期 token 由核心分配）；`tools/persist.py install` 会逐文件比对并替换 `/setting/zvc/` 下变化的载荷，模块文件需手动同步 SD（旧 ABI v3 `.7CM` 会被头部拒绝）。
+- **开放更多槽位/包数**：当前可见 18 槽、动态 24、每包上限 18（`ZVC_PACK_LIMIT`）。改这些常量时同步检查面板布局、包存储与测试上限。
+- **提升配方精度**：离线拟合管线在本地开发工作区的训练目录（不随公开快照同步）；改机内参数时不要假设 `405` 顺序、9/32 轴采样、`/256` 缩放、limited601 半格偏移等常量一定成立，必须用实拍复核。
 - **新增传输方式**：在 `camera_install.py` 的 `camera_for()` 与传输类里实现最小接口（`shell`/`digest`/`put`/`get`/`ls`），并让 `persist.py` 各子命令的 `--transport` 接受新值（`runtime.py import` 的传输另在 `hot_import.build_shell()`）。
 
 ## 7. 测试
 
 ```bash
-python -m unittest discover -s tools -p "test_*.py"   # 包格式/CRC/安装器静态检查（27 项）
+python -m unittest discover -s tools -p "test_*.py"   # 全量离线测试（含 FakeCamera 安装/卸载/回滚）
+python tools/test_look_v2.py                           # 包格式/CRC/字段对齐（38 项）
+python tools/test_pack_offline.py                      # 离线包与导入流程（16 项）
+python tools/test_install.py                           # 安装器静态 + 回滚/降级/卸载（11 项）
+python tools/test_upstream_import.py                   # 上游导入兼容
 ```
 
-改 ABI 时优先跑 `tools/test_look_v2.py`（包格式/CRC/字段对齐）；改站点时重建即会触发字节校验。
+夹具在 `tools/testdata/`（v1 基包与旧 v2 校验包，避免仓库缺失历史二进制时测试失败）。`tools/build_release.py` 默认在打包前跑 `test_look_v2.py`、`test_pack_offline.py`、`test_upstream_import.py`、`test_install.py`。改 ABI 时优先跑 `test_look_v2.py`；改安装器时跑 `test_install.py`；改站点时重建即会触发字节校验。
 
 ## 8. 已知陷阱
 
@@ -150,14 +183,17 @@ python -m unittest discover -s tools -p "test_*.py"   # 包格式/CRC/安装器�
 - **A/B 对比用 `fl4_ctl sel N` + 正常快门**；不要用 `shot_bg`（静默无效），也不要以"设备掉线"作为成功证据。
 - **物理地址 ≠ 内核虚拟地址**：`/dev/mem` 只能按 `VA-0x60000000` 访问 av-cam 所在的物理空间；对内核 VA 直接读会触发异常重启。
 - **槽名是动态的**：面板 blob 的 names 区（`+0x2F4`）初始为空，boot 的 `feed_names()` 在 `feed_catalog()` 校验包后写入；换包后重启即更新标题，不需要重烘面板。
+- **v1 包不能进 `packs/`**：导入引擎只接受 v2 容器（会返回「旧版包需转换」）；旧 v1 包只保留单包回退路径 `a7c_looks.bin`。
+- **卸载/安装不得碰其他持久化**：`/etc/ld.so.preload` 可能有 Wi-Fi agent 等其他行，`/setting/wifi_agent` 也必须保留；回滚 preload 时只能动本项目那一行。
+- **安装器会修剪 `/setting/zvc`**：任何新增的持久状态文件都要同时加入 `camera_install.py` 的 `STATE`/`STATE_TMP` 或 `installed_matches` 允许集合，否则升级会误删或永远判定不一致。
 - 站点表与固件门禁是最后一道保险，**不要为了"先跑起来"注释掉校验**。
 
 ## 9. 已知缺口
 
-- 拟合精度：内置 18 条已于 2026-12-03 按 `training/` 管线用重解 seed 全量重训（离线 ΔE00 0.57–1.94，真实 ARW 物理域均值 16.78 → 5.06）；FL2/FL3/IN/SH 等原厂强交叉曲线款仍偏高，机内实拍复核与高饱和段修正待补。
+- 拟合精度：内置 18 条离线 ΔE00 0.57–1.94（真实 ARW 物理域均值 16.78 → 5.06）；FL2/FL3/IN/SH 等原厂强交叉曲线款仍偏高，高饱和段修正待补。
 - 机内 PP（Picture Profile）互斥尚未处理。
 - 离线前向模型对机内结果仍有系统性偏差，尚未定位。
-- `src/sd_import/` 尚未接入构建与启动链。
+- SD 包库（`B:/7CM/LUTS/*.bin` + 机身缓存 `/setting/a7c/packs/` 合并，临时收件箱 `/setting/a7c/import/`）已接线并通过离线单测；方案 A 与路径改名后的真机验收待做。
 - 面板 UI 的两项视觉延后项（雾化与残影样式）尚未排期。
 
 ## 10. 术语

@@ -22,6 +22,10 @@ BUNDLE_ENTRY_SIZE_V2 = 2204
 # 三态端点范围：base / base+Δ1 / base+Δ2 叠加机身修正后仍须落在 int16 内。
 # 前 4 项有符号（带 ±256 修正余量），后 4 项无符号（只能向下修正）。
 COEF24_ENDPOINTS = [(-32640, 32640)] * 4 + [(-32768, 32512)] * 4
+# 设备域参考向量（与 src/fl4_kmod/dyn_look.h 的 reference_t 一致，对 R_{+1} 不变）。
+REFERENCE_T = [-32, -32, -32, -32, 128, 128, 128, 128]
+# 设备域可写范围（与内核 stage 校验一致）：前 4 项有符号，后 4 项无符号。
+COEF_DEVICE_RANGE = [(-256, 255)] * 4 + [(0, 255)] * 4
 
 
 def _rot_dev(c):
@@ -76,6 +80,16 @@ def validate_recipe(obj: dict) -> dict:
                     raise ValueError(
                         f"coef24 endpoint {i + 1} ({label}={value}) overflows "
                         f"[{low}, {high}] with camera correction")
+        # 第二层：与内核 stage 校验对齐。条目存设备域 base = rot_dev(model base)，
+        # 设备重建 effective = base_dev + REFERENCE_T 必须落在设备域可写范围内，
+        # 否则整槽会被内核 -EINVAL 拒收，这里提前拦下。
+        device = _rot_dev(coef24[:8])
+        for i, (lo, hi) in enumerate(COEF_DEVICE_RANGE):
+            value = device[i] + REFERENCE_T[i]
+            if not lo <= value <= hi:
+                raise ValueError(
+                    f"coef24 device coef {i + 1} (effective={value}) out of "
+                    f"[{lo}, {hi}] after reference_t")
     else:
         coef = obj.get("coef")
         if not isinstance(coef, list) or len(coef) != 8 or not all(
@@ -173,7 +187,7 @@ def pack_recipe_entry(recipe: dict) -> bytes:
         # v2 把 offset 132 的 8 项 coef 清零保留，24 项另放在 entry 尾部。
         coef_b = struct.pack("<8h", *([0] * 8))
     else:
-        # A7C 运行期把 coef 两个半区各循环一位后应用（docs/14 §6.9 实测：
+        # A7C 运行期把 coef 两个半区各循环一位后应用（docs/30-色彩与训练/14 §6.9 实测：
         # 设备结果 coef[i] = bundle[(i-1)%4]，即 bundle 项 d_k 落到模型 m_{(k+1)%4}，
         # 半区独立）。.zvelook 里的 coef 是模型域语义，这里在「recipe → 设备条目」
         # 序列化边界做 R_{+1}（d[i] = c[(i+1)%4]），设备端才会复现模型域 c 的 look。
@@ -185,7 +199,7 @@ def pack_recipe_entry(recipe: dict) -> bytes:
     body = hdr + mat_b + coef_b + gam_b + grid_b
     if is_v2:
         # 24 项按 base/delta1/delta2 排列。R_{+1} 只作用于 base（与 v1 相同），
-        # Δ 组是机身域的增量，P2 标定后按原值写入（docs/19 R8）。
+        # Δ 组是机身域的增量，P2 标定后按原值写入（docs/30-色彩与训练/19 R8）。
         coef24 = r["coef24"]
         body += struct.pack("<24h", *_rot_dev(coef24[:8]) + list(coef24[8:]))
     crc = zlib.crc32(body) & 0xFFFFFFFF

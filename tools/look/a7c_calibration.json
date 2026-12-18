@@ -1,15 +1,13 @@
 {
-  "schema": "a7c-chroma-calibration/1",
-  "neutral": [0, 0, 0, 0, 128, 128, 128, 128],
-  "reference_t": [-64, -95, -82, -58, 96, 118, 134, 92],
-  "delta1": [12, -12, 20, 2, -5, 12, -7, 4],
-  "delta2": [-21, 37, -66, 41, -3, -13, 19, 3],
+  "schema": "a7c-chroma-calibration/2",
+  "reference_t": [-32, -32, -32, -32, 128, 128, 128, 128],
+  "delta1": [0, 0, 0, 0, 0, 0, 0, 0],
+  "delta2": [0, 0, 0, 0, 0, 0, 0, 0],
   "provenance": {
-    "device": "ILCE-7C 2.02, zvc_fl4.ko T8.3 probe (av-cam b3+0x36)",
-    "reference_state": "Creative Look Standard, PP off, AWB, ISO100, desk lamp; probe n=3775/3838 and re-check n=4518/4641 identical",
-    "delta1_state": "same scene, WB incandescent; probe n=4022/4085",
-    "delta2_state": "same scene, WB shade; probe n=4270/4333",
+    "reference_t_source": "上游 ZV-E10 tools/zve10_look_schema.py REFERENCE_T（R_{+1} 不变），与上游 look 包同一参考点",
+    "delta_policy": "与上游静态包一致：Δ1 = Δ2 = 0，包内不带跨光源增量；三组选择逻辑保留但恒定落到参考态",
+    "a7c_measured_native": "A7C 自身实测参考色度 [-64,-95,-82,-58,96,118,134,92]（2026-11，T8.3 探针），仅作记录，不再参与 coef24 计算",
     "units": "int16, device domain (post R_{+1})",
-    "convention": "coef24[:8] = model(C) - rot_model(reference_t - neutral); delta1/2 written verbatim"
+    "convention": "coef24[:8] = effective - reference_t；effective = coef24[:8] + reference_t"
   }
 }

@@ -58,7 +58,7 @@ VARIANTS = {
                old="a7c_retrained18_new_v3.bin",
                coef=["--coef-prior", "identity"], ev=True, sat=1.15),
     # v4 = 全部 18 槽的 cube 目标改到显示域（--cube-base edit）：
-    # 目标 = Edit Standard 渲染，与 LUT 的实际用法一致（docs/29）
+    # 目标 = Edit Standard 渲染，与 LUT 的实际用法一致（docs/30-色彩与训练/29）
     "v4": dict(out="final_v4", bundle="a7c_retrained18_new_v4.bin",
                old="a7c_retrained18_new_v3.bin",
                coef=["--coef-prior", "identity"], cube_base="edit"),
@@ -164,7 +164,7 @@ VARIANTS = {
                 layout="snap-v12", cube_base="auto", fixed_white=True,
                 dcp_base="raw", dcp_tone="color-only",
                 sat=1.0, grid_limits=63, int_search=True),
-    # v14 = v13 + 显式 nonlinear 网格模型（2026-12-15 设备饱和探针判定，docs/14 §6.13；
+    # v14 = v13 + 显式 nonlinear 网格模型（2026-12-15 设备饱和探针判定，docs/30-色彩与训练/14 §6.13；
     # grid405 默认也已切为 nonlinear，这里显式固化进清单与命令行以便复现/对比）。
     "v14": dict(out="final_v14", bundle="a7c_retrained18_snap_v14.bin",
                 old="a7c_retrained18_new_v3.bin",
@@ -190,9 +190,9 @@ VARIANTS = {
     # 白点按槽区分（anchor_slots=9..16）：9-16 用逐槽 ANCHORS（display 口径下固定
     # RAW_WHITE 比 Edit Standard 亮约 +0.3EV，ANCHORS 与 Edit 渲染亮度对齐，
     # tmp/cube_space_probe2.py）；1-8 与 17-18 复用 v14 manifest，必须保持
-    # RAW_WHITE=0.250015，否则从零重跑与已打包的 v16 不一致（docs/31 E6/F4）。
+    # RAW_WHITE=0.250015，否则从零重跑与已打包的 v16 不一致（docs/30-色彩与训练/31 E6/F4）。
     # src18-fuji 布局无 DCP 槽，不写 dcp_base/dcp_tone（旧写法残留是潜伏陷阱，
-    # docs/31 E4/F3）。1-8 与 17/18 沿用 v14 manifest，仅 9-16 重训。
+    # docs/30-色彩与训练/31 E4/F3）。1-8 与 17/18 沿用 v14 manifest，仅 9-16 重训。
     "v16": dict(out="final_v16", bundle="a7c_retrained18_src18_v16.bin",
                 old="a7c_retrained18_new_v3.bin",
                 coef=["--coef-prior", "identity", "--coef-shear", "192",
@@ -209,7 +209,7 @@ VARIANTS = {
 # 锚点用 RAW_WHITE 0.25 —— 这就是通过版 gr4_fix/out* 的口径（white 0.25、
 # exposure_normalized=True，rms 0.086/0.026；white=None 时 cube 看不到白点，
 # rms 恶化到 0.281、dE00 9.4）。
-# 锚点来源（docs/26 §4.1，docs/31 F7）：
+# 锚点来源（docs/30-色彩与训练/26 §4.1，docs/30-色彩与训练/31 F7）：
 #   1-8  历史口径（归档 24，曾按 train+dev pre ΔE00 选点），已冻结，仅用于旧路线复现；
 #   9-16 由 DSC09374 对齐 Edit Standard 平均亮度标定（tmp/cube_space_probe2.py）。
 #         F1 的 auto scene_map（seed 0）切分下 DSC09374 属于 train（train=[studio,
@@ -263,7 +263,7 @@ def arw_list() -> list[str]:
 
 
 def resolve_old(name: str) -> Path:
-    """旧基线包：先找原名，再找带 <MMDD>-<digest> 后缀的最新交付件（docs/25 §2.1）。"""
+    """旧基线包：先找原名，再找带 <MMDD>-<digest> 后缀的最新交付件（docs/30-色彩与训练/25 §2.1）。"""
     path = ROOT / "looks" / name
     if path.exists():
         return path

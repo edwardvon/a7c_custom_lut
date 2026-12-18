@@ -31,14 +31,14 @@ def fit_coef8(stage2: np.ndarray, target: np.ndarray, sample: int = 20000,
 
 
 def _de00(a8: np.ndarray, b8: np.ndarray) -> np.ndarray:
-    """ΔE00 on 8-bit display sRGB，与验收指标一致（docs/31 E9/F8）。"""
+    """ΔE00 on 8-bit display sRGB，与验收指标一致（docs/30-色彩与训练/31 E9/F8）。"""
     return M.delta_e00_from_lab(G.srgb_to_lab(a8), G.srgb_to_lab(b8))
 
 
 def _tune_score(grid: np.ndarray, pre: np.ndarray, target: np.ndarray,
                 tune: np.ndarray, grid_model: str) -> dict:
     # 统一用 ΔE00 选 lam / 选 regularized vs continuous_round；旧实现用 ΔE76 选、
-    # 验收用 ΔE00，两者可能给出不同排序（docs/31 E9/F8）。
+    # 验收用 ΔE00，两者可能给出不同排序（docs/30-色彩与训练/31 E9/F8）。
     a8 = G.to8(G.apply_grid(pre[tune], grid, grid_model))
     b8 = G.to8(target[tune])
     d00 = _de00(a8, b8)

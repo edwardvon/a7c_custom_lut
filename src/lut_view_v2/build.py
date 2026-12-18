@@ -1,14 +1,22 @@
-"""构建 A7C 微调面板 v2 blob。
+"""构建 A7C 微调面板 v2 薄壳 blob（shell-v2，延迟加载 preload）。
 
-与 v1 相同：blob 直接链接到运行期 VMA（无 ASLR），产物里的 movw/movt 与
-绝对字面量已是最终地址，安装器原样写入，不回放任何重定位。
+通用 VIEW 转发壳包含：
+  - `.hooks`（blob 偏移 0）：ViewCreativeStyle 五个入口 trampoline（Thumb）；
+  - `.loader`：lv_deferred.c 延迟加载器（A7C 上 im.elf 早于 /etc 挂载，
+    preload 不会映射进 im.elf；首次 hook 调用时自行 mmap 固定基址并拷贝）；
+  - `.lv_ctl`：加载器状态字；
+  - `.lv_data`：五个函数指针 cell，初值 0，运行期由 zvc_boot 写成
+    wrapper VA（deferred）或「preload 基址 + 符号偏移」（mapped，Thumb
+    保留 bit0）；
+  - `.stage_bind` / `.stage_state`：暂存 binding（32 B）/ 通用路由状态
+    ZvcUiRouteState（36 B），zvc_boot 写入，loader 搬入固定基址映射的 live 结构。
 
-v2 新增断言：
-  - LvState 大小 <= 2048 B（st_size），active 字位于 blob+8 且构建态为 0；
-  - armed 字位于 blob+0x554 且构建态为 0（M8.6 入口门控）；
-  - look_id 表位于 blob+0x558（19×4 B）且构建态全 0（C03，安装器写入）；
-  - blob <= 8632 B（page7 rbig hole 起点 0x9E6260，不可越过）；
-  - lv_patch_rows 落在 [g_lv+0x100, g_lv+0x2EE0)（M7 payload 的硬上界）。
+逻辑只保留通用路由转发与 36 B 路由状态（libzvc_preload.so）；LUT 面板业务
+状态归 LUTSEL.7CM。薄壳仍链接固定 VMA 0x16F0D0A8（无 ASLR），站点 patch
+仍指向固定 cave。
+
+preload 的段表/重定位/symbol 偏移来自 src/zvc_boot/build/preload_manifest.json
+（build_all.py 保证 preload 先于本脚本构建），生成 build/lv_loader_cfg.h。
 
 产物：
   build/lut_view_v2.bin
@@ -34,6 +42,12 @@ OUT = HERE / "build"
 ELF = OUT / "lut_view_v2.elf"
 BLOB = OUT / "lut_view_v2.bin"
 MANIFEST = OUT / "lut_view_v2_manifest.json"
+LOADER_CFG = OUT / "lv_loader_cfg.h"
+
+PRELOAD_DIR = ROOT / "src" / "zvc_boot" / "build"
+PRELOAD_MANIFEST = PRELOAD_DIR / "preload_manifest.json"
+PRELOAD_SO = PRELOAD_DIR / "libzvc_preload.so"
+DEVICE_PRELOAD_PATH = "/setting/zvc/libzvc_preload.so"
 
 # 现场实测（2026-11-28，本 boot）：viewUnified2 r-xp 基址 0x16529000，无 ASLR。
 VU2_BASE = 0x16529000
@@ -41,18 +55,17 @@ CAVE_OFF = 0x9E40A8          # 12000 B 连续零区起点（对真实 ELF 实测
 CAVE_SIZE = 12000
 BLOB_VA = VU2_BASE + CAVE_OFF
 
-STATE_LIMIT = 2048           # LvState 契约上限
-ROWS_LO = 0x100              # lv_patch_rows 允许区间（相对 g_lv）
-ROWS_HI = 0x2EE0             # M7 payload 写死的上界（11904）
-ARMED_OFF = 0x554            # LvState.armed（M8.6 入口门控，见 lv_state.h 断言）
-LOOK_IDS_OFF = 0x558         # LvState.look_id（C03，见 lv_state.h 断言）
-LOOK_IDS_COUNT = 19          # = NUM_SLOTS
+# 通用路由状态契约（preload zvc_ui_route_state；armed 固定在偏移 0）。
+STATE_SIZE = 36
+BINDING_SIZE = 32
+ARMED_OFF = 0
 BLOB_MAX = 8632              # 0x9E6260 - CAVE_OFF：page7 rbig hole 的起点，不可越过
+BLOB_MIN = 64
+
+# 延迟加载固定映射基址（im.elf 已实测空闲的 0x2fe00000..0x5ece7000 空洞内）。
+DEFERRED_BASE = 0x30000000
 
 # ViewCreativeStyle 入口站点（模块内偏移 / 原字节实测 / 重放后回跳偏移）。
-# 原字节由 tmp/m8v2/probe_elf.py 对真实固件逐字节读取：action/cursor 8 B 签名
-# 全镜像唯一；exit 10 B 出现 2 次、render 8 B 出现 10 次，故用 12 B 签名校验；
-# setvis 8 B 出现 82 次，用 14 B 签名。
 SITES = (
     {"name": "action", "va": 0x86F2E4, "orig": "b0b5044600af1629",
      "resume_off": 0x86F2EC, "sym": "lv_tramp_action"},
@@ -62,24 +75,42 @@ SITES = (
      "resume_off": 0x86C9F0, "sym": "lv_tramp_cursor"},
     {"name": "render", "va": 0x86CAD8, "orig": "2de9f04f85b000af8b469149",
      "resume_off": 0x86CAE0, "sym": "lv_tramp_render"},
-    # 行可见性原语 set_vis(view,row,on)：模块内唯一，调用点全部在 action 0 体内
-    # 0x86E126..0x86E392（原生先全隐藏、再按 mode 显示）。原字节 8 B 不唯一，
-    # 用 14 B 签名定位；重放前 8 B 后回 0x86E0D4（mov r5,r2）。
     {"name": "setvis", "va": 0x86E0CC, "orig": "b0b582b0044600af1546d0f85801",
      "resume_off": 0x86E0D4, "sym": "lv_tramp_setvis"},
 )
 
+CELL_SYMS = (
+    "lv_fn_on_action",
+    "lv_fn_on_exit",
+    "lv_fn_on_cursor",
+    "lv_fn_on_setvis",
+    "lv_fn_on_render",
+)
+
+WRAPPER_SYMS = (
+    "lv_wrap_on_action",
+    "lv_wrap_on_exit",
+    "lv_wrap_on_cursor",
+    "lv_wrap_on_setvis",
+    "lv_wrap_on_render",
+    "lv_wrap_page7_entries",
+)
+
+STAGE_SYMS = ("lv_ctl", "lv_stage_bind", "lv_stage_state")
+
+REQUIRED_SYMS = {"lv_shell_start", *CELL_SYMS, *(s["sym"] for s in SITES),
+                 *WRAPPER_SYMS, *STAGE_SYMS}
+
+SECTIONS = (".hooks", ".loader", ".lv_ctl", ".lv_data",
+            ".stage_bind", ".stage_state")
+
 
 def resume_va(s: dict) -> int:
-    """回跳地址 = 运行期 VA | 1（bx 用 bit0 选 Thumb；漏加基址会执行 ARM 态）。"""
+    """回跳地址 = 运行期 VA | 1（bx 用 bit0 选 Thumb）。"""
     return (VU2_BASE + s["resume_off"]) | 1
 
 
 FW = ROOT / "source" / "viewUnified2.so"
-
-REQUIRED_SYMS = ({"g_lv", "lv_on_action", "lv_on_exit", "lv_on_cursor",
-                  "lv_on_render", "lv_patch_rows", "lv_reload_bundle"}
-                 | {s["sym"] for s in SITES})
 
 
 def zig_path() -> Path:
@@ -103,20 +134,16 @@ def build_commands(zig: Path):
               "-Os", "-ffreestanding", "-fno-builtin", "-fno-pic",
               "-fno-stack-protector", "-fno-unwind-tables",
               "-fno-asynchronous-unwind-tables", "-nostdlib", "-c"]
-    cobj = OUT / "lut_view.o"
     sobj = OUT / "lut_view_hooks.o"
-    # 对照实验：ZVC_CFG_IO=0 构建剔除 UI 线程 /setting I/O 的同构 blob。
-    cfg_flags = []
-    if os.environ.get("ZVC_CFG_IO") is not None:
-        cfg_flags = [f"-DLV_CFG_IO={os.environ['ZVC_CFG_IO']}"]
+    dobj = OUT / "lv_deferred.o"
     resume_flags = [f"-DLV_RESUME_{s['name'].upper()}={resume_va(s):#x}"
                     for s in SITES]
     return [
-        common + cfg_flags + [str(HERE / "lut_view.c"), "-o", str(cobj)],
         common + resume_flags + [str(HERE / "lut_view_hooks.S"), "-o", str(sobj)],
+        common + ["-I", str(OUT), str(HERE / "lv_deferred.c"), "-o", str(dobj)],
         [str(zig), "ld.lld", "-m", "armelf_linux_eabi", "-static",
          "-T", str(HERE / "link.ld"), "-e", "lv_tramp_action",
-         "-o", str(ELF), str(cobj), str(sobj)],
+         "-o", str(ELF), str(sobj), str(dobj)],
         [str(zig), "objcopy", "-O", "binary", str(ELF), str(BLOB)],
     ]
 
@@ -139,7 +166,7 @@ def symbols_of(elf) -> dict[str, dict]:
             for s in symtab.iter_symbols() if s.name}
 
 
-def verify_elf(path: Path) -> tuple[dict[str, dict], bytes, int]:
+def verify_elf(path: Path):
     with path.open("rb") as fh:
         elf = ELFFile(fh)
         assert elf["e_type"] == "ET_EXEC"
@@ -150,30 +177,174 @@ def verify_elf(path: Path) -> tuple[dict[str, dict], bytes, int]:
                if s["sh_type"] in ("SHT_REL", "SHT_RELA")]
         assert not rel, f"unexpected relocation sections: {rel}"
         syms = symbols_of(elf)
-        lv = next(s for s in elf.iter_sections() if s.name == ".lv_data")
-        # 代码区起点 = .lv_data 结束（g_lv 只有 752 B，但 g_child_orig 等快照也在
-        # .lv_data 里，运行期会被 patch_names 改写，不能当代码校验）。
-        data_size = lv["sh_addr"] - BLOB_VA + lv["sh_size"]
-        assert 0 < data_size <= STATE_LIMIT, f".lv_data {data_size} B exceeds contract"
-        assert lv["sh_addr"] == BLOB_VA, ".lv_data must start at blob offset 0"
+        alloc = [s for s in elf.iter_sections()
+                 if (s["sh_flags"] & 0x2) and s["sh_size"] > 0]
+        assert {s.name for s in alloc} == set(SECTIONS), \
+            f"unexpected allocated sections: {sorted(s.name for s in alloc)}"
+        sec = {s.name: s for s in alloc}
+        hooks = sec[".hooks"]
+        loader = sec[".loader"]
+        ctl = sec[".lv_ctl"]
+        cells = sec[".lv_data"]
+        stage_bind = sec[".stage_bind"]
+        stage_state = sec[".stage_state"]
+
+        # 布局必须紧密连续（仅允许 4 字节对齐间隙）。
+        ordered = [hooks, loader, ctl, cells, stage_bind, stage_state]
+        assert hooks["sh_addr"] == BLOB_VA, ".hooks must start at blob offset 0"
+        for prev, nxt in zip(ordered, ordered[1:]):
+            want = (prev["sh_addr"] + prev["sh_size"] + 3) & ~3
+            assert nxt["sh_addr"] == want, \
+                f"gap before {nxt.name}: {nxt['sh_addr']:#x} != {want:#x}"
+        end = (stage_state["sh_addr"] + stage_state["sh_size"] + 3) & ~3
+        assert end <= BLOB_VA + BLOB_MAX, "shell exceeds cave rbig limit"
+        assert loader["sh_size"] > 0, "empty .loader section"
+        assert ctl["sh_size"] == 4, f".lv_ctl size {ctl['sh_size']} != 4"
+        assert stage_bind["sh_size"] == BINDING_SIZE, \
+            f".stage_bind size {stage_bind['sh_size']} != {BINDING_SIZE}"
+        assert stage_state["sh_size"] == STATE_SIZE, \
+            f".stage_state size {stage_state['sh_size']} != {STATE_SIZE}"
+
         for name in REQUIRED_SYMS:
             assert name in syms, f"missing symbol {name}"
-        assert syms["g_lv"]["value"] == BLOB_VA, hex(syms["g_lv"]["value"])
-        assert syms["g_lv"]["size"] <= STATE_LIMIT, \
-            f"LvState {syms['g_lv']['size']} B exceeds {STATE_LIMIT} B contract"
-        assert syms["g_lv"]["size"] == LOOK_IDS_OFF + LOOK_IDS_COUNT * 4, \
-            (f"LvState {syms['g_lv']['size']} B != look_id_off+count*4 "
-             f"({LOOK_IDS_OFF + LOOK_IDS_COUNT * 4})")
-        funcs = {"lv_on_action", "lv_on_exit", "lv_on_cursor", "lv_on_render",
-                 "lv_patch_rows", *(s["sym"] for s in SITES)}
-        for name in funcs:
+        assert syms["lv_shell_start"]["value"] == BLOB_VA, "shell start not at offset 0"
+        assert syms["lv_ctl"]["value"] == ctl["sh_addr"], "lv_ctl outside .lv_ctl"
+        assert syms["lv_stage_bind"]["value"] == stage_bind["sh_addr"], \
+            "lv_stage_bind outside .stage_bind"
+        assert syms["lv_stage_state"]["value"] == stage_state["sh_addr"], \
+            "lv_stage_state outside .stage_state"
+
+        cell_va = {}
+        for name in CELL_SYMS:
             v = syms[name]["value"]
-            assert BLOB_VA < v < BLOB_VA + CAVE_SIZE, f"{name} outside blob: {v:#x}"
-        pr = syms["lv_patch_rows"]["value"]
-        assert BLOB_VA + ROWS_LO <= pr < BLOB_VA + ROWS_HI, \
-            f"lv_patch_rows at {pr:#x} outside [{BLOB_VA + ROWS_LO:#x},{BLOB_VA + ROWS_HI:#x})"
+            assert cells["sh_addr"] <= v < cells["sh_addr"] + cells["sh_size"], \
+                f"{name} cell outside .lv_data: {v:#x}"
+            assert v % 4 == 0, f"{name} cell not word aligned: {v:#x}"
+            assert syms[name]["size"] in (0, 4), f"{name} cell has code/data size"
+            cell_va[name] = v
+        assert len(set(cell_va.values())) == len(CELL_SYMS), "duplicate cell addresses"
+
+        for s in SITES:
+            v = syms[s["sym"]]["value"]
+            assert hooks["sh_addr"] <= (v & ~1) < hooks["sh_addr"] + hooks["sh_size"], \
+                f"{s['sym']} outside .hooks: {v:#x}"
+        wrap_va = {}
+        for name in WRAPPER_SYMS:
+            v = syms[name]["value"]
+            assert v & 1, f"{name} lost Thumb bit"
+            assert loader["sh_addr"] <= (v & ~1) < loader["sh_addr"] + loader["sh_size"], \
+                f"{name} outside .loader: {v:#x}"
+            wrap_va[name] = v
+
+        code_len = cells["sh_addr"] - BLOB_VA
+        stage = {
+            "ctl_va": ctl["sh_addr"],
+            "bind_va": stage_bind["sh_addr"],
+            "bind_off": stage_bind["sh_addr"] - BLOB_VA,
+            "state_va": stage_state["sh_addr"],
+            "state_off": stage_state["sh_addr"] - BLOB_VA,
+            "loader_va": loader["sh_addr"],
+            "loader_len": loader["sh_size"],
+        }
     blob = BLOB.read_bytes()
-    return syms, blob, data_size
+    return syms, blob, code_len, cell_va, wrap_va, stage
+
+
+def load_preload():
+    """读取并校验 preload manifest，生成 lv_loader_cfg.h。"""
+    assert PRELOAD_MANIFEST.exists(), \
+        "missing build/preload_manifest.json: run src/zvc_boot/build_preload.py first"
+    man = json.loads(PRELOAD_MANIFEST.read_text(encoding="utf-8"))
+    so = PRELOAD_SO.read_bytes()
+    assert len(so) == man["bytes"], "preload size != manifest"
+    assert hashlib.sha256(so).hexdigest() == man["sha256"], "preload sha256"
+    assert hashlib.md5(so).hexdigest() == man["md5"], "preload md5"
+    assert man["state_size"] == STATE_SIZE, "preload route state size != shell contract"
+    assert man["binding_size"] == BINDING_SIZE, "preload binding size != shell contract"
+
+    elf = man["elf"]
+    span = int(elf["span"], 16)
+    assert span % 0x1000 == 0 and 0 < span <= 0x100000, f"preload span {span:#x}"
+    segs = [{
+        "foff": int(s["offset"], 16),
+        "vaddr": int(s["vaddr"], 16),
+        "filesz": int(s["filesz"], 16),
+    } for s in elf["segments"]]
+    assert 1 <= len(segs) <= 8, f"unexpected preload segment count {len(segs)}"
+    for s in segs:
+        assert s["filesz"] > 0, "empty PT_LOAD file image"
+        assert s["vaddr"] % 4 == 0, "PT_LOAD vaddr not word aligned"
+        assert s["vaddr"] + s["filesz"] <= span, "PT_LOAD outside deferred span"
+    relocs = [int(x, 16) for x in elf["reloc_offsets"]]
+    assert 1 <= len(relocs) <= 256, f"unexpected reloc count {len(relocs)}"
+    for off in relocs:
+        assert off % 4 == 0 and off + 4 <= span, f"bad reloc offset {off:#x}"
+    assert set(elf["relocation_types"]) <= {23}, "non-RELATIVE preload relocation"
+
+    fn_syms = ("lv_on_action", "lv_on_exit", "lv_on_cursor", "lv_on_setvis",
+               "lv_on_render", "zvc_ui_page7_entries")
+    need = ("zvc_ui_route_state", "zvc_ui_binding", *fn_syms)
+    syms = {k: int(v, 16) for k, v in man["symbols"].items()}
+    for n in need:
+        assert n in syms, f"preload manifest missing symbol {n}"
+    for n in fn_syms:
+        assert syms[n] & 1, f"{n} lost Thumb bit in preload manifest"
+    lv_off = syms["zvc_ui_route_state"]
+    bind_off = syms["zvc_ui_binding"]
+    assert lv_off % 4 == 0 and lv_off + STATE_SIZE <= span, "route state outside preload span"
+    assert bind_off % 4 == 0 and bind_off + BINDING_SIZE <= span, \
+        "zvc_ui_binding outside preload span"
+    assert DEFERRED_BASE % 0x1000 == 0, "deferred base not page aligned"
+
+    lines = [
+        "/* Generated by src/lut_view_v2/build.py from preload_manifest.json; do not edit. */\n",
+        "#pragma once\n\n",
+        f'#define LV_PRELOAD_PATH "{DEVICE_PRELOAD_PATH}"\n',
+        f"#define LV_DEF_BASE 0x{DEFERRED_BASE:08x}u\n",
+        f"#define LV_DEF_SPAN 0x{span:x}u\n",
+        f"#define LV_LIVE_ROUTE_OFF 0x{lv_off:x}u\n",
+        f"#define LV_LIVE_BIND_OFF 0x{bind_off:x}u\n",
+        f"#define LV_ROUTE_SIZE {STATE_SIZE}u\n",
+        f"#define LV_BIND_SIZE {BINDING_SIZE}u\n",
+        f"#define LV_ARMED_OFF 0x{ARMED_OFF:x}u\n",
+        f"#define LV_FN_ON_ACTION 0x{syms['lv_on_action']:x}u\n",
+        f"#define LV_FN_ON_EXIT 0x{syms['lv_on_exit']:x}u\n",
+        f"#define LV_FN_ON_CURSOR 0x{syms['lv_on_cursor']:x}u\n",
+        f"#define LV_FN_ON_SETVIS 0x{syms['lv_on_setvis']:x}u\n",
+        f"#define LV_FN_ON_RENDER 0x{syms['lv_on_render']:x}u\n",
+        f"#define LV_FN_PAGE7_ENTRIES 0x{syms['zvc_ui_page7_entries']:x}u\n",
+        f"#define LV_LOAD_SEG_COUNT {len(segs)}u\n",
+        f"#define LV_RELOC_COUNT {len(relocs)}u\n\n",
+        "typedef struct { unsigned int foff; unsigned int vaddr; "
+        "unsigned int filesz; } LvLoadSeg;\n\n",
+        f"static const LvLoadSeg lv_load_segs[LV_LOAD_SEG_COUNT] = {{\n",
+    ]
+    lines.append(",\n".join(
+        f"    {{ 0x{s['foff']:x}u, 0x{s['vaddr']:x}u, 0x{s['filesz']:x}u }}"
+        for s in segs) + "\n};\n\n")
+    lines.append("static const unsigned int lv_reloc_offs[LV_RELOC_COUNT] = {\n    ")
+    lines.append(", ".join(f"0x{o:x}u" for o in relocs) + "\n};\n")
+    LOADER_CFG.write_text("".join(lines), encoding="utf-8")
+
+    embed = {
+        "file": man["file"],
+        "bytes": man["bytes"],
+        "md5": man["md5"],
+        "sha256": man["sha256"],
+        "span": elf["span"],
+        "segments": elf["segments"],
+        "reloc_offsets": elf["reloc_offsets"],
+        "state_size": man["state_size"],
+        "binding_size": man["binding_size"],
+        "symbols": {k: man["symbols"][k] for k in need},
+    }
+    loader = {
+        "base": hex(DEFERRED_BASE),
+        "span": hex(span),
+        "segment_count": len(segs),
+        "reloc_count": len(relocs),
+    }
+    return embed, loader
 
 
 def main() -> int:
@@ -181,30 +352,32 @@ def main() -> int:
     image = FW.read_bytes()
     verify_site(image)
 
+    pre_embed, loader_info = load_preload()
+
     zig = zig_path()
     for cmd in build_commands(zig):
         subprocess.run(cmd, check=True)
 
-    syms, blob, data_size = verify_elf(ELF)
-    assert 300 <= len(blob) <= BLOB_MAX, f"blob size {len(blob)} out of 300..{BLOB_MAX}"
-    assert blob[:4] == LUT_MAGIC_BYTES, "LvState magic missing at offset 0"
-    # active 位于 blob+8，且构建态必须为 0（由安装器/菜单 payload 单独置 1）。
-    assert blob[8:12] == b"\x00\x00\x00\x00", "g_lv.active must build as 0 at blob+8"
-    # armed 同理：构建态必须是 0，只在确认自定义「微调量」后由菜单 payload 置 1。
-    assert blob[ARMED_OFF:ARMED_OFF + 4] == b"\x00\x00\x00\x00", \
-        "g_lv.armed must build as 0"
-    # look_id 构建态必须全 0（由安装器从 bundle 写入；槽 0 = 关闭恒 0）。
-    ids_end = LOOK_IDS_OFF + LOOK_IDS_COUNT * 4
-    assert blob[LOOK_IDS_OFF:ids_end] == bytes(LOOK_IDS_COUNT * 4), \
-        "g_lv.look_id must build as all-zero"
-    # 每条回跳字面量必须是「运行期 VA | 1」；模块内偏移出现即说明又漏加基址。
+    syms, blob, code_len, cell_va, wrap_va, stage = verify_elf(ELF)
+    assert BLOB_MIN <= len(blob) <= BLOB_MAX, \
+        f"shell blob size {len(blob)} out of {BLOB_MIN}..{BLOB_MAX}"
+    # 五个 cell 构建态必须为 0（zvc_boot 运行期写 wrapper/preload 地址）。
+    for name, va in cell_va.items():
+        off = va - BLOB_VA
+        assert blob[off:off + 4] == b"\x00\x00\x00\x00", f"{name} cell must build as 0"
+    # 加载状态与暂存区构建态必须全零。
+    for name, off, n in (("lv_ctl", stage["ctl_va"] - BLOB_VA, 4),
+                         ("lv_stage_bind", stage["bind_off"], BINDING_SIZE),
+                         ("lv_stage_state", stage["state_off"], STATE_SIZE)):
+        assert blob[off:off + n] == bytes(n), f"{name} must build as zero"
+    # 每条回跳字面量必须是「运行期 VA | 1」。
     for s in SITES:
         rt = resume_va(s)
         assert rt & 1, f"{s['name']} resume literal lost thumb bit"
         assert blob.count(rt.to_bytes(4, "little")) == 1, \
             f"{s['name']} trampoline resume literal missing or duplicated"
         assert blob.count(s["resume_off"].to_bytes(4, "little")) == 0, \
-            f"{s['name']} module-relative resume offset leaked (would jump to 0x00..)"
+            f"{s['name']} module-relative resume offset leaked"
 
     sites_out = []
     for s in SITES:
@@ -222,6 +395,7 @@ def main() -> int:
         })
 
     manifest = {
+        "layout": "shell-v2",
         "vu2_base": hex(VU2_BASE),
         "cave_off": hex(CAVE_OFF),
         "blob_va": hex(BLOB_VA),
@@ -229,40 +403,37 @@ def main() -> int:
         "blob_md5": hashlib.md5(blob).hexdigest(),
         "sites": sites_out,
         "symbols": {k: hex(syms[k]["value"]) for k in sorted(syms) if k in REQUIRED_SYMS},
-        "state_size": syms["g_lv"]["size"],
-        # .lv_data 总长度：安装器用它在「状态区已按运行期改写」时校验其后代码区。
-        "data_size": data_size,
-        "active_word_va": hex(BLOB_VA + 8),
-        # M8.6 入口门控：菜单 payload 按此偏移写 LvState.armed（见 lv_state.h 断言）。
+        "wrapper_vas": {k: hex(v) for k, v in sorted(wrap_va.items())},
+        "cell_vas": {k: hex(v) for k, v in sorted(cell_va.items())},
+        "code_len": code_len,
+        "cells_off": hex(code_len),
+        "ctl_va": hex(stage["ctl_va"]),
+        "stage_bind_va": hex(stage["bind_va"]),
+        "stage_bind_off": hex(stage["bind_off"]),
+        "stage_bind_size": BINDING_SIZE,
+        "stage_state_va": hex(stage["state_va"]),
+        "stage_state_off": hex(stage["state_off"]),
+        "stage_state_size": STATE_SIZE,
+        "loader_va": hex(stage["loader_va"]),
+        "loader_len": stage["loader_len"],
+        "loader": loader_info,
+        "preload": pre_embed,
+        # 通用路由状态契约（preload zvc_ui_route_state；armed 固定在偏移 0）。
+        "state_size": STATE_SIZE,
+        "preload_route_symbol": "zvc_ui_route_state",
         "armed_off": ARMED_OFF,
-        # 安装器按已加载 look 数写 num_slots（LvState +0x18，见 lv_state.h 断言）。
-        "num_slots_off": 0x18,
-        "num_slots_default": 19,
-        # 阶段 4：测试期由安装器写预览槽/焦点/值（LvState 偏移见 lv_state.h 断言）。
-        "preview_sel_off": 0x14,
-        "focus_row_off": 0x1C,
-        "adjust_off": 0x20,
-        "adjust_stride": 6,
-        "sharpness_off": 0x104,
-        # 槽名表：安装器 --names 写入（LvState 偏移见 lv_state.h 断言）。
-        "names_off": 0x2F4,
-        "names_stride": 32,
-        "names_count": 19,
-        # 稳定 look id（C03）：安装器从 --names-from bundle 的 id 字段写（见 lv_state.h 断言）。
-        "ids_off": LOOK_IDS_OFF,
-        "ids_stride": 4,
-        "ids_count": LOOK_IDS_COUNT,
     }
     MANIFEST.write_text(
         json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    for key in ("blob_va", "blob_len", "blob_md5", "state_size"):
+    for key in ("layout", "blob_va", "blob_len", "blob_md5", "code_len"):
         print(f"{key}: {manifest[key]}")
+    print(f"loader: base={loader_info['base']} span={loader_info['span']} "
+          f"stage_bind=+{manifest['stage_bind_off']} "
+          f"stage_state=+{manifest['stage_state_off']}")
     for s in sites_out:
         print(f"site {s['name']}: {s['va']} orig={s['original']} patch={s['patch']}")
     return 0
 
-
-LUT_MAGIC_BYTES = (0x4C555432).to_bytes(4, "little")
 
 if __name__ == "__main__":
     sys.exit(main())

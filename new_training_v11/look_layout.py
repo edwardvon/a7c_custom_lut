@@ -46,7 +46,7 @@ LAYOUT = [
 
 # DCP 路线：Sony ILCE-7CM2 的既有风格 DCP（Fuji MTriton 8 款）。
 # 动机：DCP 自带相机适配矩阵与色调曲线，不必猜 cube 的输入编码域——cube 挂在
-# Edit 显示渲染上会被"二次上色"，彩度整体放大 ~1.9×（见 docs/29 §4）。
+# Edit 显示渲染上会被"二次上色"，彩度整体放大 ~1.9×（见 docs/30-色彩与训练/29 §4）。
 # ZV-E10 的 FL/IN/SH 三款 DCP 未采用：机型 CFA 不同，raw+color-only 实测
 # 偏暗偏灰（Y 0.396 / C 0.075，见 tmp/zv_vs_a7c/dcp_probe.py）。
 DCP_ROOT = WORKSPACE / "tools" / "luts" / "a7c2-dcp-profiles"
@@ -124,7 +124,7 @@ SLOT_DOMAIN = {
 # src18-fuji（v15/v16）：9-16 的 abpy 富士 cube 吃 display sRGB 编码，但基座是
 # scene-linear + 逐槽白点锚点（--cube-base linear --cube-input display，
 # 即 srgb_encode(clip(camera-linear/white)) 直接喂 cube），不是 Edit 渲染
-# （docs/31 E8/F6）。若不覆盖，auto 会按 SLOT_DOMAIN="display" 误选 edit，
+# （docs/30-色彩与训练/31 E8/F6）。若不覆盖，auto 会按 SLOT_DOMAIN="display" 误选 edit，
 # 等于在目标上再叠一次相机 Standard 曲线，且与 v16 交付口径不一致。
 LAYOUT_CUBE_BASE = {
     "src18-fuji": {slot: "linear" for slot in range(1, 19)},
@@ -206,7 +206,7 @@ LAYOUTS = {"cube": LAYOUT, "dcp": LAYOUT_DCP, "adobe": LAYOUT_ADOBE,
            "adobe-gr4": LAYOUT_ADOBE_GR4, "cube-gr4": LAYOUT_CUBE_GR4,
            "snap-v12": LAYOUT_SNAP, "src18-fuji": LAYOUT_SRC18}
 
-# 2026-12-15 v17：富士 8 槽换用新筛选的源（docs/31 §8.5）——
+# 2026-12-15 v17：富士 8 槽换用新筛选的源（docs/30-色彩与训练/31 §8.5）——
 #   9  CC   lichtzeichner A7C Adobe Standard classic_chrome DCP（Edit 渲染 + color-only look）
 #   10 NC   Seim Effects Classic Neg cube（Edit 渲染 + display 域 cube）
 #   11 NN   MTriton DCP（Edit 渲染 + color-only look；新源无 NN）

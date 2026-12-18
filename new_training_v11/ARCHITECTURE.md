@@ -80,7 +80,7 @@
 
 **曝光锚点**：`--white-point none|auto|<float>` 在 target 构建时把输入显式除以该白点
 （`none` 为旧口径，不加锚点；DCP 路径不受影响）。设备域定值用 **0.250015**（new_v1 起），
-v8 旧包训练域是 0.513957，比值 2.055705×；换算推导与实机数据见 `docs/14` §6.11。
+v8 旧包训练域是 0.513957，比值 2.055705×；换算推导与实机数据见 `docs/30-色彩与训练/14` §6.11。
 不同 white point 训出的包不能直接横向比较，重训/打包前先确认域一致。
 
 `full` 语义已修正：新基座没有前置 tone，ProfileToneCurve 只在 DCP 渲染里作用一次。
@@ -197,12 +197,12 @@ coef8 在 `pipeline.fit.fit_coef8` 内已裁剪到容器范围 `[-256,255]/[0,25
   matrix(9)+shear(4)+gains(4)+gamma(18 knots)（网格冻结），每轮后重拟网格再整数搜索。
   `--polish-rounds/--polish-samples` 控制；`--synthetic/--synthetic-weight` 用 Sobol
   + 9³ 晶格补全色域。fuji-nc 真实帧由 1.37 降到 0.71（无合成）；全色域合成残差 3.1
-  （旧管线 0.55 仅作方向参考），见 `docs/13` new1 章节。
+  （旧管线 0.55 仅作方向参考），见 `docs/30-色彩与训练/13` new1 章节。
 - **G 18 槽重训与打包**（已完成）
   `B_fit/fit_18.py` 按 `look_layout.py` 槽表逐槽驱动 `fit_target`，支持 `--slots/--resume`，凑满
   18 条自动打包（`--pack` 只是透传给 `fit_target` 的风格包 JSON 路径）；
   产物为 `new_v1`（线性网格）。`new_v2` 不是全量重训：它是 v8 配方 stage1 矩阵 ×2.055705 的
-  设备域换算（`docs/14` §6.11）；其中第 17/18 槽（GR）因目标语义不同，已用
+  设备域换算（`docs/30-色彩与训练/14` §6.11）；其中第 17/18 槽（GR）因目标语义不同，已用
   `B_fit/fit_18.py --slots 17,18 --white-point 0.250015` 单独重训并拼回。
 - **H 后续**：网格 ΔE00 精修、场景帧补充、new_v2 默认决策等见 `TODO.md`。
 

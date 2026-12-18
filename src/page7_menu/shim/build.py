@@ -85,7 +85,7 @@ ACT_RESUME_HEAD = bytes.fromhex("98b5002300af")  # push {r3,r4,r7,lr}; movs r3,#
 ACT_CONTEXT = bytes.fromhex("f1f746b8204607f10c07bd46")  # 12 B, unique
 
 # T4 setText hook lives in libObj.so, not viewUnified2.so, so the shipped VIEW
-# image cannot gate these bytes here; deploy_page7.py re-reads the live window
+# image cannot gate these bytes here; zvc_boot re-reads the live window
 # and refuses to patch unless it is exactly SETTEXT_ORIG.  Values mirror
 # tmp/settext_probe and the live 2.02 image (verified 2026-12-05).
 SETTEXT_ENTRY_VA = 0x064F03A4
@@ -135,16 +135,17 @@ PLACEMENT = {
            "page7_node_cur_child", "page7_node_cur_idx",
            "page7_node_int_prop", "page7_node_ret0", "page7_node_ret1"),
     "rb": ("page7_on_row_draw", "p7_open", "p7_tag", "p7_hexv", "p7_raw",
-           "p7_nl", "p7_trace", "p7_uptime", "page7_fatal",
+           "p7_nl", "p7_uptime", "page7_fatal",
            "page7_node_is_disabled",
            "p7_fix_slot"),
     "rc": ("page7_node_child", "page7_node_child_count",
            "page7_node_resid_prop", "page7_node_child_prop",
            "page7_int_prop_lr",
            "page7_settext_override", "p7_open_panel",
-           "p7_words", "p7_reload_text", "p7_mlog"),
+           "p7_claim_reopen_tab7",
+           "p7_words"),
     "rbig": ("page7_hook", "page7_before_set_root", "page7_root_cur_child",
-             "page7_bind_vtable", "page7_on_activate"),
+             "page7_cur_child", "page7_bind_vtable", "page7_on_activate"),
 }
 
 # rd 所在的 4 KiB 页：所有跳板在碰全局前 mprotect 这一页（shim_hook.S 的
@@ -157,6 +158,7 @@ RECT_BYTES = bytes.fromhex("150200005b004200")
 RECT_LEN = len(RECT_BYTES)
 
 VTABLE_SLOTS = (4, 9, 10, 12, 23, 25, 32, 34, 35, 40)
+EXPECTED_PAGE7_ROWS = 3   # Phase 0 容量上限：4 行会溢出 rd 洞
 
 
 def zig_path():
@@ -565,6 +567,10 @@ def source_vtable_check():
     for slot in VTABLE_SLOTS:
         assert f"g_vtable[{slot}]" in src, f"vtable slot {slot} missing in shim.c"
     assert "g_vtable[i] = PAGE7_FN(page7_node_ret0)" in src, "default ret0 bind missing"
+    rows = re.search(r"^\s*#define\s+PAGE7_ROWS\s+(\d+)\s*$", src, flags=re.M)
+    assert rows and int(rows.group(1)) == EXPECTED_PAGE7_ROWS, (
+        f"PAGE7_ROWS must stay {EXPECTED_PAGE7_ROWS} (rd capacity limit)")
+    assert "P7_RESID_ROW2" in src, "third row needs a dedicated resid"
     for kind in ("vtable", "children", "child_count", "parent", "layer_depth",
                  "selected_idx", "s1c", "s20", "s24"):
         assert f"g_tab.{kind}" in src, f"g_tab.{kind} not initialised"
@@ -820,6 +826,7 @@ def main():
 
     manifest = {
         "toolchain": kind,
+        "page7_rows": EXPECTED_PAGE7_ROWS,
         "base_va": BASE_VA,
         "site": {
             "gate_va": site["gate_va"], "gate_hex": site["gate_hex"],
@@ -908,7 +915,7 @@ def main():
             "every alloc section lands in its declared hole without overflow",
             "rd (.data/.bss) fits one 4 KiB page, the only mprotect target",
             "read-only text and prop tables live in the rc hole (.rcdata)",
-            "pseudo page carries two rows (LUT选择 / LUT刷新), two options each",
+            "pseudo page rows come from core page7 entries (1..2 rows, two options each)",
             "ET_EXEC/EM_ARM/EABI5, no PT_INTERP/dynamic/GOT/PLT",
             "no unresolved relocation sections, no undefined symbols",
             "replay bytes match the stock window, one occurrence in the shim",

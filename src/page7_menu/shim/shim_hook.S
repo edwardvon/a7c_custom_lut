@@ -174,7 +174,7 @@ page7_hook_row_draw:
 
 /* T4 setText trampoline, hooked at GEN_Label::setText entry 0x064f03a4 (8 B).
  *
- * Mirrors the validated settext_probe stub (docs/12 §4.4): when the incoming
+ * Mirrors the validated settext_probe stub (docs/archive/85-UI菜单方案旧稿/12 §4.4): when the incoming
  * label is row 0 of the pseudo page and the pseudo page is selected, replace
  * the resid in r1 with our fixed string and tail-call GEN_Label::setTextDirect,
  * which returns straight to the stock caller at the same call depth (no extra
@@ -230,11 +230,11 @@ page7_hook_settext:
 page7_hook_cc_store:
     push {r0, r1, r2, r3, r4, r7, lr}
     sub  sp, sp, #4        /* keep the C call 8 B aligned */
-    /* 与 set_root/row_draw/enter 同一个坑（docs/13 §10）：rd 页在解锁前是 r-x，
-       而 page7_cc_skip 入口就无条件写 g_ylog2_left。少了这一步，第一次按键
-       （包括 MENU）就会在第一次全局写时 fault，im.elf 在 set_root 打开日志
-       之前就死掉，机身直接重启且没有痕迹。此处 r7 还是原调用帧指针，解锁后
-       从栈上取回。 */
+    /* 与 set_root/row_draw/enter 同一个坑（docs/archive/85-UI菜单方案旧稿/13 §10）：rd 页在解锁前是 r-x，
+       而 page7_cc_skip 会读写 rd 全局（诊断开启时还会写 g_ylog_left）。少了这一步，
+       第一次按键（包括 MENU）就会在第一次全局写时 fault，im.elf 在 set_root
+       打开日志之前就死掉，机身直接重启且没有痕迹。此处 r7 还是原调用帧指针，
+       解锁后从栈上取回。 */
     p7_unlock_rw
     cmp  r0, #0
     blt  10f               /* mprotect failed: never touch globals */

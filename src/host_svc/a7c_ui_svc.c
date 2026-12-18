@@ -1,0 +1,1720 @@
+/* 通用服务注册表实现（Host ABI v7，docs/40-UI与菜单/41 §11）。
+ *
+ * 服务：FS(只读沙箱)、TIME、LOG、IPC(通用外部 daemon 通道，非阻塞)。
+ * 全部为定长 POD + 只读函数表；不阻塞、不睡眠、不起线程。 */
+#include "a7c_ui_svc.h"
+#if defined(__arm__)
+#include "a7c_ui_wifi.h"
+#include "../sd_import/zvc_fsys.h"
+#endif
+
+/* ---------------- 小工具（无 libc） ---------------- */
+static void svc_zero(void *p, uint32_t n)
+{
+    uint8_t *d = (uint8_t *)p;
+    for (uint32_t i = 0; i < n; i++)
+        d[i] = 0;
+}
+
+static uint32_t svc_len(const char *s)
+{
+    uint32_t n = 0;
+    if (!s)
+        return 0u;
+    while (s[n])
+        n++;
+    return n;
+}
+
+static void svc_copy_n(char *dst, uint32_t cap, const char *src, uint32_t n)
+{
+    uint32_t o = 0;
+    if (!dst || !cap)
+        return;
+    if (src) {
+        for (uint32_t i = 0; i < n && o + 1u < cap; i++)
+            dst[o++] = src[i];
+    }
+    dst[o] = 0;
+}
+
+/* ---------------- FS 路径沙箱 ---------------- */
+static int fs_path_ok(const char *path)
+{
+    static const char root[] = "/tmp/wifi_shell";
+    uint32_t rl = (uint32_t)(sizeof(root) - 1u);
+    if (!path)
+        return 0;
+    uint32_t n = 0;
+    while (path[n]) {
+        unsigned char c = (unsigned char)path[n];
+        if (c < 0x20u || c == 0x7fu)
+            return 0;
+        n++;
+        if (n >= 160u)
+            return 0;
+    }
+    if (n == 0u || path[0] != '/')
+        return 0;
+    /* 段检查：拒绝 //、尾 /、"."、".." */
+    uint32_t i = 0;
+    while (i < n) {
+        if (path[i] != '/')
+            return 0;
+        i++;
+        uint32_t s = i;
+        while (i < n && path[i] != '/')
+            i++;
+        uint32_t sl = i - s;
+        if (sl == 0u)
+            return 0;
+        if (sl == 1u && path[s] == '.')
+            return 0;
+        if (sl == 2u && path[s] == '.' && path[s + 1u] == '.')
+            return 0;
+    }
+    if (n < rl)
+        return 0;
+    for (uint32_t k = 0; k < rl; k++)
+        if (path[k] != root[k])
+            return 0;
+    if (n > rl && path[rl] != '/')
+        return 0;
+    return 1;
+}
+
+static int32_t os_fs_stat(const char *path, A7cUiFsStat *out);
+static int32_t os_fs_list(const char *path, A7cUiFsEnt *out, uint32_t cap,
+                          uint32_t *count);
+static int32_t os_fs_read(const char *path, uint32_t off, void *buf,
+                          uint32_t cap, uint32_t *out_len);
+static uint32_t os_uptime_ms(void);
+static uint32_t os_wall_s(void);
+static void os_log_write(uint32_t level, const char *msg);
+static int32_t os_ipc_send(uint32_t chan, const void *req, uint32_t len);
+static int32_t os_ipc_poll(uint32_t chan, void *reply, uint32_t cap,
+                           uint32_t *out_len);
+static int32_t os_ipc_status(uint32_t chan, uint32_t *flags, uint32_t *seq);
+static int32_t os_fs2_write(const char *path, const void *buf, uint32_t len);
+static int32_t os_fs2_remove(const char *path);
+static int32_t os_fs2_replace(const char *path, const char *tmp,
+                              const void *buf, uint32_t len);
+static int32_t os_fs2_mkdir(const char *path);
+static int32_t os_fs2_sync(const char *path);
+static int32_t os_sd_mounted(void);
+static int32_t os_sd_list(const char *dir, A7cUiSdEnt *out, uint32_t cap,
+                          uint32_t *count);
+static int32_t os_sd_stat(const char *path, uint32_t *size);
+static int32_t os_sd_read(const char *path, uint32_t off, void *buf,
+                          uint32_t cap, uint32_t *out_len);
+static int32_t os_sd_write(const char *path, const void *buf, uint32_t len);
+static int32_t os_sd_remove(const char *path);
+static int32_t os_kmod_load(const char *path);
+static int32_t os_kmod_loaded(const char *name);
+static int32_t os_kmod_ctrl(uint32_t fd, uint32_t a, uint32_t b);
+static void *os_mem_alloc(uint32_t bytes);
+static void os_mem_free(void *p, uint32_t bytes);
+static int32_t os_mem_read(uint32_t va, void *buf, uint32_t len);
+static int32_t os_mem_write(uint32_t va, const void *buf, uint32_t len);
+static int32_t os_mem_protect(uint32_t va, uint32_t len, uint32_t prot);
+
+/* ---------------- 服务实现 ---------------- */
+static int32_t svc_fs_stat(const char *path, A7cUiFsStat *out)
+{
+    if (!out)
+        return A7C_UI_FS_ERR_ARG;
+    if (!path)
+        return A7C_UI_FS_ERR_ARG;
+    if (!fs_path_ok(path))
+        return A7C_UI_FS_ERR_DENIED;
+    svc_zero(out, (uint32_t)sizeof(*out));
+    return os_fs_stat(path, out);
+}
+
+static int32_t svc_fs_list(const char *path, A7cUiFsEnt *out, uint32_t cap,
+                           uint32_t *count)
+{
+    if (!path)
+        return A7C_UI_FS_ERR_ARG;
+    if (!out || !count || cap == 0u || cap > A7C_UI_FS_MAX_LIST)
+        return A7C_UI_FS_ERR_ARG;
+    if (!fs_path_ok(path))
+        return A7C_UI_FS_ERR_DENIED;
+    *count = 0u;
+    int32_t rc = os_fs_list(path, out, cap, count);
+    if (rc == A7C_UI_FS_OK) {
+        if (*count > cap)
+            *count = cap;
+        for (uint32_t i = 0; i < *count; i++) {
+            out[i].name[A7C_UI_FS_MAX_NAME - 1u] = 0;
+            out[i].reserved = 0u;
+        }
+    }
+    return rc;
+}
+
+static int32_t svc_fs_read(const char *path, uint32_t off, void *buf,
+                           uint32_t cap, uint32_t *out_len)
+{
+    if (!path || !buf || !out_len)
+        return A7C_UI_FS_ERR_ARG;
+    if (cap == 0u || cap > A7C_UI_FS_MAX_READ)
+        return A7C_UI_FS_ERR_ARG;
+    if (!fs_path_ok(path))
+        return A7C_UI_FS_ERR_DENIED;
+    *out_len = 0u;
+    int32_t rc = os_fs_read(path, off, buf, cap, out_len);
+    if (rc == A7C_UI_FS_OK && *out_len > cap)
+        *out_len = cap;
+    return rc;
+}
+
+static uint32_t svc_uptime_ms(void)
+{
+    return os_uptime_ms();
+}
+
+static uint32_t svc_wall_epoch_s(void)
+{
+    return os_wall_s();
+}
+
+static void svc_log_write(uint32_t level, const char *msg)
+{
+    char buf[A7C_UI_LOG_MAX_MSG];
+    if (!msg)
+        return;
+    svc_copy_n(buf, (uint32_t)sizeof(buf), msg, A7C_UI_LOG_MAX_MSG - 1u);
+    buf[A7C_UI_LOG_MAX_MSG - 1u] = 0;
+    os_log_write(level, buf);
+}
+
+static int ipc_chan_ok(uint32_t chan)
+{
+    return chan == A7C_UI_IPC_CH_WIFI;
+}
+
+static int32_t svc_ipc_send(uint32_t chan, const void *req, uint32_t len)
+{
+    if (!ipc_chan_ok(chan) || !req || len == 0u)
+        return A7C_UI_IPC_ERR_ARG;
+    if (len > A7C_UI_IPC_MAX_REQ)
+        return A7C_UI_IPC_ERR_TOOBIG;
+    return os_ipc_send(chan, req, len);
+}
+
+static int32_t svc_ipc_poll(uint32_t chan, void *reply, uint32_t cap,
+                            uint32_t *out_len)
+{
+    if (!ipc_chan_ok(chan) || !reply || !out_len || cap == 0u)
+        return A7C_UI_IPC_ERR_ARG;
+    *out_len = 0u;
+    int32_t rc = os_ipc_poll(chan, reply, cap, out_len);
+    if (rc < 0)
+        return rc;
+    if (rc > 0) {
+        if (*out_len > cap)
+            return A7C_UI_IPC_ERR_TOOBIG;
+        return 1;
+    }
+    return 0;
+}
+
+static int32_t svc_ipc_status(uint32_t chan, uint32_t *flags, uint32_t *seq)
+{
+    if (!ipc_chan_ok(chan) || !flags || !seq)
+        return A7C_UI_IPC_ERR_ARG;
+    *flags = 0u;
+    *seq = 0u;
+    return os_ipc_status(chan, flags, seq);
+}
+
+/* ---------------- FS v2 路径沙箱（可读 /setting，可写仅 /setting/a7c） ---------------- */
+static int path_syntax_ok(const char *path, uint32_t maxlen)
+{
+    if (!path)
+        return 0;
+    uint32_t n = 0;
+    while (path[n]) {
+        unsigned char c = (unsigned char)path[n];
+        if (c < 0x20u || c == 0x7fu)
+            return 0;
+        n++;
+        if (n >= maxlen)
+            return 0;
+    }
+    if (n == 0u || path[0] != '/')
+        return 0;
+    uint32_t i = 0;
+    while (i < n) {
+        if (path[i] != '/')
+            return 0;
+        i++;
+        uint32_t s = i;
+        while (i < n && path[i] != '/')
+            i++;
+        uint32_t sl = i - s;
+        if (sl == 0u)
+            return 0;
+        if (sl == 1u && path[s] == '.')
+            return 0;
+        if (sl == 2u && path[s] == '.' && path[s + 1u] == '.')
+            return 0;
+    }
+    return 1;
+}
+
+static int path_under(const char *path, const char *root)
+{
+    uint32_t rl = svc_len(root);
+    for (uint32_t k = 0; k < rl; k++)
+        if (path[k] != root[k])
+            return 0;
+    return path[rl] == 0 || path[rl] == '/';
+}
+
+static int fs2_path_ok(const char *path, int write)
+{
+    if (!path_syntax_ok(path, 192u))
+        return 0;
+    if (path_under(path, "/tmp/wifi_shell"))
+        return 1;
+    if (write)
+        return path_under(path, "/setting/a7c");
+    return path_under(path, "/setting/a7c") || path_under(path, "/setting/zvc");
+}
+
+static int32_t svc_fs2_stat(const char *path, A7cUiFsStat *out)
+{
+    if (!out || !path)
+        return A7C_UI_FS_ERR_ARG;
+    if (!fs2_path_ok(path, 0))
+        return A7C_UI_FS_ERR_DENIED;
+    svc_zero(out, (uint32_t)sizeof(*out));
+    return os_fs_stat(path, out);
+}
+
+static int32_t svc_fs2_list(const char *path, A7cUiFsEnt *out, uint32_t cap,
+                            uint32_t *count)
+{
+    if (!path || !out || !count || cap == 0u || cap > A7C_UI_FS_MAX_LIST)
+        return A7C_UI_FS_ERR_ARG;
+    if (!fs2_path_ok(path, 0))
+        return A7C_UI_FS_ERR_DENIED;
+    *count = 0u;
+    int32_t rc = os_fs_list(path, out, cap, count);
+    if (rc == A7C_UI_FS_OK) {
+        if (*count > cap)
+            *count = cap;
+        for (uint32_t i = 0; i < *count; i++) {
+            out[i].name[A7C_UI_FS_MAX_NAME - 1u] = 0;
+            out[i].reserved = 0u;
+        }
+    }
+    return rc;
+}
+
+static int32_t svc_fs2_read(const char *path, uint32_t off, void *buf,
+                            uint32_t cap, uint32_t *out_len)
+{
+    if (!path || !buf || !out_len || cap == 0u || cap > A7C_UI_FS_MAX_READ)
+        return A7C_UI_FS_ERR_ARG;
+    if (!fs2_path_ok(path, 0))
+        return A7C_UI_FS_ERR_DENIED;
+    *out_len = 0u;
+    int32_t rc = os_fs_read(path, off, buf, cap, out_len);
+    if (rc == A7C_UI_FS_OK && *out_len > cap)
+        *out_len = cap;
+    return rc;
+}
+
+static int32_t svc_fs2_write(const char *path, const void *buf, uint32_t len)
+{
+    if (!path || (!buf && len))
+        return A7C_UI_FS_ERR_ARG;
+    if (!fs2_path_ok(path, 1))
+        return A7C_UI_FS_ERR_DENIED;
+    return os_fs2_write(path, buf, len);
+}
+
+static int32_t svc_fs2_remove(const char *path)
+{
+    if (!path)
+        return A7C_UI_FS_ERR_ARG;
+    if (!fs2_path_ok(path, 1))
+        return A7C_UI_FS_ERR_DENIED;
+    return os_fs2_remove(path);
+}
+
+static int32_t svc_fs2_replace(const char *path, const char *tmp,
+                               const void *buf, uint32_t len)
+{
+    if (!path || !tmp || (!buf && len))
+        return A7C_UI_FS_ERR_ARG;
+    if (!fs2_path_ok(path, 1) || !fs2_path_ok(tmp, 1))
+        return A7C_UI_FS_ERR_DENIED;
+    return os_fs2_replace(path, tmp, buf, len);
+}
+
+static int32_t svc_fs2_mkdir(const char *path)
+{
+    if (!path)
+        return A7C_UI_FS_ERR_ARG;
+    if (!fs2_path_ok(path, 1))
+        return A7C_UI_FS_ERR_DENIED;
+    return os_fs2_mkdir(path);
+}
+
+static int32_t svc_fs2_sync(const char *path)
+{
+    if (!path)
+        return A7C_UI_FS_ERR_ARG;
+    if (!fs2_path_ok(path, 1))
+        return A7C_UI_FS_ERR_DENIED;
+    return os_fs2_sync(path);
+}
+
+/* ---------------- SD 服务 ---------------- */
+static int32_t svc_sd_list(const char *dir, A7cUiSdEnt *out, uint32_t cap,
+                           uint32_t *count)
+{
+    if (!dir || !out || !count || cap == 0u || cap > A7C_UI_SD_MAX_LIST)
+        return A7C_UI_SD_ERR_ARG;
+    *count = 0u;
+    int32_t rc = os_sd_list(dir, out, cap, count);
+    if (rc == A7C_UI_SD_OK && *count > cap)
+        *count = cap;
+    return rc;
+}
+
+static int32_t svc_sd_read(const char *path, uint32_t off, void *buf,
+                           uint32_t cap, uint32_t *out_len)
+{
+    if (!path || !buf || !out_len)
+        return A7C_UI_SD_ERR_ARG;
+    *out_len = 0u;
+    int32_t rc = os_sd_read(path, off, buf, cap, out_len);
+    if (rc == A7C_UI_SD_OK && *out_len > cap)
+        *out_len = cap;
+    return rc;
+}
+
+static int32_t svc_sd_write(const char *path, const void *buf, uint32_t len)
+{
+    if (!path || (!buf && len))
+        return A7C_UI_SD_ERR_ARG;
+    return os_sd_write(path, buf, len);
+}
+
+static int32_t svc_sd_remove(const char *path)
+{
+    if (!path)
+        return A7C_UI_SD_ERR_ARG;
+    return os_sd_remove(path);
+}
+
+/* ---------------- KMOD / MEM 服务 ---------------- */
+static void *svc_ws_alloc(uint32_t bytes)
+{
+    if (!bytes)
+        return 0;
+    return os_mem_alloc(bytes);
+}
+
+static void svc_ws_free(void *p, uint32_t bytes)
+{
+    os_mem_free(p, bytes);
+}
+
+static int32_t svc_kmod_load(const char *path)
+{
+    if (!path)
+        return -1;
+    return os_kmod_load(path);
+}
+
+static int32_t svc_kmod_loaded(const char *name)
+{
+    if (!name)
+        return 0;
+    return os_kmod_loaded(name);
+}
+
+static int32_t svc_kmod_ctrl(uint32_t fd, uint32_t a, uint32_t b)
+{
+    return os_kmod_ctrl(fd, a, b);
+}
+
+static const A7cUiFsVt g_fs_vt = {
+    .stat = svc_fs_stat,
+    .list = svc_fs_list,
+    .read = svc_fs_read,
+};
+
+static const A7cUiFsV2Vt g_fs2_vt = {
+    .stat = svc_fs2_stat,
+    .list = svc_fs2_list,
+    .read = svc_fs2_read,
+    .write = svc_fs2_write,
+    .remove = svc_fs2_remove,
+    .replace = svc_fs2_replace,
+    .mkdir = svc_fs2_mkdir,
+    .sync_dir = svc_fs2_sync,
+};
+
+static const A7cUiSdVt g_sd_vt = {
+    .mounted = os_sd_mounted,
+    .list = svc_sd_list,
+    .stat = os_sd_stat,
+    .read = svc_sd_read,
+    .write = svc_sd_write,
+    .remove = svc_sd_remove,
+};
+
+static const A7cUiKmodVt g_kmod_vt = {
+    .load_file = svc_kmod_load,
+    .loaded = svc_kmod_loaded,
+    .ctrl = svc_kmod_ctrl,
+};
+
+static const A7cUiMemVt g_mem_vt = {
+    .workspace_alloc = svc_ws_alloc,
+    .workspace_free = svc_ws_free,
+    .read = os_mem_read,
+    .write = os_mem_write,
+    .protect = os_mem_protect,
+};
+
+static const A7cUiTimeVt g_time_vt = {
+    .uptime_ms = svc_uptime_ms,
+    .wall_epoch_s = svc_wall_epoch_s,
+};
+
+static const A7cUiLogVt g_log_vt = {
+    .write = svc_log_write,
+};
+
+static const A7cUiIpcVt g_ipc_vt = {
+    .send = svc_ipc_send,
+    .poll = svc_ipc_poll,
+    .status = svc_ipc_status,
+};
+
+static const A7cUiService g_svc_fs = {
+    A7C_UI_SVC_FS, 2u, (uint32_t)sizeof(A7cUiService), 0u, &g_fs2_vt,
+};
+static const A7cUiService g_svc_time = {
+    A7C_UI_SVC_TIME, 1u, (uint32_t)sizeof(A7cUiService), 0u, &g_time_vt,
+};
+static const A7cUiService g_svc_ipc = {
+    A7C_UI_SVC_IPC, 1u, (uint32_t)sizeof(A7cUiService), 0u, &g_ipc_vt,
+};
+static const A7cUiService g_svc_log = {
+    A7C_UI_SVC_LOG, 1u, (uint32_t)sizeof(A7cUiService), 0u, &g_log_vt,
+};
+static const A7cUiService g_svc_sd = {
+    A7C_UI_SVC_SD, 1u, (uint32_t)sizeof(A7cUiService), 0u, &g_sd_vt,
+};
+static const A7cUiService g_svc_kmod = {
+    A7C_UI_SVC_KMOD, 1u, (uint32_t)sizeof(A7cUiService), 0u, &g_kmod_vt,
+};
+static const A7cUiService g_svc_mem = {
+    A7C_UI_SVC_MEM, 1u, (uint32_t)sizeof(A7cUiService), 0u, &g_mem_vt,
+};
+
+static const A7cUiService *const g_services[] = {
+    &g_svc_fs, &g_svc_time, &g_svc_ipc, &g_svc_log,
+    &g_svc_sd, &g_svc_kmod, &g_svc_mem,
+};
+
+const A7cUiService *a7c_ui_service_get(uint32_t id, uint32_t min_version)
+{
+    for (uint32_t i = 0; i < (uint32_t)(sizeof(g_services) / sizeof(g_services[0])); i++) {
+        const A7cUiService *s = g_services[i];
+        if (s->id == id)
+            return s->version >= min_version ? s : 0;
+    }
+    return 0;
+}
+
+/* ========================================================================
+ * 设备侧裸 syscall 后端（ARM）
+ * ======================================================================== */
+#if defined(__arm__)
+#define S_NR_read        3
+#define S_NR_write       4
+#define S_NR_open        5
+#define S_NR_close       6
+#define S_NR_lseek       19
+#define S_NR_kill        37
+#define S_NR_fcntl       55
+#define S_NR_poll        168
+#define S_NR_socket      281
+#define S_NR_connect     283
+#define S_NR_getsockopt  295
+#define S_NR_lstat64     196
+#define S_NR_getdents64  217
+#define S_NR_clock_gettime 263
+#define S_NR_unlink      10
+#define S_NR_mkdir       39
+#define S_NR_rename      38
+#define S_NR_fsync       118
+#define S_NR_init_module 128
+#define S_NR_mmap2       192
+#define S_NR_munmap      91
+#define S_NR_mprotect    125
+#define S_NR_cacheflush  0x0f0002L
+
+static long svc_sys(long n, long a, long b, long c, long d, long e, long f)
+{
+    register uint32_t r0 __asm__("r0") = (uint32_t)a;
+    register uint32_t r1 __asm__("r1") = (uint32_t)b;
+    register uint32_t r2 __asm__("r2") = (uint32_t)c;
+    register uint32_t r3 __asm__("r3") = (uint32_t)d;
+    register uint32_t r4 __asm__("r4") = (uint32_t)e;
+    register uint32_t r5 __asm__("r5") = (uint32_t)f;
+    register uint32_t r7 __asm__("r7") = (uint32_t)n;
+    __asm__ volatile("svc 0"
+                     : "+r"(r0)
+                     : "r"(r1), "r"(r2), "r"(r3), "r"(r4), "r"(r5), "r"(r7)
+                     : "memory");
+    return (long)r0;
+}
+
+static uint32_t s_rd32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint32_t s_rd16(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8);
+}
+
+static int32_t s_map_err(long rc)
+{
+    if (rc == -2L || rc == -20L) /* ENOENT / ENOTDIR */
+        return A7C_UI_FS_ERR_NOTFOUND;
+    if (rc == -1L || rc == -13L) /* EPERM / EACCES */
+        return A7C_UI_FS_ERR_DENIED;
+    return A7C_UI_FS_ERR_IO;
+}
+
+/* ARM EABI struct stat64 为 104 B：st_mode@16、st_size@48（i64）、
+ * st_mtim.tv_sec@80（已用 arm-linux-gnueabi 头文件探测核对）。 */
+static int32_t os_fs_stat(const char *path, A7cUiFsStat *out)
+{
+    uint8_t st[128];
+    long rc;
+    svc_zero(st, (uint32_t)sizeof(st));
+    rc = svc_sys(S_NR_lstat64, (long)path, (long)st, 0L, 0L, 0L, 0L);
+    if (rc < 0)
+        return s_map_err(rc);
+    uint32_t mode = s_rd32(st + 16);
+    uint32_t ifmt = mode & 0xF000u;
+    if (ifmt == 0xA000u) /* 符号链接 */
+        return A7C_UI_FS_ERR_DENIED;
+    if (ifmt == 0x4000u) {
+        out->size = 0u;
+        out->is_dir = 1u;
+    } else if (ifmt == 0x8000u) {
+        out->size = s_rd32(st + 48);
+        out->is_dir = 0u;
+    } else {
+        return A7C_UI_FS_ERR_DENIED; /* 设备/FIFO/套接字等 */
+    }
+    out->mtime = s_rd32(st + 80);
+    out->reserved = 0u;
+    return A7C_UI_FS_OK;
+}
+
+static uint32_t s_join_path(char *dst, uint32_t cap, const char *dir,
+                            const char *name)
+{
+    uint32_t n = svc_len(dir);
+    uint32_t m = svc_len(name);
+    if (n + 1u + m + 1u > cap)
+        return 0u;
+    for (uint32_t i = 0; i < n; i++)
+        dst[i] = dir[i];
+    dst[n] = '/';
+    for (uint32_t i = 0; i < m; i++)
+        dst[n + 1u + i] = name[i];
+    dst[n + 1u + m] = 0;
+    return n + 1u + m;
+}
+
+static int32_t os_fs_list(const char *path, A7cUiFsEnt *out, uint32_t cap,
+                          uint32_t *count)
+{
+    A7cUiFsStat st;
+    int32_t src = os_fs_stat(path, &st);
+    if (src != A7C_UI_FS_OK)
+        return src;
+    if (!st.is_dir)
+        return A7C_UI_FS_ERR_DENIED;
+    long fd = svc_sys(S_NR_open, (long)path, 0L, 0L, 0L, 0L, 0L);
+    if (fd < 0)
+        return s_map_err(fd);
+    uint8_t buf[512];
+    uint32_t n_out = 0u;
+    for (uint32_t round = 0; round < 8u && n_out < cap; round++) {
+        long nr = svc_sys(S_NR_getdents64, fd, (long)buf, (long)sizeof(buf),
+                          0L, 0L, 0L);
+        if (nr < 0) {
+            if (nr == -4L)
+                continue; /* EINTR */
+            (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+            return s_map_err(nr);
+        }
+        if (nr == 0)
+            break;
+        uint32_t pos = 0u;
+        while (pos + 19u <= (uint32_t)nr && n_out < cap) {
+            uint32_t reclen = s_rd16(buf + pos + 16u);
+            if (reclen < 19u || pos + reclen > (uint32_t)nr)
+                break;
+            uint32_t dtype = buf[pos + 18u];
+            const char *nm = (const char *)(buf + pos + 19u);
+            uint32_t nl = 0u;
+            while (19u + nl < reclen && nm[nl])
+                nl++;
+            if (!(nl == 1u && nm[0] == '.') &&
+                !(nl == 2u && nm[0] == '.' && nm[1] == '.')) {
+                if (nl > 0u && nl < A7C_UI_FS_MAX_NAME) {
+                    A7cUiFsEnt *e = &out[n_out];
+                    svc_zero(e, (uint32_t)sizeof(*e));
+                    svc_copy_n(e->name, A7C_UI_FS_MAX_NAME, nm, nl);
+                    if (dtype == 4u) {
+                        e->is_dir = 1u;
+                    } else if (dtype == 8u) {
+                        e->is_dir = 0u;
+                    }
+                    if (dtype == 0u || dtype == 4u || dtype == 8u) {
+                        char jp[256];
+                        if (s_join_path(jp, (uint32_t)sizeof(jp), path,
+                                        e->name)) {
+                            A7cUiFsStat es;
+                            if (os_fs_stat(jp, &es) == A7C_UI_FS_OK) {
+                                e->is_dir = es.is_dir;
+                                e->size = es.size;
+                            }
+                        }
+                    }
+                    n_out++;
+                }
+            }
+            pos += reclen;
+        }
+    }
+    (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+    *count = n_out;
+    return A7C_UI_FS_OK;
+}
+
+static int32_t os_fs_read(const char *path, uint32_t off, void *buf,
+                          uint32_t cap, uint32_t *out_len)
+{
+    A7cUiFsStat st;
+    int32_t src = os_fs_stat(path, &st);
+    if (src != A7C_UI_FS_OK)
+        return src;
+    if (st.is_dir)
+        return A7C_UI_FS_ERR_DENIED;
+    long fd = svc_sys(S_NR_open, (long)path, 0L, 0L, 0L, 0L, 0L);
+    if (fd < 0)
+        return s_map_err(fd);
+    long sr = svc_sys(S_NR_lseek, fd, (long)off, 0L, 0L, 0L, 0L);
+    if (sr < 0) {
+        (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+        return s_map_err(sr);
+    }
+    uint32_t got = 0u;
+    while (got < cap) {
+        long nr = svc_sys(S_NR_read, fd, (long)((uint8_t *)buf + got),
+                          (long)(cap - got), 0L, 0L, 0L);
+        if (nr < 0) {
+            if (nr == -4L)
+                continue;
+            (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+            return s_map_err(nr);
+        }
+        if (nr == 0)
+            break;
+        got += (uint32_t)nr;
+    }
+    (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+    *out_len = got;
+    return A7C_UI_FS_OK;
+}
+
+static uint32_t os_uptime_ms(void)
+{
+    uint32_t ts[2];
+    ts[0] = 0u;
+    ts[1] = 0u;
+    long rc = svc_sys(S_NR_clock_gettime, 1L, (long)ts, 0L, 0L, 0L, 0L);
+    if (rc < 0)
+        return 0u;
+    return ts[0] * 1000u + ts[1] / 1000000u;
+}
+
+static uint32_t os_wall_s(void)
+{
+    uint32_t ts[2];
+    ts[0] = 0u;
+    ts[1] = 0u;
+    long rc = svc_sys(S_NR_clock_gettime, 0L, (long)ts, 0L, 0L, 0L, 0L);
+    if (rc < 0)
+        return 0u;
+    return ts[0];
+}
+
+static void os_log_write(uint32_t level, const char *msg)
+{
+    (void)level;
+    uint32_t n = svc_len(msg);
+    if (n > A7C_UI_LOG_MAX_MSG - 2u)
+        n = A7C_UI_LOG_MAX_MSG - 2u;
+    char buf[A7C_UI_LOG_MAX_MSG];
+    for (uint32_t i = 0; i < n; i++)
+        buf[i] = msg[i];
+    buf[n] = '\n';
+    long fd = svc_sys(S_NR_open, (long)"/tmp/zvc_ui.log",
+                      0x441L /* O_WRONLY|O_CREAT|O_APPEND */, 0644L,
+                      0L, 0L, 0L);
+    if (fd < 0)
+        return;
+    uint32_t off = 0u;
+    while (off < n + 1u) {
+        long w = svc_sys(S_NR_write, fd, (long)(buf + off),
+                         (long)(n + 1u - off), 0L, 0L, 0L);
+        if (w <= 0)
+            break;
+        off += (uint32_t)w;
+    }
+    (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+}
+
+/* ---------------- IPC 设备后端（通道 WIFI 非阻塞状态机） ---------------- */
+#define IPC_ST_IDLE       0u
+#define IPC_ST_CONNECTING 1u
+#define IPC_ST_WRITING    2u
+#define IPC_ST_READING    3u
+#define IPC_ST_BODY       4u
+#define IPC_ST_DONE       5u
+#define IPC_TIMEOUT_MS    5000u
+#define IPC_POLLOUT       4
+#define IPC_POLLIN        1
+
+typedef struct {
+    int32_t fd;
+    uint32_t state;
+    uint32_t start_ms;
+    uint8_t frame[320];
+    uint32_t frame_len;
+    uint32_t frame_off;
+    uint8_t hdr[48];
+    uint32_t hdr_len;
+    uint32_t body_need;
+    uint32_t body_got;
+    uint32_t reply_len;
+    uint8_t reply[A7C_UI_IPC_MAX_RPL];
+} IpcState;
+
+static IpcState g_ipc = { .fd = -1 };
+static uint32_t g_ipc_seq;
+
+static void ipc_reset(void)
+{
+    if (g_ipc.fd >= 0)
+        (void)svc_sys(S_NR_close, (long)g_ipc.fd, 0L, 0L, 0L, 0L, 0L);
+    g_ipc.fd = -1;
+    g_ipc.state = IPC_ST_IDLE;
+    g_ipc.frame_off = 0u;
+    g_ipc.frame_len = 0u;
+    g_ipc.hdr_len = 0u;
+    g_ipc.body_need = 0u;
+    g_ipc.body_got = 0u;
+    g_ipc.reply_len = 0u;
+}
+
+static int ipc_poll_fd(int32_t fd, int16_t events)
+{
+    struct {
+        int fd;
+        int16_t events;
+        int16_t revents;
+    } pfd;
+    pfd.fd = fd;
+    pfd.events = events;
+    pfd.revents = 0;
+    long rc = svc_sys(S_NR_poll, (long)&pfd, 1L, 0L, 0L, 0L, 0L);
+    if (rc <= 0)
+        return 0;
+    return (pfd.revents & events) ? 1 : 0;
+}
+
+static int ipc_read_port(void)
+{
+    char b[16];
+    long fd = svc_sys(S_NR_open, (long)"/tmp/wifi_shell/wifi_shell.port",
+                      0L, 0L, 0L, 0L, 0L);
+    if (fd < 0)
+        return 7778;
+    long n = svc_sys(S_NR_read, fd, (long)b, 15L, 0L, 0L, 0L);
+    (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+    if (n <= 0)
+        return 7778;
+    int v = 0, any = 0;
+    for (long i = 0; i < n && b[i] >= '0' && b[i] <= '9'; i++) {
+        v = v * 10 + (b[i] - '0');
+        any = 1;
+    }
+    return (any && v >= 1 && v <= 65535) ? v : 7778;
+}
+
+static uint32_t ipc_put_uint(char *dst, uint32_t v)
+{
+    char t[12];
+    uint32_t n = 0u, o = 0u;
+    if (!v)
+        t[n++] = '0';
+    while (v) {
+        t[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    }
+    while (n)
+        dst[o++] = t[--n];
+    return o;
+}
+
+static int32_t ipc_drive(void)
+{
+    if (g_ipc.state == IPC_ST_IDLE || g_ipc.state == IPC_ST_DONE)
+        return g_ipc.state == IPC_ST_DONE ? 1 : 0;
+    if (g_ipc.state == IPC_ST_CONNECTING) {
+        if (!ipc_poll_fd(g_ipc.fd, IPC_POLLOUT))
+            return 0;
+        int err = 0, elen = 4;
+        if (svc_sys(S_NR_getsockopt, (long)g_ipc.fd, 1L, 4L, (long)&err,
+                    (long)&elen, 0L) == 0 && err != 0) {
+            ipc_reset();
+            return A7C_UI_IPC_ERR_DOWN;
+        }
+        g_ipc.state = IPC_ST_WRITING;
+    }
+    if (g_ipc.state == IPC_ST_WRITING) {
+        for (uint32_t tries = 0; tries < 8u; tries++) {
+            if (g_ipc.frame_off >= g_ipc.frame_len) {
+                g_ipc.state = IPC_ST_READING;
+                g_ipc.hdr_len = 0u;
+                break;
+            }
+            long w = svc_sys(S_NR_write, (long)g_ipc.fd,
+                             (long)(g_ipc.frame + g_ipc.frame_off),
+                             (long)(g_ipc.frame_len - g_ipc.frame_off),
+                             0L, 0L, 0L);
+            if (w > 0) {
+                g_ipc.frame_off += (uint32_t)w;
+                continue;
+            }
+            if (w == -11L) /* EAGAIN */
+                return 0;
+            if (w == -4L) /* EINTR */
+                continue;
+            ipc_reset();
+            return A7C_UI_IPC_ERR_DOWN;
+        }
+        if (g_ipc.state == IPC_ST_WRITING)
+            return 0;
+    }
+    if (g_ipc.state == IPC_ST_READING) {
+        while (g_ipc.hdr_len < 2u || g_ipc.hdr[g_ipc.hdr_len - 1u] != '\n') {
+            if (g_ipc.hdr_len >= (uint32_t)sizeof(g_ipc.hdr) - 1u) {
+                ipc_reset();
+                return A7C_UI_IPC_ERR_REJECT;
+            }
+            long r = svc_sys(S_NR_read, (long)g_ipc.fd,
+                             (long)(g_ipc.hdr + g_ipc.hdr_len), 1L,
+                             0L, 0L, 0L);
+            if (r == 1L) {
+                g_ipc.hdr_len++;
+                continue;
+            }
+            if (r == 0L) {
+                ipc_reset();
+                return A7C_UI_IPC_ERR_DOWN;
+            }
+            if (r == -11L)
+                return 0;
+            if (r == -4L)
+                continue;
+            ipc_reset();
+            return A7C_UI_IPC_ERR_DOWN;
+        }
+        /* 解析 "OUT <n>\n" */
+        if (g_ipc.hdr_len < 5u || g_ipc.hdr[0] != 'O' ||
+            g_ipc.hdr[1] != 'U' || g_ipc.hdr[2] != 'T' ||
+            g_ipc.hdr[3] != ' ') {
+            ipc_reset();
+            return A7C_UI_IPC_ERR_REJECT;
+        }
+        uint32_t m = 0u;
+        int any = 0;
+        uint32_t i = 4u;
+        for (; i < g_ipc.hdr_len; i++) {
+            char c = (char)g_ipc.hdr[i];
+            if (c == '\n')
+                break;
+            if (c < '0' || c > '9') {
+                ipc_reset();
+                return A7C_UI_IPC_ERR_REJECT;
+            }
+            if (m > 100000u) {
+                ipc_reset();
+                return A7C_UI_IPC_ERR_TOOBIG;
+            }
+            m = m * 10u + (uint32_t)(c - '0');
+            any = 1;
+        }
+        if (!any || !m || m > A7C_UI_IPC_MAX_RPL) {
+            ipc_reset();
+            return m > A7C_UI_IPC_MAX_RPL ? A7C_UI_IPC_ERR_TOOBIG
+                                          : A7C_UI_IPC_ERR_REJECT;
+        }
+        g_ipc.body_need = m;
+        g_ipc.body_got = 0u;
+        g_ipc.state = IPC_ST_BODY;
+    }
+    if (g_ipc.state == IPC_ST_BODY) {
+        for (uint32_t tries = 0; tries < 16u; tries++) {
+            if (g_ipc.body_got >= g_ipc.body_need) {
+                g_ipc.reply_len = g_ipc.body_need;
+                g_ipc.state = IPC_ST_DONE;
+                g_ipc_seq++;
+                return 1;
+            }
+            long r = svc_sys(S_NR_read, (long)g_ipc.fd,
+                             (long)(g_ipc.reply + g_ipc.body_got),
+                             (long)(g_ipc.body_need - g_ipc.body_got),
+                             0L, 0L, 0L);
+            if (r > 0) {
+                g_ipc.body_got += (uint32_t)r;
+                continue;
+            }
+            if (r == 0L) {
+                ipc_reset();
+                return A7C_UI_IPC_ERR_DOWN;
+            }
+            if (r == -11L)
+                return 0;
+            if (r == -4L)
+                continue;
+            ipc_reset();
+            return A7C_UI_IPC_ERR_DOWN;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+static int32_t os_ipc_send(uint32_t chan, const void *req, uint32_t len)
+{
+    if (chan != A7C_UI_IPC_CH_WIFI)
+        return A7C_UI_IPC_ERR_ARG;
+    if (g_ipc.state != IPC_ST_IDLE)
+        return A7C_UI_IPC_ERR_BUSY;
+    /* 帧：WIFI <len+8>\n<cmd> --async */
+    static const char pre[] = "WIFI ";
+    static const char suf[] = " --async";
+    uint32_t o = 0u;
+    for (uint32_t i = 0; i < 5u; i++)
+        g_ipc.frame[o++] = (uint8_t)pre[i];
+    o += ipc_put_uint((char *)(g_ipc.frame + o), len + 8u);
+    g_ipc.frame[o++] = '\n';
+    if (o + len + 8u > (uint32_t)sizeof(g_ipc.frame))
+        return A7C_UI_IPC_ERR_TOOBIG;
+    const uint8_t *rp = (const uint8_t *)req;
+    for (uint32_t i = 0; i < len; i++)
+        g_ipc.frame[o++] = rp[i];
+    for (uint32_t i = 0; i < 8u; i++)
+        g_ipc.frame[o++] = (uint8_t)suf[i];
+    g_ipc.frame_len = o;
+    g_ipc.frame_off = 0u;
+    g_ipc.hdr_len = 0u;
+    g_ipc.body_need = 0u;
+    g_ipc.body_got = 0u;
+    g_ipc.reply_len = 0u;
+
+    int port = ipc_read_port();
+    long fd = svc_sys(S_NR_socket, 2L, 1L, 0L, 0L, 0L, 0L);
+    if (fd < 0)
+        return A7C_UI_IPC_ERR_DOWN;
+    (void)svc_sys(S_NR_fcntl, fd, 4L, 0x800L, 0L, 0L, 0L); /* O_NONBLOCK */
+    struct {
+        uint16_t family;
+        uint16_t port;
+        uint32_t addr;
+        uint8_t pad[8];
+    } sa;
+    svc_zero(&sa, (uint32_t)sizeof(sa));
+    sa.family = 2u;
+    sa.port = (uint16_t)(((port >> 8) & 0xff) | ((port & 0xff) << 8));
+    sa.addr = 0x0100007Fu; /* 127.0.0.1 */
+    long rc = svc_sys(S_NR_connect, fd, (long)&sa, (long)sizeof(sa),
+                      0L, 0L, 0L);
+    if (rc == 0L) {
+        g_ipc.state = IPC_ST_WRITING;
+    } else if (rc == -115L) { /* EINPROGRESS */
+        g_ipc.state = IPC_ST_CONNECTING;
+    } else {
+        (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+        return A7C_UI_IPC_ERR_DOWN;
+    }
+    g_ipc.fd = (int32_t)fd;
+    g_ipc.start_ms = os_uptime_ms();
+    int32_t dr = ipc_drive();
+    if (dr < 0)
+        return dr;
+    return A7C_UI_IPC_OK;
+}
+
+static int32_t os_ipc_poll(uint32_t chan, void *reply, uint32_t cap,
+                           uint32_t *out_len)
+{
+    if (chan != A7C_UI_IPC_CH_WIFI)
+        return A7C_UI_IPC_ERR_ARG;
+    if (g_ipc.state == IPC_ST_IDLE)
+        return 0;
+    if (g_ipc.state != IPC_ST_DONE) {
+        uint32_t now = os_uptime_ms();
+        if (now && g_ipc.start_ms && now - g_ipc.start_ms > IPC_TIMEOUT_MS) {
+            ipc_reset();
+            return A7C_UI_IPC_ERR_DOWN;
+        }
+        int32_t dr = ipc_drive();
+        if (dr < 0)
+            return dr;
+    }
+    if (g_ipc.state != IPC_ST_DONE)
+        return 0;
+    if (g_ipc.reply_len > cap) {
+        uint32_t need = g_ipc.reply_len;
+        ipc_reset();
+        *out_len = need;
+        return A7C_UI_IPC_ERR_TOOBIG;
+    }
+    uint8_t *dst = (uint8_t *)reply;
+    for (uint32_t i = 0; i < g_ipc.reply_len; i++)
+        dst[i] = g_ipc.reply[i];
+    *out_len = g_ipc.reply_len;
+    ipc_reset();
+    return 1;
+}
+
+static int32_t os_ipc_status(uint32_t chan, uint32_t *flags, uint32_t *seq)
+{
+    if (chan != A7C_UI_IPC_CH_WIFI)
+        return A7C_UI_IPC_ERR_ARG;
+    *seq = g_ipc_seq;
+    uint32_t f = 0u;
+    if (g_ipc.state != IPC_ST_IDLE)
+        f |= 2u; /* 通道忙 */
+    A7cWifiSnap snap;
+    if (a7c_ui_wifi_host_status(&snap) == 0 &&
+        (snap.flags & A7C_WIFI_FLAG_ONLINE))
+        f |= 1u; /* daemon 存活 */
+    *flags = f;
+    return A7C_UI_IPC_OK;
+}
+
+/* ========================================================================
+ * 通用服务设备后端：FS v2 / SD / KMOD / MEM（ARM 裸 syscall / Fsys）
+ * ======================================================================== */
+static int32_t arm_open_write(const char *path)
+{
+    return (int32_t)svc_sys(S_NR_open, (long)path,
+                            0x241L /* O_WRONLY|O_CREAT|O_TRUNC */, 0600L,
+                            0L, 0L, 0L);
+}
+
+static int32_t os_fs2_write(const char *path, const void *buf, uint32_t len)
+{
+    long fd = svc_sys(S_NR_open, (long)path, 0x241L, 0600L, 0L, 0L, 0L);
+    if (fd < 0)
+        return s_map_err(fd);
+    const uint8_t *p = (const uint8_t *)buf;
+    uint32_t off = 0u;
+    while (off < len) {
+        long w = svc_sys(S_NR_write, fd, (long)(p + off), (long)(len - off),
+                         0L, 0L, 0L);
+        if (w == -4L)
+            continue;
+        if (w <= 0) {
+            (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+            return A7C_UI_FS_ERR_IO;
+        }
+        off += (uint32_t)w;
+    }
+    if (len > 0u) {
+        long s = svc_sys(S_NR_fsync, fd, 0L, 0L, 0L, 0L, 0L);
+        if (s < 0) {
+            (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+            return A7C_UI_FS_ERR_IO;
+        }
+    }
+    (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+    return A7C_UI_FS_OK;
+}
+
+static int32_t os_fs2_remove(const char *path)
+{
+    long rc = svc_sys(S_NR_unlink, (long)path, 0L, 0L, 0L, 0L, 0L);
+    if (rc == -2L)
+        return A7C_UI_FS_ERR_NOTFOUND;
+    if (rc < 0)
+        return s_map_err(rc);
+    return A7C_UI_FS_OK;
+}
+
+static int32_t os_fs2_sync(const char *path)
+{
+    long fd = svc_sys(S_NR_open, (long)path, 0x4000L /* O_RDONLY|O_DIRECTORY */,
+                      0L, 0L, 0L, 0L);
+    if (fd < 0)
+        return s_map_err(fd);
+    long rc = svc_sys(S_NR_fsync, fd, 0L, 0L, 0L, 0L, 0L);
+    (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+    return rc < 0 ? A7C_UI_FS_ERR_IO : A7C_UI_FS_OK;
+}
+
+static int32_t os_fs2_mkdir(const char *path)
+{
+    long rc = svc_sys(S_NR_mkdir, (long)path, 0700L, 0L, 0L, 0L, 0L);
+    if (rc == 0L || rc == -17L) /* 已存在视为成功 */
+        return A7C_UI_FS_OK;
+    return s_map_err(rc);
+}
+
+static int32_t os_fs2_replace(const char *path, const char *tmp,
+                              const void *buf, uint32_t len)
+{
+    int32_t rc = os_fs2_write(tmp, buf, len);
+    if (rc != A7C_UI_FS_OK)
+        return rc;
+    long r = svc_sys(S_NR_rename, (long)tmp, (long)path, 0L, 0L, 0L, 0L);
+    if (r < 0) {
+        (void)svc_sys(S_NR_unlink, (long)tmp, 0L, 0L, 0L, 0L, 0L);
+        return s_map_err(r);
+    }
+    /* 目录 fsync：取 path 的最后一段之前作为目录。 */
+    char dir[192];
+    uint32_t n = svc_len(path);
+    uint32_t cut = 0u;
+    for (uint32_t i = 0; i < n && i + 1u < sizeof(dir); i++) {
+        dir[i] = path[i];
+        if (path[i] == '/')
+            cut = i;
+    }
+    if (cut == 0u)
+        dir[cut++] = '/';
+    dir[cut] = 0;
+    (void)os_fs2_sync(dir);
+    return A7C_UI_FS_OK;
+}
+
+static int32_t os_sd_mounted(void)
+{
+    const ZvcFsysApi *api = zvc_a7c_fsys_api();
+    return (api && zvc_fsys_mounted(api)) ? 1 : 0;
+}
+
+static int32_t os_sd_list(const char *dir, A7cUiSdEnt *out, uint32_t cap,
+                          uint32_t *count)
+{
+    const ZvcFsysApi *api = zvc_a7c_fsys_api();
+    if (!api || !zvc_fsys_mounted(api))
+        return A7C_UI_SD_ERR_NOTMOUNT;
+    static uint8_t find_info[ZVC_FSYS_FIND_INFO_BYTES]
+        __attribute__((aligned(8)));
+    static ZvcFsysListEntry ents[A7C_UI_SD_MAX_LIST] __attribute__((aligned(8)));
+    int n = zvc_fsys_list_dir(api, dir, "*", find_info, ents,
+                              (int)A7C_UI_SD_MAX_LIST);
+    if (n < 0)
+        return A7C_UI_SD_ERR_IO;
+    uint32_t cnt = (uint32_t)n;
+    if (cnt > cap)
+        cnt = cap;
+    if (cnt > A7C_UI_SD_MAX_LIST)
+        cnt = A7C_UI_SD_MAX_LIST;
+    for (uint32_t i = 0; i < cnt; i++) {
+        const ZvcFsysListEntry *e = &ents[i];
+        const char *nm = e->name[0] ? e->name : e->short_name;
+        uint32_t o = 0u;
+        for (; nm[o] && o + 1u < A7C_UI_SD_MAX_NAME; o++)
+            out[i].name[o] = nm[o];
+        out[i].name[o] = 0;
+        out[i].size = e->size > 0xffffffffull ? 0xffffffffu : (uint32_t)e->size;
+        out[i].is_dir = (e->attr & ZVC_FSYS_ATTR_DIR) ? 1u : 0u;
+        out[i].reserved = 0u;
+    }
+    *count = cnt;
+    return A7C_UI_SD_OK;
+}
+
+static int32_t os_sd_stat(const char *path, uint32_t *size)
+{
+    const ZvcFsysApi *api = zvc_a7c_fsys_api();
+    if (!api || !zvc_fsys_mounted(api))
+        return A7C_UI_SD_ERR_NOTMOUNT;
+    if (size)
+        *size = 0u;
+    int ex = zvc_fsys_exists(api, path);
+    if (ex == 1)
+        return 1;
+    if (ex == 0)
+        return 0;
+    return A7C_UI_SD_ERR_IO;
+}
+
+static int32_t os_sd_read(const char *path, uint32_t off, void *buf,
+                          uint32_t cap, uint32_t *out_len)
+{
+    const ZvcFsysApi *api = zvc_a7c_fsys_api();
+    if (!api || !zvc_fsys_mounted(api))
+        return A7C_UI_SD_ERR_NOTMOUNT;
+    uint32_t h = 0u;
+    if (api->open(path, &h, ZVC_FSYS_O_RDONLY) != 0)
+        return A7C_UI_SD_ERR_NOTFOUND;
+    uint8_t skip[64];
+    uint32_t left = off;
+    while (left) {
+        uint32_t want = left > sizeof(skip) ? (uint32_t)sizeof(skip) : left;
+        int r = api->read((int)h, skip, (int32_t)want);
+        if (r <= 0) {
+            (void)api->close((int)h);
+            return r == 0 ? A7C_UI_SD_ERR_NOTFOUND : A7C_UI_SD_ERR_IO;
+        }
+        left -= (uint32_t)r;
+    }
+    uint32_t got = 0u;
+    while (got < cap) {
+        int r = api->read((int)h, (uint8_t *)buf + got, (int32_t)(cap - got));
+        if (r < 0) {
+            (void)api->close((int)h);
+            return A7C_UI_SD_ERR_IO;
+        }
+        if (r == 0)
+            break;
+        got += (uint32_t)r;
+    }
+    (void)api->close((int)h);
+    *out_len = got;
+    return A7C_UI_SD_OK;
+}
+
+static int32_t os_sd_write(const char *path, const void *buf, uint32_t len)
+{
+    const ZvcFsysApi *api = zvc_a7c_fsys_api();
+    if (!api || !zvc_fsys_mounted(api))
+        return A7C_UI_SD_ERR_NOTMOUNT;
+    int rc = zvc_fsys_write_file(api, path, buf, len);
+    if (rc == ZVC_FSYS_OK)
+        return A7C_UI_SD_OK;
+    if (rc == ZVC_FSYS_EFULL)
+        return A7C_UI_SD_ERR_FULL;
+    return A7C_UI_SD_ERR_IO;
+}
+
+static int32_t os_sd_remove(const char *path)
+{
+    const ZvcFsysApi *api = zvc_a7c_fsys_api();
+    if (!api || !zvc_fsys_mounted(api))
+        return A7C_UI_SD_ERR_NOTMOUNT;
+    int ex = zvc_fsys_exists(api, path);
+    if (ex == 0)
+        return A7C_UI_SD_ERR_NOTFOUND;
+    int rc = zvc_fsys_remove(api, path);
+    return rc == ZVC_FSYS_OK ? A7C_UI_SD_OK : A7C_UI_SD_ERR_IO;
+}
+
+static uint8_t *arm_alloc(uint32_t bytes)
+{
+    uint32_t sz = (bytes + 0xFFFu) & ~0xFFFu;
+    if (!sz)
+        return 0;
+    long r = svc_sys(192L, 0L, (long)sz, 3L, 0x22L, -1L, 0L);
+    if ((uint32_t)r >= 0xFFFFF000u)
+        return 0;
+    return (uint8_t *)(uintptr_t)r;
+}
+
+static void arm_free(uint8_t *p, uint32_t bytes)
+{
+    if (!p)
+        return;
+    uint32_t sz = (bytes + 0xFFFu) & ~0xFFFu;
+    (void)svc_sys(91L, (long)(uintptr_t)p, (long)sz, 0L, 0L, 0L, 0L);
+}
+
+static int32_t arm_read_file(const char *path, uint8_t *buf, uint32_t cap)
+{
+    if (svc_len(path) > 3u && path[0] == 'B' && path[1] == ':') {
+        const ZvcFsysApi *api = zvc_a7c_fsys_api();
+        if (!api || !zvc_fsys_mounted(api))
+            return A7C_UI_SD_ERR_NOTMOUNT;
+        uint32_t len = 0u;
+        int rc = zvc_fsys_read_file(api, path, buf, cap, &len);
+        return rc == ZVC_FSYS_OK ? (int32_t)len : -1;
+    }
+    long fd = svc_sys(S_NR_open, (long)path, 0L, 0L, 0L, 0L, 0L);
+    if (fd < 0)
+        return -1;
+    uint32_t got = 0u;
+    while (got < cap) {
+        long n = svc_sys(S_NR_read, fd, (long)(buf + got), (long)(cap - got),
+                         0L, 0L, 0L);
+        if (n == -4L)
+            continue;
+        if (n <= 0)
+            break;
+        got += (uint32_t)n;
+    }
+    (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+    return (int32_t)got;
+}
+
+static int32_t os_kmod_load(const char *path)
+{
+    const uint32_t cap = 128u * 1024u;
+    uint8_t *buf = arm_alloc(cap);
+    if (!buf)
+        return -1;
+    int32_t len = arm_read_file(path, buf, cap);
+    if (len <= 0) {
+        arm_free(buf, cap);
+        return -1;
+    }
+    static const char no_args[] = "";
+    long rc = svc_sys(S_NR_init_module, (long)buf, (long)len,
+                   (long)no_args, 0L, 0L, 0L);
+    arm_free(buf, cap);
+    return rc < 0 ? (int32_t)rc : 0;
+}
+
+static int32_t os_kmod_loaded(const char *name)
+{
+    char buf[4096];
+    long fd = svc_sys(S_NR_open, (long)"/proc/modules", 0L, 0L, 0L, 0L, 0L);
+    if (fd < 0)
+        return 0;
+    long n = svc_sys(S_NR_read, fd, (long)buf, (long)sizeof(buf) - 1, 0L, 0L, 0L);
+    (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+    if (n <= 0)
+        return 0;
+    buf[n] = 0;
+    char needle[40];
+    uint32_t nl = 0u;
+    while (name[nl] && nl + 2u < sizeof(needle)) {
+        needle[nl] = name[nl];
+        nl++;
+    }
+    needle[nl++] = ' ';
+    needle[nl] = 0;
+    for (long i = 0; i + (long)nl <= n; i++) {
+        long j = 0;
+        while (j < (long)nl && buf[i + j] == needle[j])
+            j++;
+        if (j == (long)nl)
+            return 1;
+    }
+    return 0;
+}
+
+static int32_t os_kmod_ctrl(uint32_t fd, uint32_t a, uint32_t b)
+{
+    long rc = svc_sys(4L /* write */, (long)fd, (long)a, (long)b, 0L, 0L, 0L);
+    return rc < 0 ? (int32_t)rc : 0;
+}
+
+static void *os_mem_alloc(uint32_t bytes)
+{
+    return (void *)arm_alloc(bytes);
+}
+
+static void os_mem_free(void *p, uint32_t bytes)
+{
+    arm_free((uint8_t *)p, bytes);
+}
+
+static int32_t os_mem_read(uint32_t va, void *buf, uint32_t len)
+{
+    if (!va || (!buf && len))
+        return -1;
+    const volatile uint8_t *s = (const volatile uint8_t *)(uintptr_t)va;
+    uint8_t *d = (uint8_t *)buf;
+    for (uint32_t i = 0; i < len; i++)
+        d[i] = s[i];
+    return 0;
+}
+
+static int32_t os_mem_write(uint32_t va, const void *buf, uint32_t len)
+{
+    if (!va || (!buf && len))
+        return -1;
+    if (!len)
+        return 0;
+    uint32_t page = va & ~0xFFFu;
+    uint32_t end = (va + len + 0xFFFu) & ~0xFFFu;
+    if (svc_sys(S_NR_mprotect, (long)page, (long)(end - page), 7L, 0L, 0L, 0L) != 0)
+        return -1;
+    volatile uint8_t *d = (volatile uint8_t *)(uintptr_t)va;
+    const uint8_t *s = (const uint8_t *)buf;
+    for (uint32_t i = 0; i < len; i++)
+        d[i] = s[i];
+    __sync_synchronize();
+    (void)svc_sys(S_NR_cacheflush, (long)page, (long)end, 0L, 0L, 0L, 0L);
+    for (uint32_t i = 0; i < len; i++)
+        if (d[i] != s[i])
+            return -1;
+    return 0;
+}
+
+static int32_t os_mem_protect(uint32_t va, uint32_t len, uint32_t prot)
+{
+    if (!va || !len)
+        return -1;
+    uint32_t page = va & ~0xFFFu;
+    uint32_t end = (va + len + 0xFFFu) & ~0xFFFu;
+    long rc = svc_sys(S_NR_mprotect, (long)page, (long)(end - page), (long)prot,
+                   0L, 0L, 0L);
+    return rc < 0 ? (int32_t)rc : 0;
+}
+
+/* ========================================================================
+ * 主机测试注入后端
+ * ======================================================================== */
+#else
+int32_t (*a7c_ui_svc_test_fs_stat)(const char *path, A7cUiFsStat *out);
+int32_t (*a7c_ui_svc_test_fs_list)(const char *path, A7cUiFsEnt *out,
+                                   uint32_t cap, uint32_t *count);
+int32_t (*a7c_ui_svc_test_fs_read)(const char *path, uint32_t off, void *buf,
+                                   uint32_t cap, uint32_t *out_len);
+uint32_t (*a7c_ui_svc_test_uptime_ms)(void);
+uint32_t (*a7c_ui_svc_test_wall_s)(void);
+void (*a7c_ui_svc_test_log)(uint32_t level, const char *msg);
+int32_t (*a7c_ui_svc_test_ipc_send)(uint32_t chan, const void *req,
+                                    uint32_t len);
+int32_t (*a7c_ui_svc_test_ipc_poll)(uint32_t chan, void *reply, uint32_t cap,
+                                    uint32_t *out_len);
+int32_t (*a7c_ui_svc_test_ipc_status)(uint32_t chan, uint32_t *flags,
+                                      uint32_t *seq);
+int32_t (*a7c_ui_svc_test_fs_write)(const char *path, const void *buf,
+                                    uint32_t len);
+int32_t (*a7c_ui_svc_test_fs_remove)(const char *path);
+int32_t (*a7c_ui_svc_test_fs_replace)(const char *path, const char *tmp,
+                                      const void *buf, uint32_t len);
+int32_t (*a7c_ui_svc_test_fs_mkdir)(const char *path);
+int32_t (*a7c_ui_svc_test_fs_sync)(const char *path);
+int32_t (*a7c_ui_svc_test_sd_mounted)(void);
+int32_t (*a7c_ui_svc_test_sd_list)(const char *dir, A7cUiSdEnt *out,
+                                   uint32_t cap, uint32_t *count);
+int32_t (*a7c_ui_svc_test_sd_stat)(const char *path, uint32_t *size);
+int32_t (*a7c_ui_svc_test_sd_read)(const char *path, uint32_t off,
+                                   void *buf, uint32_t cap,
+                                   uint32_t *out_len);
+int32_t (*a7c_ui_svc_test_sd_write)(const char *path, const void *buf,
+                                    uint32_t len);
+int32_t (*a7c_ui_svc_test_sd_remove)(const char *path);
+int32_t (*a7c_ui_svc_test_kmod_load)(const char *path);
+int32_t (*a7c_ui_svc_test_kmod_loaded)(const char *name);
+int32_t (*a7c_ui_svc_test_kmod_ctrl)(uint32_t fd, uint32_t a, uint32_t b);
+void *(*a7c_ui_svc_test_mem_alloc)(uint32_t bytes);
+void (*a7c_ui_svc_test_mem_free)(void *p, uint32_t bytes);
+int32_t (*a7c_ui_svc_test_mem_read)(uint32_t va, void *buf, uint32_t len);
+int32_t (*a7c_ui_svc_test_mem_write)(uint32_t va, const void *buf, uint32_t len);
+int32_t (*a7c_ui_svc_test_mem_protect)(uint32_t va, uint32_t len, uint32_t prot);
+
+static int32_t os_fs_stat(const char *path, A7cUiFsStat *out)
+{
+    if (!a7c_ui_svc_test_fs_stat)
+        return A7C_UI_FS_ERR_IO;
+    return a7c_ui_svc_test_fs_stat(path, out);
+}
+
+static int32_t os_fs_list(const char *path, A7cUiFsEnt *out, uint32_t cap,
+                          uint32_t *count)
+{
+    if (!a7c_ui_svc_test_fs_list)
+        return A7C_UI_FS_ERR_IO;
+    return a7c_ui_svc_test_fs_list(path, out, cap, count);
+}
+
+static int32_t os_fs_read(const char *path, uint32_t off, void *buf,
+                          uint32_t cap, uint32_t *out_len)
+{
+    if (!a7c_ui_svc_test_fs_read)
+        return A7C_UI_FS_ERR_IO;
+    return a7c_ui_svc_test_fs_read(path, off, buf, cap, out_len);
+}
+
+static uint32_t os_uptime_ms(void)
+{
+    return a7c_ui_svc_test_uptime_ms ? a7c_ui_svc_test_uptime_ms() : 0u;
+}
+
+static uint32_t os_wall_s(void)
+{
+    return a7c_ui_svc_test_wall_s ? a7c_ui_svc_test_wall_s() : 0u;
+}
+
+static void os_log_write(uint32_t level, const char *msg)
+{
+    if (a7c_ui_svc_test_log)
+        a7c_ui_svc_test_log(level, msg);
+}
+
+static int32_t os_ipc_send(uint32_t chan, const void *req, uint32_t len)
+{
+    if (!a7c_ui_svc_test_ipc_send)
+        return A7C_UI_IPC_ERR_DOWN;
+    return a7c_ui_svc_test_ipc_send(chan, req, len);
+}
+
+static int32_t os_ipc_poll(uint32_t chan, void *reply, uint32_t cap,
+                           uint32_t *out_len)
+{
+    if (!a7c_ui_svc_test_ipc_poll)
+        return A7C_UI_IPC_ERR_DOWN;
+    return a7c_ui_svc_test_ipc_poll(chan, reply, cap, out_len);
+}
+
+static int32_t os_ipc_status(uint32_t chan, uint32_t *flags, uint32_t *seq)
+{
+    if (!a7c_ui_svc_test_ipc_status)
+        return A7C_UI_IPC_ERR_DOWN;
+    return a7c_ui_svc_test_ipc_status(chan, flags, seq);
+}
+
+static int32_t os_fs2_write(const char *path, const void *buf, uint32_t len)
+{
+    return a7c_ui_svc_test_fs_write
+               ? a7c_ui_svc_test_fs_write(path, buf, len) : A7C_UI_FS_ERR_IO;
+}
+
+static int32_t os_fs2_remove(const char *path)
+{
+    return a7c_ui_svc_test_fs_remove
+               ? a7c_ui_svc_test_fs_remove(path) : A7C_UI_FS_ERR_IO;
+}
+
+static int32_t os_fs2_replace(const char *path, const char *tmp,
+                              const void *buf, uint32_t len)
+{
+    return a7c_ui_svc_test_fs_replace
+               ? a7c_ui_svc_test_fs_replace(path, tmp, buf, len)
+               : A7C_UI_FS_ERR_IO;
+}
+
+static int32_t os_fs2_mkdir(const char *path)
+{
+    return a7c_ui_svc_test_fs_mkdir
+               ? a7c_ui_svc_test_fs_mkdir(path) : A7C_UI_FS_ERR_IO;
+}
+
+static int32_t os_fs2_sync(const char *path)
+{
+    return a7c_ui_svc_test_fs_sync
+               ? a7c_ui_svc_test_fs_sync(path) : A7C_UI_FS_ERR_IO;
+}
+
+static int32_t os_sd_mounted(void)
+{
+    return a7c_ui_svc_test_sd_mounted ? a7c_ui_svc_test_sd_mounted() : 0;
+}
+
+static int32_t os_sd_list(const char *dir, A7cUiSdEnt *out, uint32_t cap,
+                          uint32_t *count)
+{
+    return a7c_ui_svc_test_sd_list
+               ? a7c_ui_svc_test_sd_list(dir, out, cap, count)
+               : A7C_UI_SD_ERR_NOTMOUNT;
+}
+
+static int32_t os_sd_stat(const char *path, uint32_t *size)
+{
+    return a7c_ui_svc_test_sd_stat
+               ? a7c_ui_svc_test_sd_stat(path, size) : A7C_UI_SD_ERR_NOTMOUNT;
+}
+
+static int32_t os_sd_read(const char *path, uint32_t off, void *buf,
+                          uint32_t cap, uint32_t *out_len)
+{
+    return a7c_ui_svc_test_sd_read
+               ? a7c_ui_svc_test_sd_read(path, off, buf, cap, out_len)
+               : A7C_UI_SD_ERR_NOTMOUNT;
+}
+
+static int32_t os_sd_write(const char *path, const void *buf, uint32_t len)
+{
+    return a7c_ui_svc_test_sd_write
+               ? a7c_ui_svc_test_sd_write(path, buf, len)
+               : A7C_UI_SD_ERR_NOTMOUNT;
+}
+
+static int32_t os_sd_remove(const char *path)
+{
+    return a7c_ui_svc_test_sd_remove
+               ? a7c_ui_svc_test_sd_remove(path) : A7C_UI_SD_ERR_NOTMOUNT;
+}
+
+static int32_t os_kmod_load(const char *path)
+{
+    return a7c_ui_svc_test_kmod_load
+               ? a7c_ui_svc_test_kmod_load(path) : -1;
+}
+
+static int32_t os_kmod_loaded(const char *name)
+{
+    return a7c_ui_svc_test_kmod_loaded
+               ? a7c_ui_svc_test_kmod_loaded(name) : 0;
+}
+
+static int32_t os_kmod_ctrl(uint32_t fd, uint32_t a, uint32_t b)
+{
+    return a7c_ui_svc_test_kmod_ctrl
+               ? a7c_ui_svc_test_kmod_ctrl(fd, a, b) : -1;
+}
+
+static void *os_mem_alloc(uint32_t bytes)
+{
+    return a7c_ui_svc_test_mem_alloc
+               ? a7c_ui_svc_test_mem_alloc(bytes) : 0;
+}
+
+static void os_mem_free(void *p, uint32_t bytes)
+{
+    if (a7c_ui_svc_test_mem_free)
+        a7c_ui_svc_test_mem_free(p, bytes);
+}
+
+static int32_t os_mem_read(uint32_t va, void *buf, uint32_t len)
+{
+    return a7c_ui_svc_test_mem_read
+               ? a7c_ui_svc_test_mem_read(va, buf, len) : -1;
+}
+
+static int32_t os_mem_write(uint32_t va, const void *buf, uint32_t len)
+{
+    return a7c_ui_svc_test_mem_write
+               ? a7c_ui_svc_test_mem_write(va, buf, len) : -1;
+}
+
+static int32_t os_mem_protect(uint32_t va, uint32_t len, uint32_t prot)
+{
+    return a7c_ui_svc_test_mem_protect
+               ? a7c_ui_svc_test_mem_protect(va, len, prot) : -1;
+}
+#endif

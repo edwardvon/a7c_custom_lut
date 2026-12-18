@@ -59,7 +59,7 @@ def endpoint_stats(pred01: np.ndarray, target01: np.ndarray,
     ``high_clip`` = share of pixels with any channel >= hi (blown to white);
     ``dark_crush`` = share of pixels with all channels <= lo (crushed to black).
     Reported for both prediction and target so the long-tail fidelity gap
-    (docs/31 §7 "端点削波是系统性缺口") is visible in every manifest.
+    (docs/30-色彩与训练/31 §7 "端点削波是系统性缺口") is visible in every manifest.
     """
     p = np.asarray(pred01, np.float64).reshape(-1, 3)
     t = np.asarray(target01, np.float64).reshape(-1, 3)

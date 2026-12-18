@@ -21,22 +21,37 @@ from secrets import token_hex
 
 ROOT = Path(__file__).resolve().parent.parent
 DEVICE_DIR = "/setting/zvc"
+# LUT 数据（包库缓存/暂存/选择状态/配置）独立于插件载荷目录。
+LUT_DATA_DIR = "/setting/a7c"
+LUT_CONFIG = f"{LUT_DATA_DIR}/a7c.cfg"
 PRELOAD = "/etc/ld.so.preload"
 LOCK = f"{DEVICE_DIR}/.maintenance-lock"
 PRELOAD_LINE = b"/setting/zvc/libzvc_preload.so"
 DISABLED = f"{DEVICE_DIR}/a7c.disable"
-BUNDLE = "a7c_looks.bin"
+BUNDLE = "a7c_looks.bin"  # 旧单包回退名；新部署在 SD B:/7CM/LUTSEL/a7c_looks.bin
 # Companion payloads boot loads and verifies (byte count + CRC32) on start.
-COMPANIONS = ("zvc_fl4.ko", "page7.bin", "lut_view.bin")
+COMPANIONS = ("page7.bin", "lut_view.bin")
 # boot_manifest.json keys these payloads by role, not by file name.
-BOOT_KEYS = {"KO": "zvc_fl4.ko", "P7": "page7.bin", "VIEW": "lut_view.bin"}
-FLAT = (BUNDLE, "zvc_boot.elf", "libzvc_preload.so")
+# zvc_fl4.ko 与 a7c_looks.bin 均不再写入 /setting/zvc：LUTSEL.7CM 只从 SD
+# B:/7CM/LUTSEL/ 加载（旧 /setting/zvc 同名文件安装时作为非清单残留清理）；
+# boot 只对 page7/view/preload 做门禁匹配。
+BOOT_KEYS = {"P7": "page7.bin", "VIEW": "lut_view.bin",
+             "PRELOAD": "libzvc_preload.so"}
+FLAT = ("zvc_boot.elf", "libzvc_preload.so")
 FILES = (*COMPANIONS, *FLAT)
 CONFIG = f"{DEVICE_DIR}/zvc.cfg"
 MANIFEST = f"{DEVICE_DIR}/install.json"
 MANIFEST_SCHEMA = "zvc-install/2"
 GUARD = f"{DEVICE_DIR}/a7c_boot.guard"
 GUARD_TMP = f"{DEVICE_DIR}/a7c_boot.guard.new"
+# M2/M3 LUT state names (now under /setting/a7c per pack_store.h; legacy
+# copies may remain under /setting/zvc): pack directory, staging directory,
+# active pack name, per-recipe tuning and per-pack selection memory.
+# install/prune must preserve all of it and migrate_lut_data copies it over.
+STATE = ("packs", "import", "last-sd-lut", "look_adj.bin", "pack_sel.bin")
+# Atomic-replace temp files; harmless leftovers that prune may remove.
+STATE_TMP = ("last-sd-lut.tmp", "look_adj.tmp", "pack_sel.tmp", "look_adj.bin.tmp",
+             "pack_sel.bin.tmp")
 # Files a manual boot-loader run leaves outside /setting/zvc. /tmp is a
 # persistent vfat, so cleanup must remove these too.
 RUNTIME_RESIDUE = ("/tmp/zvc_boot.log", "/tmp/zvc.boot.lock")
@@ -175,11 +190,9 @@ def read_payloads(directory, allow_boot_mismatch=False):
         data = (directory / name).read_bytes()
         actual = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
         if entries[name] != actual:
-            hint = (
-                "; if you replaced prebuilt/a7c_looks.bin by hand, re-seal with "
-                "python tools/make_prebuilt.py --refresh"
-            ) if name == BUNDLE else ""
-            raise ValueError(f"payload SHA-256 or length mismatch: {name}{hint}")
+            raise ValueError(
+                f"payload SHA-256 or length mismatch: {name}; "
+                "rebuild with python tools/build_all.py --prebuilt")
         payloads[name] = data
     if allow_boot_mismatch:
         return payloads
@@ -414,12 +427,14 @@ def prune_after_install(camera):
     """Delete legacy release dirs and leftovers once the new install is verified.
 
     Only called after promotion, so a failed install never loses the previous
-    files. User state (zvc.cfg, a7c.disable, install.json, the look bundle)
-    and the live flat files survive; the legacy releases/ tree, backup/staging
-    leftovers and the boot fuse are removed.
+    files. User state (legacy zvc.cfg, a7c.disable, install.json, the look
+    bundle, boot guard and legacy STATE names under /setting/zvc) and the
+    live flat files survive;
+    the legacy releases/ tree, backup/staging leftovers, temp files and the
+    boot fuse are removed.
     """
-    keep = {posixpath.basename(p) for p in (CONFIG, DISABLED, MANIFEST, LOCK)}
-    keep |= set(FILES)
+    keep = {posixpath.basename(p) for p in (CONFIG, DISABLED, MANIFEST, LOCK, GUARD, GUARD_TMP)}
+    keep |= set(FILES) | set(STATE)
     stale = [
         f"{DEVICE_DIR}/{entry}"
         for entry in device_entries(camera) or ()
@@ -436,7 +451,7 @@ def remove_leftovers(camera):
     paths = [
         f"{DEVICE_DIR}/{entry}"
         for entry in device_entries(camera) or ()
-        if entry.startswith(("backup-", "stage-", ".install-"))
+        if entry.startswith(("backup-", "stage-", ".install-", "preload-"))
     ]
     remove_paths(camera, paths)
     if paths:
@@ -468,8 +483,10 @@ def installed_matches(camera, payloads, replace_bundle=False, skip_preload=False
         entries = device_entries(camera)
     if entries is None:
         return False
-    allowed = set(FILES) | {posixpath.basename(p) for p in (CONFIG, DISABLED, MANIFEST, LOCK, GUARD, GUARD_TMP)}
-    if any(e not in allowed and not e.startswith(("backup-", "stage-")) for e in entries):
+    allowed = set(FILES) | set(STATE) | set(STATE_TMP) | {
+        posixpath.basename(p) for p in (CONFIG, DISABLED, MANIFEST, LOCK, GUARD, GUARD_TMP)}
+    if any(e not in allowed and not e.startswith(("backup-", "stage-", ".install-", "preload-"))
+           for e in entries):
         return False
     preload = snapshot.get(PRELOAD) or b""
     if not skip_preload and PRELOAD_LINE not in {line.strip() for line in preload.splitlines()}:
@@ -490,14 +507,21 @@ def cleanup(camera, dry_run=False):
     """Remove every file this installer may have left behind.
 
     The manifest is used as a checklist; missing or damaged manifests fall back
-    to deleting every entry under /setting/zvc. Paths recorded outside the
-    device directory are ignored.
+    to deleting every entry under /setting/zvc and /setting/a7c. Paths recorded
+    outside the device directory are ignored.
     """
     entries = device_entries(camera)
     manifest = read_manifest(camera) if entries is not None else None
     removed = []
     for entry in entries or ():
         path = f"{DEVICE_DIR}/{entry}"
+        if not dry_run:
+            print(f"Removing {path}", flush=True)
+            remove_tree(camera, path)
+        removed.append(path)
+    lut_entries = list_dir(camera, LUT_DATA_DIR)
+    for entry in lut_entries or ():
+        path = f"{LUT_DATA_DIR}/{entry}"
         if not dry_run:
             print(f"Removing {path}", flush=True)
             remove_tree(camera, path)
@@ -526,6 +550,8 @@ def cleanup(camera, dry_run=False):
         preload = preload_has_line(camera)
     if entries is not None and not dry_run:
         remove_tree(camera, DEVICE_DIR)
+    if lut_entries is not None and not dry_run:
+        remove_tree(camera, LUT_DATA_DIR)
     for path in RUNTIME_RESIDUE:
         if camera.digest(path) is None:
             continue

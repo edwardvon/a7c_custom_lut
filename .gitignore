@@ -3,6 +3,9 @@ tmp/
 baseline/
 reports/
 new_training/real_frames/
+# v11 副本管线的数据/工具挂载点（junction，指向 new_training 内的原目录，不入库）
+new_training_v11/real_frames/
+new_training_v11/vendor/
 looks/a-18.bin
 
 # ---- 固件原文件（约 31 MB，不可发布，仅本地保留）----
@@ -11,10 +14,12 @@ source/viewUnified2.so
 source/string_simplifiedchinese.uxc
 
 # 训练材料 / 离线标定（内部研究资料，不随仓库发布）
+training/data/
 training/
 # 构建产物（全部可由源码重建：目标文件、ELF、.ko、载荷 bin、manifest、生成的 .h）
 src/*/build/
-# 第7页签 shim 的产物与部署暂存都在源码旁（deploy_page7.py 读 manifest/regions，暂存走 build/staging）
+build/zca*
+# 第7页签 shim 的产物与调试暂存都在源码旁（旧 L3 部署脚本已移除，正式注入走 zvc_boot）
 src/page7_menu/shim/build/
 src/page7_menu/shim/regions/
 src/page7_menu/shim/shim_manifest.json

@@ -1,0 +1,44 @@
+# SD 动态模块索引（`B:/7CM/MODS/*.7CM`）
+
+> 状态：2026-12-18（Host ABI v7，分支 `port-upstream-v0.4.1`）。本目录源码由
+> `tools/build_ui_mod.py` 独立编译为无 libc、仅 `R_ARM_RELATIVE` 重定位的 `.7CM` 容器，
+> 放到 SD 卡 `B:/7CM/MODS/` 后由 `ui_core` 动态装载；与基座、page7、FL4 无需一起重编。
+
+## 当前模块
+
+| 模块 id | SD 文件 | 源码 | 策略 | 形态 / page7 入口 | 资源预算 | 当前容器 / md5 | 说明文档 |
+|---|---|---|---|---|---:|---|---|
+| `lutsel` | `LUTSEL.7CM` | `src/mods/lutsel/` | **boot**（`flags=1`，导出 `a7c_mod_init`） | `VIEW`「LUT选择」route=1 order=10 | 4096 | 30732 B / `f8e203ca96167c1f9031d7b80162f7c2` | [lutsel/README.md](lutsel/README.md) |
+| `lutmgr` | `LUTMGR.7CM` | `src/mods/lutmgr/` | on_demand | `PAGE`「LUT管理」route=0 order=20 | 12288 | 25964 B / `fe2c0d6866f1f7d6c115a61bbb473332` | [lutmgr/README.md](lutmgr/README.md) |
+| `lcd_cal` | `LCDCAL.7CM` | `src/mods/lcd_cal/` | on_demand | `HUD` / page7「LCD校准」PAGE order=30 | 0 | 21464 B / `0194186155ae3b466c3b8b846d332529` | [lcd_cal/README.md](lcd_cal/README.md) |
+| `wifi_shell` | `WIFI.7CM` | `src/mods/wifi_shell/` | on_demand | `PAGE` / page7「Wi-Fi」route=0 order=40 | 12288 | 33340 B / `3765e9d9aba37cae59ebff94139af33f` | [wifi_shell/README.md](wifi_shell/README.md) |
+
+> 入口 ≤3 条时直列；当前 4 条入口时 page7 显示 `LUT选择`、`LUT管理` +「更多功能」，hub 列出
+> `LUT管理`/`LCD校准`/`Wi-Fi`（VIEW-only 的 `LUT选择` 不进入 hub）。无模块时第 7 页签仍保留并显示
+> 一行不可操作提示。模块说明与接口契约见
+> [40](../../docs/40-UI与菜单/40-自绘菜单核心与模块接口设计.md)、
+> [41](../../docs/40-UI与菜单/41-自绘菜单模块接口说明.md)、
+> [42 §8](../../docs/40-UI与菜单/42-自绘模块动态加载与解耦方案.md)、
+> [43](../../docs/40-UI与菜单/43-动态菜单与page7直列入口方案.md)。
+
+## 接入与部署约定
+
+1. **接入形态**：先按 [42 §8](../../docs/40-UI与菜单/42-自绘模块动态加载与解耦方案.md) 选型
+   （A 自带后端 PAGE / B 共享服务 / C 取景 HUD / D 原生 VIEW 接管 / E 命令型 CMD）；描述符为 44 B
+   `A7cUiModule`，可选导出 `a7c_mod_page7`、`a7c_mod_init`、`a7c_mod_hooks`、`a7c_mod_cmds`。
+2. **依赖声明**：用 v7 通用服务时在模块内声明 `#define A7C_UI_MOD_SERVICES {{服务ID, 最低版本}, ...}`；
+   运行期通过 `a7c_ui_service_get()` 判空调用，不直接做文件/网络 I/O。
+3. **红线**：只 include `ui_core` 公共头（`zvc_ui.h`/`zvc_ui_widget.h`/`a7c_ui_mod.h`），不互相 include/调用；
+   不用 libc/浮点/线程/阻塞 I/O/VLA；动态内存仅 `a7c_ui_mem_alloc` 且不超 `ram_budget`；
+   文案三语（`ZVC_TXT_*` 或 `title_register`）；控件数不超描述符预算。
+4. **构建**：
+   ```powershell
+   python tools\build_ui_mod.py src\mods\lutsel    # → build/ui_mods/lutsel.7CM + lutsel.json
+   python tools\check_ui_modules.py                # 静态门禁（头/服务/预算/段约束）
+   python -m unittest discover -s tools -p "test_*.py"
+   ```
+5. **部署**：把 `build/ui_mods/<id>.7CM` 改名为 SD 8.3 大写文件名放到 `B:/7CM/MODS/`
+   （`LUTSEL.7CM`、`LUTMGR.7CM`、`LCDCAL.7CM`、`WIFI.7CM`），冷重启/重开菜单生效；
+   旧的单一 `LUT.7CM` 已退役，需删除。
+6. **独立边界**：模块间不共享内存；LUT 两模块只通过 `/setting/a7c/look.conf` 协作；FL4 由 LUTSEL 按需
+   从 `B:/7CM/LUTSEL/zvc_fl4.ko` 经 KMOD 服务加载，LUTMGR/LCDCAL/WIFI 不加载 FL4、不碰 viewUnified2 面板。

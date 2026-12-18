@@ -1,8 +1,15 @@
+# zvc_boot
 # zvc_boot：注入引导与运行时回滚
 
+> 2026-12-18 架构更新：boot 不再加载 `zvc_fl4.ko`、不读 LUT 包、不灌 catalog、不播种 LUT `LvState`；
+> 基座只注入 page7 菜单与通用 VIEW 转发壳（36 B `ZvcUiRouteState` + 32 B binding），LUT 选择/管理与
+> FL4 装载均在 SD `.7CM` 模块中完成。部分旧尺寸表为历史记录，现行实现见
+> [AGENTS.md](../../AGENTS.md) 与 [46](../../docs/40-UI与菜单/46-LUT架构划分与基座边界方案.md)。
+
 本组件负责在 A7C（ILCE-7C）固件运行期完成一次原子注入：从一个 45 秒窗口内把
-`zvc_boot.elf` fork 出去，检测宿主 manifest，截停 `im.elf`，给菜单和 LUT 面板打补丁，
-装载 `zvc_fl4.ko`，最后依据 guard 决定提交或整体回滚。
+`zvc_boot.elf` fork 出去，检测宿主 manifest，截停 `im.elf`，给 page7 菜单与通用 VIEW
+转发壳打补丁（LUT 面板站点/FL4 装载由 SD `LUTSEL.7CM` 负责），最后依据 guard 决定提交
+或整体回滚。
 
 本文件是 `docs/` 内部笔记的组件级归档；证据与推导过程仍在 `docs/`，本文件只保留结论与来源。
 
@@ -10,12 +17,13 @@
 
 | 产物 | 大小 | MD5 | 说明 |
 |---|---:|---|---|
-| `build/libzvc_preload.so` | 2852 B | `5b2e0824dc29183c89a9abf9f284f026` | 伪装 resolver，`DT_INIT=0x244` |
-| `build/zvc_boot.elf` | 17664 B | `4262d542c7265fd1dadf72c6015984e8` | 注入主体，`ZVC_HAVE_INJECT=1` |
+| `build/libzvc_preload.so` | 58560 B | `520a5f3913c9fb64152287e3bd3c217c` | 预加载基座（通用服务 + VIEW 转发 + 36 B 路由状态） |
+| `build/zvc_boot.elf` | 18128 B | `4fd959270843c5867c1f14f991651734` | 注入主体，`ZVC_HAVE_INJECT=1` |
 | `build/boot_manifest.json` | — | — | 门址、payload 大小/CRC 与校验结果 |
 
-安装目录固定为 `/setting/zvc/`，模块、菜单与面板三个载荷都平铺在这里；
-payload 不齐时 `ZVC_PAYLOAD_READY=0`，启动器不进入注入流程。
+安装目录固定为 `/setting/zvc/`，四个持久化载荷（`libzvc_preload.so` / `zvc_boot.elf` /
+`page7.bin` / `lut_view.bin`）平铺在这里；payload 不齐时 `ZVC_PAYLOAD_READY=0`，启动器不进入注入流程。
+`zvc_fl4.ko` 与 LUT 数据已改由 SD `B:/7CM/LUTSEL/` 与 SD `.7CM` 模块负责，不再属于 boot 载荷。
 
 ## 实现路径
 
@@ -47,41 +55,32 @@ guard/log/disable 路径在 `boot_cfg.h` 编译期固定（`/setting/zvc/a7c_boo
 
 1. 读 guard（28 B，magic `ZVCG`+`RD01`，version=1，带 CRC32）。`pending_cnt >= 2` 或 `disabled`
    则跳过本次激活；未完成记录只用于熔断，不参与回滚（重启后补丁本就不存在）。
-2. 从 `/setting/zvc/` 读 `zvc_fl4.ko`/`page7.bin`/`lut_view.bin`，大小与 CRC 必须匹配。
+2. 从 `/setting/zvc/` 读 `page7.bin`/`lut_view.bin`/`libzvc_preload.so`，大小与 CRC 必须匹配（`zvc_fl4.ko` 已迁出）。
 3. 找 `im.elf` 的 pid 与 `viewUnified2.so` 映射基址（`/proc/<pid>/maps`），校验 view 基址 = `0x16529000`。
 4. 首次截停：`SIGSTOP` 后轮询 `/proc/<pid>/task/*/status` 的 `State:T`，直到进程真正停住。只停一次，停住后不再改状态。
 5. 校验两批补丁窗口：
    - av-cam 4 个物理窗口，走 `/dev/mem`，物理地址 = VA − `0x60000000`；
    - viewUnified2 8 个偏移窗口，走 `/proc/<pid>/mem`，偏移 = VA − `0x16529000`。
-6. 打补丁前保存原始字节，写入 journal（24 条槽、24 KB，含长度与摘要）；随后注入第 7 页签分片、面板、`init_module`。
+6. 打补丁前保存原始字节，写入 journal（24 条槽、24 KB，含长度与摘要）；随后注入第 7 页签五分片、通用 VIEW 转发壳与 setText/row_draw/CautionConfig/enter 桩（LUT 面板五站点注入与 FL4 加载已迁至 `LUTSEL.7CM`）。
 7. 校验成功：写 guard 成功，清空 journal；校验失败：按 journal 逆序恢复，回滚失败保持 `SIGSTOP` 冻结，不启动。
 
-关键阶段函数：`guard_*`、`gate_sites()`、`gate_ui()`、`journal_*`、`inject_ui()`、`install_payload()`、
-`feed_catalog()`、`feed_names()`、`rollback()`。
+关键阶段函数：`guard_*`、`gate_sites()`、`gate_ui()`、`journal_*`、`inject_ui()`、`rollback()`。
+LUT 包解析、catalog/名字喂入、`MASK` 色度开关与 `install_module` 已迁至 `LUTSEL.7CM`（详见
+[docs/40-UI与菜单/47](../../docs/40-UI与菜单/47-LUT选择与LUT管理说明.md)）。
 
-### 3. 面板注入与数据喂入
+### 3. UI/VIEW 注入（LUT 面板与数据喂入已迁出）
 
 - `inject_ui()`：先断言 view 基址 `0x16529000`、libObj 基址期望值、五个分片洞 + 两个矩形槽 + 面板 cave 全零；
-  按 `ra→rb→rc→rbig→rd` 写分片，再把 `g_cfg` 的五个运行期指针（`fn_open_view`、LvState、`fn_patch_rows`、
-  `armed_off`、`fn_reload`）填进 `rd`；最后依次装 setText / row_draw / CautionConfig / enter 桩，
-  set_root 在最后写入，用于激活载荷。
-- 面板 cave：`0x9E40A8`，配额 8632 B（当前 blob 8508 B）；`rbig` 分片洞紧随其后
+  按 `ra→rb→rc→rbig→rd` 写分片，再把 `g_cfg` 的运行期字段（`fn_open_view`、通用路由状态、`armed_off`、
+  `fn_page7_entries`）填进 `rd`；再装通用 VIEW 转发壳与 setText / row_draw / CautionConfig / enter 桩，
+  set_root 在最后写入，用于激活载荷。boot 不写 LUT 面板状态初值。
+- 面板 cave：`0x9E40A8`，配额 8632 B（当前通用 `lut_view_v2` 壳 1684 B）；`rbig` 分片洞紧随其后
   `0x9E6260` 起 3368 B，两者共占 12000 B 零区。
-- 第 7 页签分片：`ra` 891/1331、`rb` 1054/1314、`rc` 1046/1314、`rbig` 2606/3368、`rd` 1102/1298（写入/洞长），
-  合计 6699 B；`rd` 是唯一 rw 页，boot 注入前不需要额外 mprotect。
-- `feed_catalog()`：解析 `a7c_looks.bin`（`ZVLOOK01`）。头部 20 B（magic/version/count/entry size），
-  末尾 4 B CRC32。v1 单条 2156 B，装 2048 B 包；v2（version 2 / 2204 B）在尾部追加
-  48 B `base/Δ1/Δ2`，装 2096 B 包。逐条校验 entry 尾部 CRC 后装包：
-  `slot_idx`=序号、`grid_enabled`=entry+100 的 bit0、`matrix`=entry+112（18 B）、
-  `coef`=entry+132（16 B）、`gamma96`=entry+148（384 B）、`grid1620`=entry+532（1620 B）。
-  通道顺序是 `MATCH(digest)` → `count` 封包 → 逐槽 `LOAD` → `COMMIT(digest)`；
-  任一步失败或槽数不足都 `ABORT`。`digest` 不是末尾 CRC32（那是残差常数），
-  而是 `crc32(头 12 B + 每条 entry 尾 CRC 字)`，见 `looks_digest()` 与
-  `docs/archive/60-M8M10-热加载与刷新/26-LUT热加载-菜单刷新与结果弹层-方案与验收.md` §12。
-- v2 包 `COMMIT`（或 `MATCH`）成功后额外写 `MASK=0x2f`（四路 + 三组色度），这就是
-  跨重启的持久开关；`/setting/zvc/a7c.notri` 存在时只写 `0x0f`。v1 包不写，保持默认。
-- `feed_names()`：把每条 entry+32 的名字写进 LvState `+0x2F4` 起的 19×32 B 名字槽，
-  从槽 1 开始，按整 UTF-8 字符截断到 31 B。
+- 第 7 页签分片：`ra` 395/1331、`rb` 698/1314、`rc` 834/1314、`rbig` 2032/3368、`rd` 899/1298（写入/洞长），
+  合计 4858 B；`rd` 是唯一 rw 页，boot 注入前不需要额外 mprotect。
+- LUT 包校验、catalog/名字喂入、v2 三组动态色度 `MASK` 与 FL4 模块加载由 SD `LUTSEL.7CM` 在
+  `a7c_mod_init` / 面板进入时完成；基座与 boot 均不读写这些 LUT 语义数据。旧 `feed_catalog()` /
+  `feed_names()` / `LvState` 描述见历史文档 [47](../../docs/40-UI与菜单/47-LUT选择与LUT管理说明.md) 与 archive。
 
 ## 关键参数与来源
 
@@ -89,14 +88,14 @@ guard/log/disable 路径在 `boot_cfg.h` 编译期固定（`/setting/zvc/a7c_boo
 |---|---|---|
 | 物理映射 | av-cam 物理地址 = VA − `0x60000000`（映像基址 `0x635C6000` 对应 phys `0x035C6000`） | `docs/20-.../01`，M1 地址基线 |
 | viewUnified2 基址 | `0x16529000` | `docs/30-.../03`，静态定位与 checksum 锁定 |
-| 菜单 cave（退役） | base `0x9E217C` / usable `0x530`，仅 `src/style_menu` 历史产物使用 | `docs/30-.../02` |
+| 菜单 cave（退役） | base `0x9E217C` / usable `0x530`，仅已删除的 `src/style_menu` 历史产物使用 | `docs/30-.../02` |
 | 面板 cave | base `0x9E40A8`，8632 B | `docs/30-.../02` |
 | 补丁窗口数 | av-cam 4 + view 8 | `build_cfg.h` 由 `boot_manifest.json` / 各 manifest 生成 |
 | journal | 24 条，24576 B | `docs/30-.../00` |
 | guard | 28 B，magic/version/pending/last_stage/CRC32 | `src/zvc_boot/zvc_guard.h` |
 | 失败阈值 | `pending_cnt >= 2` 置停产 | 同上 |
 | 截停方式 | `SIGSTOP` + `State:T` 轮询 | `docs/30-.../03` |
-| payload 尺寸/CRC | P7 6699/`0x590492d1`，VIEW 8508/`0xdde10383`，KO 16200/`0xfbe2c948` | `src/zvc_boot/build/boot_cfg.h` |
+| payload 尺寸/CRC | P7 4858/`0x46545241`，VIEW 1684/`0xc8b327fc`，PRELOAD 58560/`0xbad3a1a5` | `src/zvc_boot/build/boot_cfg.h` |
 
 所有窗口和尺寸都由构建脚本从 manifest 重新推导并再次核对，不允许手工抄地址：
 `build_boot.py` 生成 `boot_cfg.h`/`ui_plan.h` 时会断言 gate 数量、cave 零值、reloc 落在 blob 内。

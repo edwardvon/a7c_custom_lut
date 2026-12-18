@@ -81,7 +81,7 @@ def read_sites(image: bytes):
                 "name": row["name"], "va": va, "len": plen, "orig": orig,
                 "branch_target": row["branch_target"],
             }
-    assert len(rows) == 4, f"expected 4 patch sites, got {len(rows)}"
+    assert len(rows) == 7, f"expected 7 patch sites, got {len(rows)}"
     return rows
 
 
@@ -116,8 +116,9 @@ def generate_grid_perm_header(perm):
 
 
 def generate_header(sites):
-    order = [("COORD", "coord"), ("GRID", "grid"), ("PGAMMA", "pgamma"),
-             ("PHOTO_GAMMA", "photo_gamma")]
+    order = [("COORD", "coord"), ("COORD_ENTRY", "coord_entry"), ("GRID", "grid"),
+             ("PGAMMA", "pgamma"), ("PHOTO_GAMMA", "photo_gamma"),
+             ("EC_GAMMA", "ec_gamma"), ("EC_RETURN", "ec_return")]
     out = ["#pragma once\n", "#include <stdint.h>\n\n",
            "/* Generated from src/sites/av-cam-sites.tsv + av-cam.bin; do not edit. */\n"]
     for name, macro in order:
@@ -279,7 +280,9 @@ def main():
                        "kallsyms_lookup_name}",
                        "no trampoline cave: gamma hook on callee entry 0x63c43778",
                        "M5.5 double-buffer + seqlock; M5.6 fd 0x7e57-0x7e5e",
-                       "M6 catalog: 18 x 2048B slot packets, CRC32 digest commit"],
+                       "M6 catalog: 18 x 2048B slot packets, CRC32 digest commit",
+                       "M1 EC Gamma: 7 sites incl. EC_GAMMA 0x63bf490a / EC_RETURN 0x63bf4d20 / "
+                       "COORD_ENTRY 0x63dfd1d8 style immunity"],
         "elf": info,
     }
     (OUT / "fl4_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")

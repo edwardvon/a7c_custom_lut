@@ -8,7 +8,7 @@ RENDERED the retrained model's output for the same look
 Outputs tmp/retrain18_editdcp/compare/slot<NN>_<name>.jpg and an extra FL2
 old-vs-new sheet.  Read-only with respect to the camera.
 
-Notes (docs/14 §6.9-6.10):
+Notes (docs/30-色彩与训练/14 §6.9-6.10):
 * export JSON's coef8 is model-domain; offline rendering must use it as-is.
   --coef-rot exists only to reproduce the device-domain diagnostic and tints green.
 * retrain18_linear bundles were fitted with the "linear" grid model, so pass

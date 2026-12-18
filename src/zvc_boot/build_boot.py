@@ -29,6 +29,8 @@ IMAGE = ROOT / "source" / "av-cam.bin"
 PAGE7_MANIFEST = ROOT / "src" / "page7_menu" / "shim" / "shim_manifest.json"
 VIEW_MANIFEST = ROOT / "src" / "lut_view_v2" / "build" / "lut_view_v2_manifest.json"
 VIEW_LIB = ROOT / "source" / "viewUnified2.so"
+PRELOAD_MANIFEST = OUT / "preload_manifest.json"
+PRELOAD_SO = OUT / "libzvc_preload.so"
 
 IMG_VA_BASE = 0x635C6000
 IMG_PHYS_DELTA = 0x60000000
@@ -38,13 +40,13 @@ IMG_PHYS_DELTA = 0x60000000
 P7_BUNDLE = OUT / "page7.bin"
 
 PAYLOADS = {
-    "KO": ROOT / "src" / "fl4_kmod" / "build" / "zvc_fl4.ko",
     "P7": P7_BUNDLE,
     "VIEW": ROOT / "src" / "lut_view_v2" / "build" / "lut_view_v2.bin",
 }
 
 LIB_OBJ_BASE = 0x063DA000
 LIB_OBJ_OPEN_VIEW = 0x140DDC
+DEFERRED_BASE = 0x30000000
 
 
 def zig_path():
@@ -112,32 +114,29 @@ def read_gates(image: bytes):
             assert image[poff:poff + plen] == orig, f"{row['name']}: patch site differs"
             rows.append({"name": row["name"], "va": va, "n": n, "bytes": gate,
                          "patch_va": pva, "patch_len": plen})
-    assert len(rows) == 4, f"expected the 4 M1.7 sites, got {len(rows)}"
+    assert len(rows) == 7, \
+        f"expected the 7 sites (4 core + EC gamma pair + coord entry), got {len(rows)}"
     return rows
 
 
 def read_ui_gates():
-    """UI hook windows live in viewUnified2.so, so boot verifies them through
+    """Page7 hook windows live in viewUnified2.so, so boot verifies them through
     /proc/<pid>/mem at the runtime view base instead of /dev/mem. Bytes come
-    from the M7/M8 manifests, not hand-copied, and are re-checked against the
-    shipped library here."""
+    from the page7 manifest, not hand-copied, and are re-checked against the
+    shipped library here.  viewUnified2 面板五站点由 LUTSEL.7CM 自行门禁/注入，
+    boot 不再把面板站点纳入门禁或注入清单（docs/40-UI与菜单/46 §7.5）。"""
     lib = VIEW_LIB.read_bytes()
-    view = json.loads(VIEW_MANIFEST.read_text(encoding="utf-8"))
     p7 = json.loads(PAGE7_MANIFEST.read_text(encoding="utf-8"))
     base = p7["base_va"]
 
-    rows = []
-    for site in view["sites"]:
-        rows.append((site["name"], int(site["va"], 16), site["original"]))
     # page7 view-side hook windows (set_root / row_draw / enter).  The setText
     # stub lives in libObj.so and the CautionConfig hook in another library, so
     # both are verified from absolute VAs inside inject_ui instead.
-    rows.append(("p7_set_root", p7["site"]["hook_va"] - base,
-                 p7["site"]["window_hex"]))
-    rows.append(("p7_row_draw", p7["hook2"]["hook_va"] - base,
-                 p7["hook2"]["window_hex"]))
-    rows.append(("p7_enter", p7["hook5"]["hook_va"] - base,
-                 p7["hook5"]["orig_hex"]))
+    rows = [
+        ("p7_set_root", p7["site"]["hook_va"] - base, p7["site"]["window_hex"]),
+        ("p7_row_draw", p7["hook2"]["hook_va"] - base, p7["hook2"]["window_hex"]),
+        ("p7_enter", p7["hook5"]["hook_va"] - base, p7["hook5"]["orig_hex"]),
+    ]
 
     gates = []
     for name, off, gate_hex in rows:
@@ -147,7 +146,7 @@ def read_ui_gates():
             f"{name}: gate bytes differ from viewUnified2.so"
         gates.append({"name": name, "off": off, "n": len(data), "bytes": data,
                       "occurrences": lib.count(data)})
-    assert len(gates) == 8, f"expected 8 UI hook windows, got {len(gates)}"
+    assert len(gates) == 3, f"expected 3 page7 UI hook windows, got {len(gates)}"
     return gates
 
 
@@ -198,6 +197,20 @@ def generate_ui_plan():
     lib = VIEW_LIB.read_bytes()
     p7 = json.loads(PAGE7_MANIFEST.read_text(encoding="utf-8"))
     view_man = json.loads(VIEW_MANIFEST.read_text(encoding="utf-8"))
+    assert PRELOAD_MANIFEST.exists(), \
+        "missing build/preload_manifest.json: run src/zvc_boot/build_preload.py first"
+    pre_man = json.loads(PRELOAD_MANIFEST.read_text(encoding="utf-8"))
+    pre_so = PRELOAD_SO.read_bytes()
+    assert len(pre_so) == pre_man["bytes"], "preload size != preload manifest"
+    assert hashlib.sha256(pre_so).hexdigest() == pre_man["sha256"], "preload sha256"
+    pre_syms = {k: int(v, 16) for k, v in pre_man["symbols"].items()}
+    for need in ("zvc_ui_route_state", "zvc_ui_binding",
+                 "lv_on_action", "lv_on_exit", "lv_on_cursor", "lv_on_setvis",
+                 "lv_on_render", "zvc_ui_page7_entries"):
+        assert need in pre_syms, f"preload manifest missing symbol {need}"
+    for need in ("lv_on_action", "lv_on_exit", "lv_on_cursor", "lv_on_setvis",
+                 "lv_on_render", "zvc_ui_page7_entries"):
+        assert pre_syms[need] & 1, f"{need} lost Thumb bit in preload manifest"
     bundle = PAYLOADS["P7"].read_bytes()
     view_blob = PAYLOADS["VIEW"].read_bytes()
 
@@ -210,8 +223,6 @@ def generate_ui_plan():
     assert len(view_blob) == view_man["blob_len"], "view blob size != manifest"
     assert hashlib.md5(view_blob).hexdigest() == view_man["blob_md5"], "view blob md5"
     assert set(lib[cave_view:cave_view + len(view_blob)]) == {0}, "view cave not zero in lib"
-    # p7_arm_panel refuses to arm unless the panel blob starts with "LUT2".
-    assert struct.unpack_from("<I", view_blob, 0)[0] == 0x4C555432, "panel LvState magic"
 
     # --- page7 sharded holes ------------------------------------------------
     assert len(bundle) == p7["total_len"], "bundle size != manifest"
@@ -253,11 +264,11 @@ def generate_ui_plan():
         "rd outside the unlocked rw page"
 
     cfg_off = p7["symbols"]["g_cfg"] - vu2
-    assert rd["off"] <= cfg_off and cfg_off + 24 <= rd["off"] + rd["n"], \
+    assert rd["off"] <= cfg_off and cfg_off + 20 <= rd["off"] + rd["n"], \
         "g_cfg outside rd"
     cfg_img = rd["img_off"] + cfg_off - rd["off"]
     assert struct.unpack_from("<I", bundle, cfg_img)[0] == 0x4C555437, "g_cfg magic"
-    assert set(bundle[cfg_img + 4:cfg_img + 24]) == {0}, "g_cfg fields not zero"
+    assert set(bundle[cfg_img + 4:cfg_img + 20]) == {0}, "g_cfg fields not zero"
 
     # --- page7 hook windows -------------------------------------------------
     def target_inside_regions(tgt):
@@ -314,15 +325,81 @@ def generate_ui_plan():
         rects.append((off, body))
     assert len(rects) == 2, f"expected 2 rect slots, got {len(rects)}"
 
-    # --- panel sites --------------------------------------------------------
-    patch_rows = int(view_man["symbols"]["lv_patch_rows"], 16)
-    reload_va = int(view_man["symbols"]["lv_reload_bundle"], 16)
+    # --- panel shell sites (shell-v2: thin shell + deferred preload cells) --
+    assert view_man.get("layout") == "shell-v2", "view manifest is not shell-v2"
     lv_va = vu2 + cave_view
     armed_off = view_man["armed_off"]
-    assert lv_va + 0x100 <= patch_rows < lv_va + 0x2EE0, "patch_rows outside LvState"
-    assert lv_va <= reload_va < lv_va + len(view_blob), "reload symbol outside blob"
-    assert 0 < armed_off < 0x4000, "armed offset"
+    assert armed_off == 0, "route state armed offset must be 0"
+    shell_len = len(view_blob)
+    cell_vas = {k: int(v, 16) for k, v in view_man["cell_vas"].items()}
+    cell_syms = ("lv_fn_on_action", "lv_fn_on_exit", "lv_fn_on_cursor",
+                 "lv_fn_on_setvis", "lv_fn_on_render")
+    assert set(cell_vas) == set(cell_syms), f"unexpected shell cells: {sorted(cell_vas)}"
+    for name in cell_syms:
+        va = cell_vas[name]
+        assert lv_va <= va < lv_va + shell_len, f"{name} outside shell cave: {va:#x}"
+        assert va % 4 == 0, f"{name} cell not word aligned"
+        off = va - lv_va
+        assert view_blob[off:off + 4] == b"\x00\x00\x00\x00", f"{name} cell not zero at build"
     open_view = (LIB_OBJ_BASE + LIB_OBJ_OPEN_VIEW) | 1
+
+    # shell-v2 deferred loader: preload is never mapped into im.elf on A7C
+    # (im.elf starts ~1 s before /etc is mounted), so the shell loader maps
+    # libzvc_preload.so itself at a fixed free base on the first hook call.
+    stage_bind_va = int(view_man["stage_bind_va"], 16)
+    stage_bind_off = int(view_man["stage_bind_off"], 16)
+    stage_state_va = int(view_man["stage_state_va"], 16)
+    stage_state_off = int(view_man["stage_state_off"], 16)
+    binding_size = int(view_man["stage_bind_size"])
+    state_size = int(view_man["stage_state_size"])
+    assert binding_size == 32 and state_size == 36, "stage sizes"
+    assert view_man["state_size"] == state_size, "manifest route state size"
+    assert stage_bind_va == lv_va + stage_bind_off, "stage bind va/off mismatch"
+    assert stage_state_va == lv_va + stage_state_off, "stage state va/off mismatch"
+    assert lv_va <= stage_bind_va and stage_bind_off + binding_size <= shell_len, \
+        "stage bind outside shell"
+    assert lv_va <= stage_state_va and stage_state_off + state_size <= shell_len, \
+        "stage state outside shell"
+    assert set(view_blob[stage_bind_off:stage_bind_off + binding_size]) == {0}, \
+        "stage bind not zero at build"
+    assert set(view_blob[stage_state_off:stage_state_off + state_size]) == {0}, \
+        "stage state not zero at build"
+
+    wrapper_vas = {k: int(v, 16) for k, v in view_man["wrapper_vas"].items()}
+    wrap_names = ("lv_wrap_on_action", "lv_wrap_on_exit", "lv_wrap_on_cursor",
+                  "lv_wrap_on_setvis", "lv_wrap_on_render",
+                  "lv_wrap_page7_entries")
+    assert set(wrapper_vas) == set(wrap_names), f"unexpected wrappers: {sorted(wrapper_vas)}"
+    loader_va = int(view_man["loader_va"], 16)
+    loader_len = int(view_man["loader_len"])
+    assert lv_va <= loader_va < lv_va + shell_len and loader_len > 0, "loader range"
+    for name in wrap_names:
+        va = wrapper_vas[name]
+        assert va & 1, f"{name} lost Thumb bit"
+        assert loader_va <= (va & ~1) < min(loader_va + loader_len, lv_va + shell_len), \
+            f"{name} outside loader: {va:#x}"
+    wrap_page7_entries = wrapper_vas["lv_wrap_page7_entries"]
+
+    # loader config must match the current preload manifest / shipped .so
+    loader_cfg = view_man["loader"]
+    pre_node = view_man["preload"]
+    def_base = int(loader_cfg["base"], 16)
+    def_span = int(loader_cfg["span"], 16)
+    assert def_base == DEFERRED_BASE, f"deferred base {def_base:#x} != {DEFERRED_BASE:#x}"
+    assert def_span % 0x1000 == 0 and 0 < def_span <= 0x100000, "deferred span"
+    assert pre_node["bytes"] == pre_man["bytes"], "view manifest preload bytes != manifest"
+    assert pre_node["md5"] == pre_man["md5"], "view manifest preload md5 != manifest"
+    assert pre_node["sha256"] == pre_man["sha256"], "view manifest preload sha256 != manifest"
+    assert pre_node["symbols"] == pre_man["symbols"], "view manifest preload symbols != manifest"
+    assert pre_node["state_size"] == state_size and pre_node["binding_size"] == binding_size
+    assert pre_node["span"] == pre_man["elf"]["span"] == loader_cfg["span"], "preload span"
+    assert pre_node["segments"] == pre_man["elf"]["segments"], "preload segments != manifest"
+    assert pre_node["reloc_offsets"] == pre_man["elf"]["reloc_offsets"], \
+        "preload reloc offsets != manifest"
+    assert len(pre_node["segments"]) == loader_cfg["segment_count"], "segment count"
+    assert len(pre_node["reloc_offsets"]) == loader_cfg["reloc_count"], "reloc count"
+    assert pre_man.get("state_size") == state_size, "preload manifest route state size"
+    assert pre_man.get("binding_size") == binding_size, "preload manifest binding size"
 
     sites = []
     for site in view_man["sites"]:
@@ -339,19 +416,16 @@ def generate_ui_plan():
         assert int(site["resume_off"], 16) - off >= len(patch), \
             f"{site['name']}: patch overlaps resume target"
         assert patch != stock, f"{site['name']}: patch == stock"
-        assert lv_va <= (struct.unpack_from("<I", patch, 4)[0] & ~1) < lv_va + len(view_blob), \
-            f"{site['name']}: trampoline outside panel cave"
+        assert lv_va <= (struct.unpack_from("<I", patch, 4)[0] & ~1) < lv_va + shell_len, \
+            f"{site['name']}: trampoline outside shell cave"
         sites.append((site["name"], off, patch))
     assert len(sites) == 5, f"expected 5 panel sites, got {len(sites)}"
-
-    active_off = int(view_man["active_word_va"], 16) - lv_va
-    reload_off = reload_va - lv_va
 
     out = [
         "/* Generated by src/zvc_boot/build_boot.py; do not edit.\n",
         " *\n",
-        " * page7 menu (five sharded holes) + LUT panel injection plan for\n",
-        " * viewUnified2.so at its fixed runtime base 0x16529000 (no ASLR). The\n",
+        " * page7 menu (five sharded holes) + generic VIEW shell injection plan\n",
+        " * for viewUnified2.so at its fixed runtime base 0x16529000 (no ASLR). The\n",
         " * absolute targets baked into the patches only hold while inject_ui's\n",
         " * runtime base checks match. Blob bytes stay out of here: boot loads\n",
         " * them from /setting/zvc/ and checks length+CRC first. */\n",
@@ -413,23 +487,66 @@ def generate_ui_plan():
     out.append(",\n".join(rect_entries) + "\n};\n")
     out.append(f"#define ZVC_UI_P7_RECT_COUNT {len(rects)}u\n\n")
 
-    out.append("/* P7Cfg (rd + 0x22): magic is compiled in, boot fills 20 B at +4. */\n")
+    out.append("/* P7Cfg (rd + 0x22): magic is compiled in, boot fills 16 B at +4.\n"
+               " * route_va / page7_entries are computed at runtime from the\n"
+               " * live preload base, so they are NOT baked here. */\n")
     out.append(f"#define ZVC_UI_P7_CFG_OFF 0x{cfg_off:08x}u\n")
-    out.append("#define ZVC_UI_P7_CFG_LEN 20u\n")
+    out.append("#define ZVC_UI_P7_CFG_LEN 16u\n")
     out.append(f"#define ZVC_UI_P7_CFG_OPEN_VIEW 0x{open_view:08x}u\n")
-    out.append(f"#define ZVC_UI_P7_CFG_LV_VA 0x{lv_va:08x}u\n")
-    out.append(f"#define ZVC_UI_P7_CFG_PATCH_ROWS 0x{patch_rows:08x}u\n")
-    out.append(f"#define ZVC_UI_P7_CFG_ARMED_OFF {armed_off}u\n")
-    out.append(f"#define ZVC_UI_P7_CFG_RELOAD 0x{reload_va:08x}u\n\n")
+    out.append(f"#define ZVC_UI_P7_CFG_ARMED_OFF {armed_off}u\n\n")
 
-    out.append("/* LvState seeding (blob-relative offsets) */\n")
-    out.append(f"#define ZVC_UI_LV_ACTIVE_OFF {active_off}u\n")
-    out.append(f"#define ZVC_UI_LV_NUM_SLOTS_OFF {view_man['num_slots_off']}u\n")
-    out.append(f"#define ZVC_UI_LV_NUM_SLOTS {view_man['num_slots_default']}u\n")
-    out.append(f"#define ZVC_UI_LV_NAMES_OFF {view_man['names_off']}u\n")
-    out.append(f"#define ZVC_UI_LV_NAMES_STRIDE {view_man['names_stride']}u\n")
-    out.append(f"#define ZVC_UI_LV_NAMES_COUNT {view_man['names_count']}u\n")
-    out.append(f"#define ZVC_UI_PANEL_RELOAD_OFF 0x{reload_off:x}u\n\n")
+    out.append("/* preload symbol offsets (boot adds the live preload load base;\n"
+               " * Thumb function offsets keep bit0 for blx). */\n")
+    out.append(f"#define ZVC_UI_PRELOAD_ROUTE_OFF 0x{pre_syms['zvc_ui_route_state']:x}u\n")
+    out.append(f"#define ZVC_UI_PRELOAD_BINDING_OFF 0x{pre_syms['zvc_ui_binding']:x}u\n")
+    out.append(f"#define ZVC_UI_PRELOAD_PAGE7_ENTRIES_OFF 0x{pre_syms['zvc_ui_page7_entries']:x}u\n")
+    pre_fn_macros = {
+        "lv_on_action": "ZVC_UI_PRELOAD_ON_ACTION_OFF",
+        "lv_on_exit": "ZVC_UI_PRELOAD_ON_EXIT_OFF",
+        "lv_on_cursor": "ZVC_UI_PRELOAD_ON_CURSOR_OFF",
+        "lv_on_setvis": "ZVC_UI_PRELOAD_ON_SETVIS_OFF",
+        "lv_on_render": "ZVC_UI_PRELOAD_ON_RENDER_OFF",
+    }
+    for sym, macro in pre_fn_macros.items():
+        out.append(f"#define {macro} 0x{pre_syms[sym]:x}u\n")
+    out.append("\n")
+
+    out.append("/* deferred preload loader (shell-v2): the thin shell maps\n"
+               " * libzvc_preload.so itself at a fixed free base; boot seeds the\n"
+               " * staged binding/route state in the cave and writes wrapper VAs\n"
+               " * into the five cells. */\n")
+    out.append("#define ZVC_UI_SHELL_DEFERRED 1\n")
+    out.append(f"#define ZVC_UI_DEFERRED_BASE 0x{def_base:08x}u\n")
+    out.append(f"#define ZVC_UI_DEFERRED_SPAN 0x{def_span:x}u\n")
+    out.append(f"#define ZVC_UI_STAGE_BIND_OFF 0x{stage_bind_off:x}u\n")
+    out.append(f"#define ZVC_UI_STAGE_BIND_VA 0x{stage_bind_va:08x}u\n")
+    out.append(f"#define ZVC_UI_STAGE_BIND_SIZE {binding_size}u\n")
+    out.append(f"#define ZVC_UI_STAGE_STATE_OFF 0x{stage_state_off:x}u\n")
+    out.append(f"#define ZVC_UI_STAGE_STATE_VA 0x{stage_state_va:08x}u\n")
+    out.append(f"#define ZVC_UI_STAGE_STATE_SIZE {state_size}u\n")
+    out.append(f"#define ZVC_UI_WRAP_PAGE7_ENTRIES_VA 0x{wrap_page7_entries:08x}u\n\n")
+
+    out.append("/* thin shell cells (fixed cave VAs; boot writes wrapper or preload\n"
+               " * fn addresses depending on whether preload is mapped). */\n")
+    cell_macro = {
+        "lv_fn_on_action": "ZVC_UI_CELL_ON_ACTION_VA",
+        "lv_fn_on_exit": "ZVC_UI_CELL_ON_EXIT_VA",
+        "lv_fn_on_cursor": "ZVC_UI_CELL_ON_CURSOR_VA",
+        "lv_fn_on_setvis": "ZVC_UI_CELL_ON_SETVIS_VA",
+        "lv_fn_on_render": "ZVC_UI_CELL_ON_RENDER_VA",
+    }
+    for sym, macro in cell_macro.items():
+        out.append(f"#define {macro} 0x{cell_vas[sym]:08x}u\n")
+    out.append("typedef struct { uint32_t cell_va; uint32_t fn_off; uint32_t fn_va; } ZvcUiCellBind;\n")
+    out.append("static const ZvcUiCellBind zvc_ui_cell_binds[] = {\n")
+    binds = []
+    for sym in cell_syms:
+        pre_sym = sym.replace("lv_fn_", "lv_")
+        wrap_sym = "lv_wrap_" + pre_sym[3:]
+        binds.append(f"    {{ 0x{cell_vas[sym]:08x}u, 0x{pre_syms[pre_sym]:x}u, "
+                     f"0x{wrapper_vas[wrap_sym]:08x}u }}")
+    out.append(",\n".join(binds) + "\n};\n")
+    out.append(f"#define ZVC_UI_CELL_BIND_COUNT {len(cell_syms)}u\n\n")
 
     out.append("typedef struct { uint32_t off; uint32_t n; const uint8_t *bytes; } "
                "ZvcUiViewPatch;\n\n")
@@ -438,18 +555,31 @@ def generate_ui_plan():
         array = f"zvc_ui_view_patch_{name}"
         out.append(c_array(array, body))
         entries.append(f'    {{ 0x{off:08x}u, {len(body)}u, {array} }}')
-    out.append("\nstatic const ZvcUiViewPatch zvc_ui_view_patches[] = {\n")
-    out.append(",\n".join(entries) + "\n};\n")
-    out.append(f"#define ZVC_UI_VIEW_PATCH_COUNT {len(sites)}u\n")
+    # 面板五站点由 LUTSEL.7CM 注入：boot 注入清单不再包含它们（保留构建期校验）。
+    out.append("\n/* panel sites moved to LUTSEL.7CM (docs/46 §7.5); table stays empty. */\n")
+    out.append("static const ZvcUiViewPatch zvc_ui_view_patches[] = {\n")
+    out.append("    { 0u, 0u, 0 }\n};\n")
+    out.append("#define ZVC_UI_VIEW_PATCH_COUNT 0u\n")
 
     info = {
         "cave_view_va": hex(lv_va),
+        "shell_len": shell_len,
         "p7_regions": [r["name"] for r in regions],
         "p7_bundle_len": len(bundle),
         "p7_cfg_va": hex(vu2 + cfg_off),
         "panel_sites": [s[0] for s in sites],
         "settext_entry_va": hex(LIB_OBJ_BASE + st_off),
-        "panel_reload_va": hex(reload_va),
+        "preload_route_off": hex(pre_syms["zvc_ui_route_state"]),
+        "preload_binding_off": hex(pre_syms["zvc_ui_binding"]),
+        "cell_vas": {k: hex(v) for k, v in sorted(cell_vas.items())},
+        "shell_deferred": True,
+        "deferred_base": hex(def_base),
+        "deferred_span": hex(def_span),
+        "stage_bind_va": hex(stage_bind_va),
+        "stage_bind_off": hex(stage_bind_off),
+        "stage_state_va": hex(stage_state_va),
+        "stage_state_off": hex(stage_state_off),
+        "wrap_page7_entries_va": hex(wrap_page7_entries),
     }
     return "".join(out), info
 
@@ -468,15 +598,20 @@ def generate_cfg(gates, ui_gates, payloads):
     cfg.append('#define ZVC_PRELOAD_PATH "/setting/zvc/libzvc_preload.so"\n')
     cfg.append('#define ZVC_LOG_PATH    "/tmp/zvc_boot.log"\n')
 
-    ready = all(payloads[k] is not None for k in PAYLOADS)
+    pre_data = PRELOAD_SO.read_bytes() if PRELOAD_SO.exists() else None
+    ready = all(payloads[k] is not None for k in PAYLOADS) and pre_data is not None
     cfg.append(f"#define ZVC_PAYLOAD_READY {1 if ready else 0}\n")
-    cfg.append("#define ZVC_HAVE_INJECT   1 /* L4 end-to-end: boot injects page7 + LUT view */\n")
+    cfg.append("#define ZVC_HAVE_INJECT   1 /* L4 end-to-end: boot injects page7 + generic VIEW shell */\n")
     for key in PAYLOADS:
         data = payloads[key]
         size = len(data) if data else 0
         crc = zlib.crc32(data) if data else 0
         cfg.append(f"#define ZVC_{key}_SIZE {size}u\n")
         cfg.append(f"#define ZVC_{key}_CRC  0x{crc:08x}u\n")
+    pre_size = len(pre_data) if pre_data else 0
+    pre_crc = zlib.crc32(pre_data) if pre_data else 0
+    cfg.append(f"#define ZVC_PRELOAD_SIZE {pre_size}u\n")
+    cfg.append(f"#define ZVC_PRELOAD_CRC  0x{pre_crc:08x}u\n")
 
     cfg.append("\ntypedef struct { const char *name; uint32_t va; uint32_t n; "
                "const uint8_t *bytes; } ZvcGateSite;\n\n")
@@ -565,6 +700,17 @@ def main():
 
     info = verify(ELF)
     data = ELF.read_bytes()
+    payload_gates = {
+        key: {"bytes": len(d) if d else 0,
+              "crc32": f"{zlib.crc32(d) & 0xFFFFFFFF:08x}" if d else None}
+        for key, d in payloads.items()
+    }
+    pre_data = PRELOAD_SO.read_bytes() if PRELOAD_SO.exists() else None
+    if pre_data is not None:
+        payload_gates["PRELOAD"] = {
+            "bytes": len(pre_data),
+            "crc32": f"{zlib.crc32(pre_data) & 0xFFFFFFFF:08x}",
+        }
     manifest = {
         "file": ELF.name,
         "bytes": len(data),
@@ -578,15 +724,13 @@ def main():
         "ui_gates": [{"name": g["name"], "off": hex(g["off"]), "n": g["n"],
                       "occurrences": g["occurrences"]} for g in ui_gates],
         "payload_ready": ready,
-        "payloads": {key: {"bytes": len(data) if data else 0,
-                           "crc32": f"{zlib.crc32(data) & 0xFFFFFFFF:08x}" if data else None}
-                     for key, data in payloads.items()},
+        "payloads": payload_gates,
         "ui_plan": plan_info if ready else None,
         "elf": info,
         "assertions": ["ET_EXEC/EM_ARM/EABI5", "no PT_INTERP", "no dynamic section",
                        "no undefined symbols", "entry=_start",
                        "gate bytes match av-cam.bin", "gate windows globally unique",
-                       "UI gate bytes match viewUnified2.so", "8 UI hook windows",
+                       "UI gate bytes match viewUnified2.so", "3 page7 UI hook windows",
                        "ui_plan: patches != stock", "ui_plan: targets inside shards",
                        "ui_plan: holes/caves zero in lib", "ui_plan: regions disjoint",
                        "ui_plan: g_cfg magic + zero fields inside rd",

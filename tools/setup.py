@@ -135,7 +135,7 @@ def report(state, found):
 RISK_INSTALL = """
 风险提示（持久化安装）：
   * 会写入相机 /setting 分区与 /etc/ld.so.preload，属于持久化改动；
-  * 安装前会删除 /setting/zvc 下的旧版本文件、备份与临时目录（保留 zvc.cfg 与 a7c_looks.bin）；
+  * 安装前会删除 /setting/zvc 下的旧版本文件、备份与临时目录，并把旧 LUT 数据复制迁移到 /setting/a7c（保留 a7c.cfg 与 a7c_looks.bin）；
   * 中途失败会尝试回滚，但请保持 USB/Wi-Fi 连接稳定，不要断电；
   * 安装完成后需手动关机再开机生效，不要用 busybox reboot。
 """.strip()
@@ -150,7 +150,7 @@ RISK_RUNTIME = """
 
 RISK_CLEANUP = """
 风险提示（一键清理）：
-  * 会删除 /setting/zvc 整个目录（含 install.json、zvc.cfg、a7c_looks.bin 与全部备份）；
+  * 会删除 /setting/zvc 与 /setting/a7c 整个目录（含 install.json、a7c.cfg、a7c_looks.bin、包与全部备份；SD 卡 B:/7CM/LUTS 不受影响）；
   * 会移除 /etc/ld.so.preload 中的 zvc 行，并删除 /tmp 下的运行日志；
   * 清理不可撤销，需要重新安装才能恢复自定义 LUT；
   * 清理后请关机再开机回到原厂状态。

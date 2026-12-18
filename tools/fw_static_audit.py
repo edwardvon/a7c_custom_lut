@@ -1,7 +1,7 @@
 """Static (read-only) audit of the A7C 2.02 firmware libraries.
 
 Verifies the reference-library (R2 mlv2) hook table and answers the questions in
-docs/14 (S1-S5).  Nothing here touches a camera or writes device memory.
+docs/30-色彩与训练/14 (S1-S5).  Nothing here touches a camera or writes device memory.
 
 Usage:
   python fw_static_audit.py elf     # ELF layout + symbol inventory

@@ -247,7 +247,7 @@ def polish_joint(lin, target, train, matrix_q10, gamma96, coef8, grid, *,
     # 诊断口径与优化目标一致：同批 train 像素、同一 camera-linear 域（cam 已是
     # lin/FULL14），before/after 都经同一冻结网格。旧写法把已归一化的 cam 再交给
     # ET.student_prefix（内部再 /FULL14）导致 ΔE 虚高 20 倍，且 before 不含网格、
-    # after 含网格，两者不可比（docs/31 E2）。
+    # after 含网格，两者不可比（docs/30-色彩与训练/31 E2）。
     def _diag_chain(mat_q10, gam96, coef_arr):
         mat = np.asarray(mat_q10, np.float64).reshape(3, 3) / 1024.0
         lin_f = cam @ mat.T

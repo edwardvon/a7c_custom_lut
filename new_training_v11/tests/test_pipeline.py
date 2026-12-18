@@ -7,6 +7,7 @@ import calibrate_a7c as CAL  # imported after FT so tools/look is on sys.path
 from pipeline import manifest as MAN
 from pipeline import replay as R
 from pipeline import wb_poly as W
+from pipeline import meta_gate as MG
 from pipeline.grid_perm import PERMUTATION
 from pipeline.split import split_groups
 
@@ -300,3 +301,52 @@ def test_fit18_summarise_includes_holdout_only_when_present():
     assert out["holdout"]["frames"][0]["label"] == "night"
     assert out["holdout"]["aggregate"]["grid_de00_mean"] == pytest.approx(1.5)
 
+
+def _meta(name, iso=100, cct=7900, contrast=0, saturation=0,
+          lens="E 35mm F2.8 F053", black=(512, 512, 512, 512), saved=False,
+          style="Standard", scale=256, k=256):
+    return dict(file=name, iso=iso, cct=cct, contrast=contrast, saturation=saturation,
+                lens=lens, black=list(black), saved_dev=saved, style=style,
+                scale=scale, k=k, dist=0, ca=0, white_level=16383, missing=[],
+                wb_mode=1, wb_gains_rggb=None)
+
+
+def test_meta_gate_groups_and_train_slider_error():
+    train = [_meta("a.arw", 100, 7900), _meta("b.arw", 6400, 3300)]
+    rep = MG.evaluate_frames(train, "train")
+    assert rep["ok"] and rep["by_file"] == {"a.arw": "iso100_daylight",
+                                           "b.arw": "iso6400_warm"}
+    bad = MG.evaluate_frames([_meta("c.arw", contrast=1)], "train")
+    assert not bad["ok"] and any("滑块" in e for e in bad["errors"])
+
+
+def test_meta_gate_holdout_sliders_grouped_not_failed():
+    hold = [_meta("h1.ARW", contrast=-1, lens="Viltrox 50mm F2.0 FE"),
+            _meta("h2.ARW", contrast=0)]
+    rep = MG.evaluate_frames(hold, "holdout")
+    assert rep["ok"]
+    assert rep["by_file"]["h1.ARW"] == "c-1_s0_viltrox_50_f2_0_fe"
+    assert any("非零" in w for w in rep["warnings"])
+
+
+def test_meta_gate_rejects_mixed_black_and_saved_edit():
+    rep = MG.evaluate_frames([_meta("a.arw", black=(512,) * 4),
+                              _meta("b.arw", black=(500,) * 4)], "train")
+    assert not rep["ok"] and any("黑电平" in e for e in rep["errors"])
+    rep2 = MG.evaluate_frames([_meta("c.arw", saved=True)], "train")
+    assert not rep2["ok"] and any("develop settings" in e for e in rep2["errors"])
+
+
+def test_summarise_holdout_includes_groups():
+    import fit_18 as F18
+    protect = [
+        dict(arw="/x/a.ARW", pixels=10, pre_de00=1.0, grid_de00=0.5,
+             grid_de00_p95=0.7, t=0, off_rel=0),
+        dict(arw="/x/b.ARW", pixels=30, pre_de00=1.0, grid_de00=1.5,
+             grid_de00_p95=2.0, t=0, off_rel=0),
+    ]
+    rep = F18.summarise_holdout(protect, {"a.ARW": "lbl-a"},
+                                {"a.ARW": "g1", "b.ARW": "g2"})
+    assert rep["frames"][0]["group"] == "g1"
+    assert rep["groups"]["g1"]["grid_de00_mean"] == 0.5
+    assert rep["groups"]["g2"]["grid_de00_frame_mean"] == 1.5

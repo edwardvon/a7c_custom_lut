@@ -25,11 +25,16 @@ ROOT = Path(__file__).resolve().parent.parent
 
 BUILDS = (
     ("page7_menu", ROOT / "src" / "page7_menu" / "shim" / "build.py"),
+    # preload must precede lut_view_v2: the shell loader header is generated
+    # from preload_manifest.json (segments/relocs/symbols).
+    ("preload", ROOT / "src" / "zvc_boot" / "build_preload.py"),
     ("lut_view_v2", ROOT / "src" / "lut_view_v2" / "build.py"),
     ("fl4_kmod", ROOT / "src" / "fl4_kmod" / "build_fl4.py"),
-    ("preload", ROOT / "src" / "zvc_boot" / "build_preload.py"),
     ("zvc_boot", ROOT / "src" / "zvc_boot" / "build_boot.py"),
 )
+
+# LUTSEL plan header derives from lut_view_v2 manifest + shipped library.
+GEN_LUTSEL = ROOT / "tools" / "gen_lutsel_plan.py"
 
 OUTPUTS = {
     "zvc_fl4.ko": ROOT / "src" / "fl4_kmod" / "build" / "zvc_fl4.ko",
@@ -39,7 +44,8 @@ OUTPUTS = {
     "libzvc_preload.so": ROOT / "src" / "zvc_boot" / "build" / "libzvc_preload.so",
 }
 BOOT_MANIFEST = ROOT / "src" / "zvc_boot" / "build" / "boot_manifest.json"
-BOOT_KEYS = {"KO": "zvc_fl4.ko", "P7": "page7.bin", "VIEW": "lut_view.bin"}
+BOOT_KEYS = {"P7": "page7.bin", "VIEW": "lut_view.bin",
+             "PRELOAD": "libzvc_preload.so"}
 
 
 def gate(path):
@@ -57,6 +63,12 @@ def clean():
 def run(script):
     print(f"==> {script.relative_to(ROOT)}", flush=True)
     subprocess.run([sys.executable, str(script)], cwd=ROOT, check=True)
+
+
+def verify_ui_modules():
+    print("==> tools/check_ui_modules.py", flush=True)
+    subprocess.run([sys.executable, str(ROOT / "tools" / "check_ui_modules.py")],
+                   cwd=ROOT, check=True)
 
 
 def verify():
@@ -93,8 +105,11 @@ def main():
 
     if not args.no_clean:
         clean()
+    verify_ui_modules()
     for _, script in BUILDS:
         run(script)
+        if script.parent == ROOT / "src" / "lut_view_v2":
+            run(GEN_LUTSEL)
     verify()
 
     if args.prebuilt:

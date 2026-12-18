@@ -19,6 +19,22 @@
 #include "build/fl4_sites.h"
 #include "dyn_look.h"
 
+extern int printk(const char *fmt, ...);
+
+/* PP/PE 让位：与上游 v0.4.1 zvc_should_bypass 同语义，非零即暂停 look 覆写。 */
+static inline int zvc_should_bypass(void)
+{
+    return zvc_paused_read() != 0u;
+}
+
+/* ec_gamma_entry 汇编门禁的调用目标：bl 相对调用不占字面量池（加字面量会
+ * 把该函数的 pool 顶出 +-4KB 范围）。 */
+int zvc_paused_peek(void) __attribute__((noinline));
+int zvc_paused_peek(void)
+{
+    return zvc_should_bypass();
+}
+
 /* COORD: the site's 12B are bl #0x63dfd95e | mov r0,r5 | mov r1,r4 |
  * pop.w {r4,r5,r6,lr}; the stock code tail-jumps at site+0xC. */
 #define COORD_CALL   0x63dfd95fu
@@ -38,6 +54,20 @@ _Static_assert(ZVC_PHOTO_GAMMA_VA == PHOTO_GAMMA_ENTRY,
                "photo gamma hook drifted from src/sites/av-cam-sites.tsv");
 _Static_assert(ZVC_PHOTO_GAMMA_LEN == 14u,
                "photo gamma prologue length drifted from src/sites/av-cam-sites.tsv");
+/* M1 EC Gamma: A7C av-cam.bin has the upstream EC Gamma function byte-for-byte.
+ * Patch site/resume addresses are relative to the A7C image base 0x635c6000. */
+#define EC_GAMMA_RESUME 0x63bf4917u
+_Static_assert(ZVC_EC_GAMMA_VA == 0x63bf490au,
+               "EC gamma hook drifted from src/sites/av-cam-sites.tsv");
+_Static_assert(ZVC_EC_GAMMA_LEN == 12u,
+               "EC gamma hook length drifted from src/sites/av-cam-sites.tsv");
+_Static_assert(ZVC_EC_RETURN_VA == 0x63bf4d20u,
+               "EC return hook drifted from src/sites/av-cam-sites.tsv");
+_Static_assert(ZVC_EC_RETURN_LEN == 8u,
+               "EC return hook length drifted from src/sites/av-cam-sites.tsv");
+
+/* Diagnostic pins written by ec_gamma_entry (parity with upstream). */
+volatile uint32_t zvc_last_sampled[4];
 
 static inline void st16(uint32_t a, uint16_t v)
 {
@@ -59,6 +89,126 @@ static void copy_out(uint32_t dst, const int16_t *src, int n)
  * active. Used by T8.4 to apply (native - ref) on top of the look coefs. */
 static uint16_t native_coef_ref[8];
 static int native_coef_ref_valid;
+
+/* 实测（2026-12-14 dmesg）：协调器其实每帧都进来（约 60 Hz），而且在两套
+ * 上下文之间交替（b3=64459120 / 64457ea0）。但它只在「状态变化」时写矩阵，
+ * 所以 look 一关，就没有任何人把 b3+0x50（9 元矩阵）、*(*(B))+0xae（转置副本）、
+ * *(B+8)+0x6a（镜像色度）刷回原厂值，取景器一直沿用上一个 look 的颜色，直到
+ * 原厂风格变化触发重建。这里按上下文分槽保存原厂值，publish(sel=0) 时逐槽写回。
+ * （b3+0x36 由协调器第 2 次调用每帧重写，仍然一并存/写，代价可以忽略。） */
+#define ZVC_NC_CTX 4
+
+typedef struct {
+    uint32_t b3, t, b2;
+    int16_t matrix[9];   /* b3+0x50 的原厂矩阵 */
+    int16_t chroma[8];   /* b3+0x36 的原厂色度 */
+    int16_t wrote[9];    /* 我们最后写进 b3+0x50 的 look 矩阵 */
+    uint8_t mirror;
+    uint8_t valid;
+    uint8_t wrote_valid;
+} ZvcNativeCtx;
+
+static ZvcNativeCtx nc[ZVC_NC_CTX];
+static unsigned int nc_count;
+
+static ZvcNativeCtx *nc_slot(uint32_t b3)
+{
+    for (unsigned int i = 0; i < nc_count; i++)
+        if (nc[i].b3 == b3)
+            return &nc[i];
+    if (nc_count >= ZVC_NC_CTX)
+        return 0;
+    ZvcNativeCtx *c = &nc[nc_count++];
+    for (unsigned int i = 0; i < 9; i++) {
+        c->matrix[i] = 0;
+        c->wrote[i] = 0;
+    }
+    for (unsigned int i = 0; i < 8; i++)
+        c->chroma[i] = 0;
+    c->b3 = b3;
+    c->t = 0;
+    c->b2 = 0;
+    c->mirror = 0;
+    c->valid = 0;
+    c->wrote_valid = 0;
+    return c;
+}
+
+/* 只在 sel==0 时调用：任何情况下都不会把我们自己写进去的 look 值当原厂值。 */
+static void capture_native_color(uint32_t C, uint32_t B, uint32_t b3)
+{
+    int16_t m[9];
+
+    for (unsigned int i = 0; i < 9; i++)
+        m[i] = (int16_t)*(volatile uint16_t *)(uintptr_t)(b3 + 0x50 + 2u * i);
+    /* 启动早期的上下文可能还没有矩阵（全 0）。那种值写回去只会把取景器弄黑。 */
+    if (!m[0] && !m[4] && !m[8])
+        return;
+
+    ZvcNativeCtx *c = nc_slot(b3);
+    if (!c)
+        return;
+    uint32_t b0 = *(volatile uint32_t *)(uintptr_t)B;
+    uint32_t S = C ? *(volatile uint32_t *)(uintptr_t)C : 0;
+    int first = !c->valid;
+
+    c->t = b0 ? *(volatile uint32_t *)(uintptr_t)b0 : 0;
+    c->b2 = *(volatile uint32_t *)(uintptr_t)(B + 0x08);
+    for (unsigned int i = 0; i < 9; i++)
+        c->matrix[i] = m[i];
+    for (unsigned int i = 0; i < 8; i++) {
+        uint16_t v = *(volatile uint16_t *)(uintptr_t)(b3 + 0x36 + 2u * i);
+        c->chroma[i] = (int16_t)v;
+        native_coef_ref[i] = v;
+    }
+    native_coef_ref_valid = 1;
+    c->mirror = (uint8_t)(S && ld8(S + 3) && ld8(S + 1));
+    c->valid = 1;
+    if (first)
+        /* 每个上下文只打一行，作为事后只读核对的锚点。 */
+        printk("zvc: ctx b3=%08x t=%08x b2=%08x m=%d/%d/%d c=%d\n",
+               c->b3, c->t, c->b2,
+               (int)m[0], (int)m[4], (int)m[8], (int)c->chroma[0]);
+}
+
+/* Called from publish() when the selection becomes "off". */
+void zvc_restore_native_color(void)
+{
+    static const uint8_t tidx[9] = { 0, 3, 6, 1, 4, 7, 2, 5, 8 };
+
+    for (unsigned int k = 0; k < nc_count; k++) {
+        ZvcNativeCtx *c = &nc[k];
+        if (!c->valid)
+            continue;
+        /* 原厂已经重建过这段（值不再是我们写的），说明取景器已经拿到原厂色；
+         * 再写一遍既没必要，也可能写到已经换掉的上下文上。 */
+        if (c->wrote_valid) {
+            unsigned int i;
+            for (i = 0; i < 9; i++)
+                if (*(volatile uint16_t *)(uintptr_t)(c->b3 + 0x50 + 2u * i) !=
+                    (uint16_t)c->wrote[i])
+                    break;
+            if (i < 9)
+                continue;
+        }
+        copy_out(c->b3 + 0x50, c->matrix, 9);
+        if (c->t) {
+            for (int i = 0; i < 9; i++)
+                st16(c->t + 0xae + (uint32_t)(2 * i), (uint16_t)c->matrix[tidx[i]]);
+        }
+        copy_out(c->b3 + 0x36, c->chroma, 8);
+        if (c->b2 && c->mirror)
+            copy_out(c->b2 + 0x6a, c->chroma, 8);
+        c->wrote_valid = 0;
+        /* 只读自证：写回后的实际值，事后从 dmesg 核对，不靠肉眼判断取景器。 */
+        printk("zvc: color b3=%08x t=%08x b2=%08x post=%d/%d/%d c=%d/%d\n",
+               c->b3, c->t, c->b2,
+               (int)(int16_t)*(volatile uint16_t *)(uintptr_t)(c->b3 + 0x50),
+               (int)(int16_t)*(volatile uint16_t *)(uintptr_t)(c->b3 + 0x54),
+               (int)(int16_t)*(volatile uint16_t *)(uintptr_t)(c->b3 + 0x58),
+               (int)c->chroma[0], (int)c->chroma[4]);
+    }
+}
 
 /* 10-bit ordinates (0..1023), identical to the blueprint. */
 static const uint32_t stock_gamma10[96] = {
@@ -176,6 +326,154 @@ static int resample_gamma(uint32_t dst_y[96], const uint32_t src_y[96],
     return 1;
 }
 
+int zvc_resample_gamma_g0s1(uint32_t dst_y[96], const uint32_t src_y[96])
+{
+    static const uint32_t G0S1_SEG[9] = { 2u, 2u, 4u, 3u, 4u, 4u, 3u, 3u, 4u };
+    return resample_gamma(dst_y, src_y, G0S1_SEG);
+}
+
+/* M1 EC Gamma hook at 0x63BF490A (A7C mirror of upstream 0x63BE0182,
+ * FUN_63BE0148 -> A7C FUN 0x63BF48D0). Same displaced instruction layout:
+ * r4+0x631/0x633/0x635/0x639/0x636, r5+0x3e3c, sp+32/36.
+ * Zero net stack delta; replays the original 5 instructions last so the CPSR
+ * Z flag for the beq.w at resume 0x63BF4916 is preserved.
+ * PP/PE guard calls zvc_paused_peek() (reads A7C state fields 0x644B62E8 /
+ * 0x644B6244; same nonzero-means-pause semantics as upstream). */
+__attribute__((naked, noinline)) void ec_gamma_entry(void)
+{
+    __asm__ volatile(
+        "push {r0-r3, r12, lr}\n"
+        "bl   zvc_paused_peek\n"
+        "cmp  r0, #0\n"
+        "pop  {r0-r3, r12, lr}\n"
+        "bne  1f\n"
+        "ldrb r0, [r4, #0x631]\n"
+        "ldrb r1, [r4, #0x633]\n"
+        "orr  r0, r0, r1\n"
+        "ldrb r1, [r4, #0x635]\n"
+        "orrs r0, r0, r1\n"
+        "bne  1f\n"
+        "ldrb r0, [r4, #0x639]\n"
+        "cmp  r0, #8\n"
+        "bhi  1f\n"
+        "ldr  r1, =0x1fb\n"
+        "mov  r1, r1, lsr r0\n"
+        "tst  r1, #1\n"
+        "beq  1f\n"
+        "ldrb r1, [r4, #0x636]\n"
+        "cmp  r1, #1\n"
+        "bhi  1f\n"
+        "cmp  r0, #0\n"
+        "cmpeq r1, #1\n"
+        "ldreq r0, =zvc_ec_gamma_g0s1\n"
+        "ldrne r0, =zvc_ec_gamma_std\n"
+        "ldr  r2, =zvc_ec_gamma_state\n"
+        "ldr  r2, [r2]\n"
+        ".inst 0xf57ff05b\n"
+        "tst  r2, #1\n"
+        "beq  1f\n"
+        "and  r3, r2, #6\n"
+        "ldr  ip, =zvc_ec_gamma_guards\n"
+        "add  ip, ip, r3, lsl #1\n"
+        /* A stale state cannot pin a recycled slot: compare its token inside
+         * the same exclusive transaction that increments the reader count. */
+        ".arch armv7-a\n"
+        "2: ldrex r1, [ip]\n"
+        "eor  r3, r1, r2\n"
+        "lsrs r3, r3, #8\n"
+        "bne  3f\n"
+        "and  r3, r1, #255\n"
+        "cmp  r3, #255\n"
+        "beq  3f\n"
+        "add  r1, r1, #1\n"
+        "strex r3, r1, [ip]\n"
+        "cmp  r3, #0\n"
+        "bne  2b\n"
+        ".arch armv5te\n"
+        ".inst 0xf57ff05b\n"
+        /* Use the same settings byte for the stock branch and the pin. The
+         * forced override can replace r6, so it must keep the stock pointer. */
+        "ldr  r3, =0x3e3c\n"
+        "ldr  r1, [r5, r3]\n"
+        "ldrb r3, [r1]\n"
+        "str  r1, [sp, #36]\n"
+        "cmp  r3, #0\n"
+        "ldrne r1, [sp, #32]\n"
+        "cmpne r3, r1\n"
+        "bne  4f\n"
+        "cmp  r3, #0\n"
+        "bne  5f\n"
+        "4:\n"
+        "ldr  ip, =zvc_last_sampled\n"
+        "mov  r1, r2, lsr #8\n"
+        "str  r1, [ip, #4]\n"
+        "str  r1, [ip, #8]\n"
+        "and  r2, r2, #6\n"
+        "mov  r2, r2, lsr #1\n"
+        "ldr  r1, =436\n"
+        "mla  r6, r1, r2, r0\n"
+        "b    6f\n"
+        ".arch armv7-a\n"
+        "3: clrex\n"
+        "b    1f\n"
+        "5: ldrex r1, [ip]\n"
+        "sub  r1, r1, #1\n"
+        "strex r2, r1, [ip]\n"
+        "cmp  r2, #0\n"
+        "bne  5b\n"
+        ".arch armv5te\n"
+        "6: ldr r2, [sp, #36]\n"
+        "mov  r1, r8\n"
+        "b    7f\n"
+        "1:\n"
+        "mov  r1, r8\n"
+        "ldr  r3, =0x3e3c\n"
+        "ldr  r2, [r5, r3]\n"
+        "ldrb r3, [r2, #0]\n"
+        "str  r2, [sp, #36]\n"
+        "7: cmp r3, #0\n"
+        "ldr  ip, =0x63bf4917\n"
+        "bx   ip\n"
+        ".ltorg\n"
+    );
+}
+
+/* The native function keeps r6 through its final read, so the selected
+ * record identifies the pin even when a reader was suspended across writes.
+ * Replaces the 8B EC epilogue at 0x63BF4D20 via literal jump. */
+__attribute__((naked, noinline)) void ec_gamma_return(void)
+{
+    __asm__ volatile(
+        "mrs  ip, cpsr\n"
+        "ldr  r0, =zvc_ec_gamma_std\n"
+        "sub  r1, r6, r0\n"
+        "ldr  r2, =1744\n"
+        "cmp  r1, r2\n"
+        "blo  1f\n"
+        "ldr  r0, =zvc_ec_gamma_g0s1\n"
+        "sub  r1, r6, r0\n"
+        "cmp  r1, r2\n"
+        "bhs  4f\n"
+        "1: ldr r0, =zvc_ec_gamma_guards\n"
+        "ldr  r2, =436\n"
+        "2: subs r1, r1, r2\n"
+        "addhs r0, r0, #4\n"
+        "bhs  2b\n"
+        ".inst 0xf57ff05b\n"
+        ".arch armv7-a\n"
+        "3: ldrex r1, [r0]\n"
+        "sub  r1, r1, #1\n"
+        "strex r2, r1, [r0]\n"
+        "cmp  r2, #0\n"
+        "bne  3b\n"
+        ".arch armv5te\n"
+        "4: mov r0, r8\n"
+        "msr  cpsr_f, ip\n"
+        "add  sp, sp, #156\n"
+        "ldmia sp!, {r4-r11, pc}\n"
+    );
+}
+
 /* Runs once per publish (T5); hooks no longer recompose. */
 void zvc_compose_gamma10(const ZvcLiveSnapshot *live, uint32_t *out)
 {
@@ -199,10 +497,11 @@ void zvc_compose_gamma10(const ZvcLiveSnapshot *live, uint32_t *out)
     }
 }
 
-/* P3 three-group templates (device domain). Δx = native(state) - reference_t;
- * calibrated under tungsten / shade in tools/look/a7c_calibration.json. */
-static const int16_t a7c_delta1[8] = { 12, -12, 20, 2, -5, 12, -7, 4 };
-static const int16_t a7c_delta2[8] = { -21, 37, -66, 41, -3, -13, 19, 3 };
+/* P3 three-group templates (device domain). Δx = native(state) - reference_t.
+ * 与上游静态包一致，look 包里的 Δ1/Δ2 全 0，这里也保持 0：三组选择恒落到
+ * 参考态，选择逻辑保留给将来重新标定用。 */
+static const int16_t a7c_delta1[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+static const int16_t a7c_delta2[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
 
 /* A template must beat the reference by this much (L1, summed over 8 coefs)
  * before it is selected, so small ISO/scene drift at the reference state does
@@ -240,7 +539,7 @@ static const int16_t *a7c_pick_delta(uint32_t b3)
 void stub_coord_c(uint32_t C, uint32_t B)
 {
     ZvcCoordSnapshot live;
-    if (!B || !zvc_read_coord(&live))
+    if (!B || zvc_should_bypass() || !zvc_read_coord(&live))
         return;
 
     uint32_t b3 = *(volatile uint32_t *)(uintptr_t)(B + 0x0c);
@@ -250,17 +549,21 @@ void stub_coord_c(uint32_t C, uint32_t B)
     if (!live.sel) {
         /* T8.3: call 2 of the coordinator (0x63b1626c) rewrites b3+0x36
          * before this site (call 6), so this is the current frame's
-         * state-driven coefficients. Keep them as the adaptive reference. */
-        for (unsigned int i = 0; i < 8; i++) {
-            uint16_t v = *(volatile uint16_t *)(uintptr_t)(b3 + 0x36 + 2u * i);
-            native_coef_ref[i] = v;
-        }
-        native_coef_ref_valid = 1;
+         * state-driven coefficients. Keep them as the adaptive reference.
+         * 同一份采样也作为「关闭 look 时写回原厂色」的缓存：只在这里采，
+         * 任何情况下都不会把我们自己写进去的 look 值当成原厂值。 */
+        capture_native_color(C, B, b3);
         return;
     }
 
     if (live.mask & 1u) {
         copy_out(b3 + 0x50, live.matrix, 9);
+        ZvcNativeCtx *ctx = nc_slot(b3);
+        if (ctx) {
+            for (unsigned int i = 0; i < 9; i++)
+                ctx->wrote[i] = live.matrix[i];
+            ctx->wrote_valid = 1;
+        }
         uint32_t b0 = *(volatile uint32_t *)(uintptr_t)B;
         uint32_t t = b0 ? *(volatile uint32_t *)(uintptr_t)b0 : 0;
         if (t) {
@@ -278,8 +581,9 @@ void stub_coord_c(uint32_t C, uint32_t B)
             const int16_t *out = live.coef;
             if (live.coef_mode == ZVC_COEF_MODE_TRIGROUP) {
                 /* P3: pick the calibrated Δ whose template is closest to this
-                 * frame's native coefs. The reference state (drift 0) wins by
-                 * default, so base+d_ref stays bit-identical to v1. */
+                 * frame's native coefs. Both templates are 0 (upstream form),
+                 * so the reference state always wins and live.coef stays
+                 * bit-identical to v1. */
                 const int16_t *delta = a7c_pick_delta(b3);
                 if (delta) {
                     for (int i = 0; i < 8; i++) {
@@ -316,6 +620,42 @@ void stub_coord_c(uint32_t C, uint32_t B)
             }
         }
     }
+}
+
+/* M1 style immunity: coordinator entry 0x63dfd1d8 runs before Stage1. While a
+ * look is active (ZVC_STYLE_STD_ACTIVE and no PP/PE pause), clear the native
+ * creative style code S+0x2c so Stage1 takes its default Standard branch and
+ * downstream Stage2-6 rebuild standard descriptors instead of B&W/Sepia ones.
+ * The 12B entry patch jumps with bx (LR intact); replay the displaced push and
+ * movs, call the stock Stage1, then resume at 0x63dfd1e5 (mov r1,r4). */
+#define COORD_ENTRY_STAGE1 0x63b18715u
+#define COORD_ENTRY_RESUME 0x63dfd1e5u
+__attribute__((noinline)) void style_std_force_c(uint32_t C)
+{
+    if (!C || !(zvc_ec_gamma_state & ZVC_STYLE_STD_ACTIVE) || zvc_should_bypass())
+        return;
+    uint32_t S = *(volatile uint32_t *)(uintptr_t)C;
+    if (S)
+        *(volatile uint8_t *)(uintptr_t)(S + 0x2c) = 0;
+}
+
+__attribute__((naked, noinline)) void coord_entry_stub(void)
+{
+    __asm__ volatile(
+        "push {r4,r5,r6,lr}\n"
+        "mov  r5, r0\n"
+        "mov  r4, r1\n"
+        "mov  r0, r5\n"
+        "bl   style_std_force_c\n"
+        "mov  r0, r5\n"
+        "mov  r1, r4\n"
+        "ldr  r12, =0x63b18715\n"
+        "blx  r12\n"
+        "mov  r0, r5\n"
+        "mov  r1, r4\n"
+        "ldr  r12, =0x63dfd1e5\n"
+        "bx   r12\n"
+    );
 }
 
 __attribute__((naked, noinline)) void stub_entry(void)
@@ -397,7 +737,7 @@ static int warp_to_native(uint32_t out[96], const uint32_t look[96],
 const uint32_t *photo_gamma_curve(const uint32_t *native, const uint32_t *segment)
 {
     ZvcGammaSnapshot live;
-    if (!native || !zvc_read_gamma(&live) || !live.sel ||
+    if (!native || zvc_should_bypass() || !zvc_read_gamma(&live) || !live.sel ||
         !(live.mask & 4u))
         return native;
     if (known_segments(segment)) {
@@ -453,6 +793,59 @@ __attribute__((naked, noinline)) void photo_gamma_entry(void)
     );
 }
 
+/* The grid adapter only runs on a native style / colour-context rebuild, not
+ * every frame, and it is entered from seven rebuild paths that each own their
+ * own descriptor. When the panel commits a new selection (including "off")
+ * without a native change, the adapter is never re-run, so every live
+ * descriptor would keep pointing at the previous look's grid. Remember all of
+ * them (bounded) and let publish() repoint the whole set; remembering only the
+ * last one left the other six on the look's grid. */
+#define ZVC_GRID_DESTS 8
+static uint8_t *g_grid_dest[ZVC_GRID_DESTS];       /* descriptor written by adapter */
+static uint32_t g_grid_native_ptr[ZVC_GRID_DESTS]; /* native ptr from compact[0xac]  */
+static uint8_t g_grid_native_en[ZVC_GRID_DESTS];   /* native enable from compact[0xb0] */
+static uint32_t g_grid_written[ZVC_GRID_DESTS];    /* installed value at dest+0x14 */
+static unsigned int g_grid_dest_count;
+
+static int grid_slot(uint8_t *dest)
+{
+    for (unsigned int i = 0; i < g_grid_dest_count; i++)
+        if (g_grid_dest[i] == dest)
+            return (int)i;
+    return -1;
+}
+
+/* Called from publish() after the snapshot (out->sel / out->grid) is committed.
+ * Once a custom look grid has been selected, native descriptors that carry no
+ * grid of their own fall back to the shared zero grid so pixels left over from
+ * the previous look can never be consumed (grid residue cleanup). */
+void zvc_grid_sync(uint32_t sel, uint32_t grid_ptr, uint32_t mask)
+{
+    int use_look = (sel && grid_ptr && (mask & 8u) && !zvc_should_bypass());
+
+    for (unsigned int i = 0; i < g_grid_dest_count; i++) {
+        uint8_t *dest = g_grid_dest[i];
+        /* If the camera rebuilt this descriptor since the adapter last ran, the
+         * value at dest+0x14 no longer matches what we installed: leave it. */
+        if (*(volatile uint32_t *)(dest + 0x14) != g_grid_written[i])
+            continue;
+        int zero_fallback = zvc_grid_was_selected &&
+                            (!g_grid_native_ptr[i] || !g_grid_native_en[i]);
+        uint32_t want = use_look ? grid_ptr
+                                 : (zero_fallback
+                                        ? (uint32_t)(uintptr_t)ZERO_GRID_1620
+                                        : g_grid_native_ptr[i]);
+        uint8_t en = use_look ? 1u : (zero_fallback ? 1u : g_grid_native_en[i]);
+        if (want != g_grid_written[i] || dest[0x18] != en)
+            /* 只读自证：每次真正重指都留一行，事后可从 dmesg 核对描述符数量。 */
+            printk("zvc: grid%u dest=%08x %08x->%08x en=%u\n",
+                   i, *(uint32_t *)(uintptr_t)&dest, g_grid_written[i], want, en);
+        *(volatile uint32_t *)(dest + 0x14) = want;
+        dest[0x18] = en;
+        g_grid_written[i] = want;
+    }
+}
+
 /* Function-entry replacement: replay the stock prologue and body. When a look
  * with a grid is active, point the adapter at the module's packed 1620-byte
  * grid; otherwise keep the native descriptor so stock behaviour is untouched. */
@@ -468,15 +861,39 @@ void grid_adapter_entry(uint8_t *dest, const uint8_t *compact)
     for (unsigned int i = 0; i < 18; i++)
         d[i] = compact[0x99 + i];
 
-    uint32_t pointer = (uint32_t)compact[0xac] | (uint32_t)compact[0xad] << 8 |
-                       (uint32_t)compact[0xae] << 16 | (uint32_t)compact[0xaf] << 24;
-    uint8_t enabled = compact[0xb0];
-    if (ok && live.sel && (live.mask & 8u) && live.grid) {
+    uint32_t native_ptr = (uint32_t)compact[0xac] | (uint32_t)compact[0xad] << 8 |
+                          (uint32_t)compact[0xae] << 16 | (uint32_t)compact[0xaf] << 24;
+    uint8_t native_en = compact[0xb0];
+    uint32_t pointer = native_ptr;
+    uint8_t enabled = native_en;
+    int bypass = zvc_should_bypass();
+    if (ok && !bypass && live.sel && (live.mask & 8u) && live.grid) {
         pointer = (uint32_t)(uintptr_t)live.grid;
+        enabled = 1;
+    } else if (zvc_grid_was_selected && (!native_ptr || !native_en)) {
+        pointer = (uint32_t)(uintptr_t)ZERO_GRID_1620;
         enabled = 1;
     }
     *(volatile uint32_t *)(dest + 0x14) = pointer;
     dest[0x18] = enabled;
+
+    /* Remember this descriptor so publish() can repoint it on a selection
+     * change without waiting for another native rebuild. */
+    int slot = grid_slot(dest);
+    int fresh = 0;
+    if (slot < 0) {
+        if (g_grid_dest_count >= ZVC_GRID_DESTS)
+            return;
+        slot = (int)g_grid_dest_count++;
+        g_grid_dest[slot] = dest;
+        fresh = 1;
+    }
+    g_grid_native_ptr[slot] = native_ptr;
+    g_grid_native_en[slot] = native_en;
+    g_grid_written[slot] = pointer;
+    if (fresh)
+        printk("zvc: grid-new %d dest=%08x nat=%08x en=%u\n",
+               slot, *(uint32_t *)(uintptr_t)&dest, native_ptr, native_en);
 }
 
 /* The composed 96 ordinates replace the native preview curve when the mask
@@ -487,7 +904,8 @@ void preview_gamma_copy(uint32_t *dest, const uint32_t *native)
     if (!dest || !native)
         return;
 
-    if (zvc_read_gamma(&live) && live.sel && (live.mask & 4u)) {
+    if (!zvc_should_bypass() && zvc_read_gamma(&live) && live.sel &&
+        (live.mask & 4u)) {
         /* The stock descriptor holds the 96-point curve at +0x180 bytes and
          * its 9-segment axis right after it (verified at 0x63e2f25e). */
         const uint32_t *segment = native + 96;

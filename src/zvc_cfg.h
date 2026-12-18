@@ -1,7 +1,7 @@
 /* E01/E02：微调持久化 ABI（A7C v1）。
  *
  * 面板每次「确定」后把 19 槽的 adjust/sharpness 与选中槽写进
- * /setting/zvc/zvc.cfg；下次上电进入自定义「微调量」时按 look_id 逐槽
+ * /setting/a7c/a7c.cfg；下次上电进入自定义「微调量」时按 look_id 逐槽
  * 读回。写盘走「临时文件 + fsync + rename + fsync(dir)」原子替换，
  * 失败保留旧文件并让面板报错。
  *

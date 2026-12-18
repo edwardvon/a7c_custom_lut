@@ -2,8 +2,8 @@
 """Pack 1..18 selected .zvelook files in command-line order into ZVLOOK01.
 
 Also upgrades an existing v1 (2156 B) bundle to the v2 (2204 B) container with
-``--upgrade-v1-bundle``; the structural upgrade keeps the reference state
-byte-identical (Δ1 = Δ2 = 0) and defers the A7C reference vector to P2.
+``--upgrade-v1-bundle``; ``base = coef - REFERENCE_T`` and Δ1 = Δ2 = 0, i.e. the
+upstream ZV-E10 form, so the device rebuilds the v1 coef byte-identically.
 """
 import argparse
 import hashlib
@@ -20,7 +20,9 @@ from look_schema import (BUNDLE_ENTRY_SIZE, BUNDLE_ENTRY_SIZE_V2, BUNDLE_MAGIC,
                          unpack_recipe_entry, validate_recipe)
 
 MAX_LOOKS = 18
-DEFAULT_REFERENCE_T = [0] * 8
+# 上游 ZV-E10 的参考向量（tools/zve10_look_schema.py REFERENCE_T，R_{+1} 不变）。
+# 设备侧 effective = 条目 coef24[:8] + REFERENCE_T。
+DEFAULT_REFERENCE_T = [-32, -32, -32, -32, 128, 128, 128, 128]
 
 
 def pack_files(paths, destination):
@@ -78,9 +80,10 @@ def parse_v1_bundle(data):
 def upgrade_v1_bundle(data, reference_t=None):
     """Upgrade a v1 bundle to v2: ``base = coef - reference_t``, Δ1 = Δ2 = 0.
 
-    ``reference_t`` defaults to zeros, which keeps the P1 upgrade purely
-    structural (decoded reference-state coef is bit-identical to v1).  P2 passes
-    the A7C-calibrated vector instead; ZVE10's REFERENCE_T must never be used.
+    ``reference_t`` defaults to the upstream ZV-E10 vector, matching what the
+    device adds back; it must be invariant under ``R_{+1}`` so the model-domain
+    subtraction equals the device-domain one.  Pass ``[0] * 8`` only for a
+    purely structural round trip that never reaches a camera.
     """
     reference_t = list(reference_t) if reference_t is not None else list(DEFAULT_REFERENCE_T)
     if len(reference_t) != 8 or not all(type(t) is int for t in reference_t):
@@ -122,7 +125,7 @@ def main():
     parser.add_argument("--upgrade-v1-bundle", type=Path, metavar="BIN",
                         help="upgrade a 2156 B v1 bundle to the 2204 B v2 container")
     parser.add_argument("--reference-t", default=None, metavar="R0,..,R7",
-                        help="8 comma-separated ints; default 0 (P2 supplies A7C's vector)")
+                        help="8 comma-separated ints; default = upstream ZV-E10 REFERENCE_T")
     args = parser.parse_args()
     try:
         if args.upgrade_v1_bundle:
@@ -141,7 +144,8 @@ def main():
                 parser.error("select 1..18 .zvelook files (or --upgrade-v1-bundle)")
             output = args.output or Path("a7c_looks.bin")
             bundle, recipes = pack_files(args.looks, output)
-            stride = BUNDLE_ENTRY_SIZE
+            stride = (BUNDLE_ENTRY_SIZE_V2 if recipes[0]["schema"] == SCHEMA_V2
+                      else BUNDLE_ENTRY_SIZE)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
     for slot, recipe in enumerate(recipes, 1):

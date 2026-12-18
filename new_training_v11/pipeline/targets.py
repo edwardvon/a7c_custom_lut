@@ -3,7 +3,7 @@
 Two input domains, both without a fitted teacher:
 
     cube    scene-linear camera RGB (``lin14 / 16383``, divided by the white
-            anchor), following ``docs/09`` v5.  ``--cube-input`` declares what the
+            anchor), following ``docs/archive/70-训练管线旧笔记/09`` v5.  ``--cube-input`` declares what the
             LUT expects:
             ``display`` applies the LUT to ``srgb_encode(base01)``,
             ``linear`` display-decodes first and re-encodes the output,
@@ -11,7 +11,7 @@ Two input domains, both without a fitted teacher:
             gamma-1.8 codes (DXO / Sony A7M5 looks),
             ``camera`` feeds raw camera-linear (camera-native LUT)
             Passing ``look=`` switches the cube base to the full Edit render.
-    dcp     the camera's own Edit render (``look.render``, ``docs/14``) ->
+    dcp     the camera's own Edit render (``look.render``, ``docs/30-色彩与训练/14``) ->
             linear sRGB -> linear ProPhoto (D50) -> portable look
             (HueSatMap/LookTable[/ProfileToneCurve]) -> display sRGB.  The DCP's
             camera ColorMatrix is ignored and ``ev=-BaselineExposure`` keeps the
@@ -248,7 +248,7 @@ class RawDcpTarget:
             raise ValueError(
                 "raw DCP base cannot use tone='color-only': the raw base has no "
                 "earlier tone mapping, so skipping ProfileToneCurve crushes the "
-                "neutral axis (docs/31 E4); use tone='full'")
+                "neutral axis (docs/30-色彩与训练/31 E4); use tone='full'")
         self.base = base
         self.path = Path(dcp_path)
         self.kelvin = float(kelvin)
@@ -391,7 +391,7 @@ def make_target(cube_path=None, cube_input="display", cube_base="linear", dcp_pa
         if dcp_base == "raw" and tone != "full":
             raise ValueError(
                 "dcp_base='raw' requires dcp_tone='full'; color-only drops the "
-                "ProfileToneCurve on an untonemapped raw base (docs/31 E4)")
+                "ProfileToneCurve on an untonemapped raw base (docs/30-色彩与训练/31 E4)")
         if dcp_base == "raw":
             target = RawDcpTarget(base, dcp_path, kelvin=dcp_kelvin, tone=tone,
                                   use_color_matrix=dcp_color_matrix,

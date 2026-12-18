@@ -11,17 +11,17 @@ crc32(头 12 B + 每条 entry 的尾 CRC 字)`；PC 侧用 `look_schema.bundle_d
 | 项 | 值 |
 |---|---|
 | 文件 | `a7c_retrained18_newsrc_v17_hybrid_v2-1215-601b20c6.bin` |
-| 角色 | 预置包：与 `prebuilt/a7c_looks.bin` 同文件 |
+| 角色 | 预置包：与 `prebuilt/sd/7CM/LUTSEL/a7c_looks.bin` 同文件 |
 | 大小 | 39696 B（`ZVLOOK01` version 2、entry 2204 B、18 槽） |
 | MD5 | `7ddbe3d5112a52c777767e9a8105d576` |
 | sha256 | `7de3d7178869ec89e069208d78916e5cae4a24ffe5a5b2418db7f9e8df5c478a` |
 | 包尾 CRC | `bf02c312`（结构残差，不随内容变化） |
 | catalog digest | `0x601b20c6`（头字段 + 18 条 entry 尾 CRC 派生，模块用它做去重） |
 | 组成 | 槽 1–8 取 v14（`snap_v14_v2`）条目，槽 9–18 取 v17（`newsrc_v17`）条目，逐条目字节拼接，无重新量化 |
-| 状态 | **当前基线**；已写入 `prebuilt/a7c_looks.bin` 与 `prebuilt/manifest.json`，尚未上机实拍验证 |
+| 状态 | **当前基线**；已写入 `prebuilt/sd/7CM/LUTSEL/a7c_looks.bin`（SD 单包/回退路径），尚未上机实拍验证 |
 
 - v2 容器携带 `base / Δ1 / Δ2` 三组色度（共 24 项），由 `zvc_fl4` 按本帧原生色度选择；
-  `zvc_boot` 灌入 v2 包后自动置 `mask=0x2f`（四路 + 三组），存在 `/setting/zvc/a7c.notri` 时只置 `0x0f`。
+  `LUTSEL.7CM` 灌入 v2 包后自动置 `mask=0x2f`（四路 + 三组），存在 `/setting/a7c/a7c.notri` 时只置 `0x0f`。
   标定常量见 `tools/look/a7c_calibration.json`，**不可跨机型复用**。
 
 ## 槽位与目标源

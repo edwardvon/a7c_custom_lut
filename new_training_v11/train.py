@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-"""A7C 18 槽训练统一入口（薄封装，预设与逻辑都在 B_fit/run_18.py）。
+"""A7C 18 槽训练统一入口（薄封装，预设与逻辑都在 new_training_v11/B_fit/run_18.py）。
 
-  python -B new_training/train.py                  # v4 全 18 槽 -> 打包 -> 拷入 looks/
-  python -B new_training/train.py -s 9,10          # 只练 9/10 槽（不打包）
-  python -B new_training/train.py -v a2 --tag exp1 # 换预设 + 输出目录后缀
-  python -B new_training/train.py --set matrix-prior-weight=12 --dry-run
-  python -B new_training/train.py --list           # 看有哪些预设
+  python -B new_training_v11/train.py                  # v4 全 18 槽 -> 打包 -> 拷入 looks/
+  python -B new_training_v11/train.py -s 9,10          # 只练 9/10 槽（不打包）
+  python -B new_training_v11/train.py -v a2 --tag exp1 # 换预设 + 输出目录后缀
+  python -B new_training_v11/train.py --set matrix-prior-weight=12 --dry-run
+  python -B new_training_v11/train.py --list           # 看有哪些预设
 
 其余参数（锚点、曝光标定、训练帧、打包、拷贝）全部由预设决定，不用手敲。
 """
@@ -15,9 +15,11 @@ import argparse
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "new_training"))
-sys.path.insert(0, str(ROOT / "new_training" / "B_fit"))
+# 一律走 new_training_v11 自己的 B_fit，不再转发到旧 new_training 目录。
+HERE = Path(__file__).resolve().parent             # new_training_v11
+ROOT = HERE.parent                                 # a7c_custom_lut
+sys.path.insert(0, str(HERE / "B_fit"))
+sys.path.insert(0, str(HERE))
 
 import run_18  # noqa: E402
 
