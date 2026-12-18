@@ -24,7 +24,7 @@ A7C 官方不支持机内自定义 LUT。本项目在不修改固件、不替换
 - **所见即所得**：滚动滤镜即可在取景画面预览，确定后同时作用于取景预览与 JPEG 直出。
 - **18 款预置滤镜**：Sony Creative Look 8 款、富士 8 款、理光 GR 2 款；每款支持独立微调，按槽位记忆。
 - **多包管理**：SD 卡放置多个 look 包，在相机里直接浏览、导入、切换、删除，无需连电脑。
-- **可扩展功能**：同一入口可加载 LCD 校准与 Wi-Fi 管理页，支持简体中文、繁体中文与 English。
+- **可扩展功能**：基于通用 UI 核心与 Host 服务，同一入口可加载 LCD 校准、Wi-Fi 管理页等模块；支持简体中文、繁体中文与 English。
 - **可恢复**：不刷固件；支持软停用、运行期试用与卸载恢复原厂。
 
 <p align="center">
@@ -78,7 +78,8 @@ A7C 官方不支持机内自定义 LUT。本项目在不修改固件、不替换
 | LCD 校准 / Wi-Fi 模块 | [LCDCAL](src/mods/lcd_cal/README.md) · [WIFI](src/mods/wifi_shell/README.md) |
 | 成像管线与色彩补丁 | [src/fl4\_kmod/README.md](src/fl4_kmod/README.md) |
 | look 包生成与校验 | [tools/look/README.md](tools/look/README.md) · [looks/README.md](looks/README.md) |
-| 二次开发与模块接口 | [AGENTS.md](AGENTS.md) · [src/mods/README.md](src/mods/README.md) |
+| UI 核心与 Host 服务 | [src/ui\_core/README.md](src/ui_core/README.md) · [src/host\_svc/README.md](src/host_svc/README.md) |
+| 模块与二次开发 | [src/mods/README.md](src/mods/README.md) · [AGENTS.md](AGENTS.md) |
 
 训练管线、完整设计记录与内部笔记保留在开发分支的 `training/` 与 `docs/` 中，不随公开快照发布。
 
