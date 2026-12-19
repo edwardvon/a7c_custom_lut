@@ -27,6 +27,8 @@ ELF = 6
 RELOC = 7
 NOENTRY = 8
 ABI_FAIL = 13
+HOOK_FAIL = 14
+CMD_FAIL = 15
 
 HDR = 48
 MAX_FILE = 96 * 1024
@@ -73,7 +75,7 @@ const A7cUiModule zvc_mod_{id} = {{
     "{id}",
     0xFFFFu,
     {route}u,
-    ZVC_UI_KIND_PAGE,
+    {kind},
     2u,
     2u,
     {order},
@@ -84,8 +86,51 @@ const A7cUiModule zvc_mod_{id} = {{
 }};
 """
 
+# 声明式原生钩子 + 命令模块 dogfood 夹具（测试钩子表/命令表解析、装载器顺序
+# 与核心命令页；真实设备上 hook 站点偏移仅为示例，原字节门禁会拒绝安装）。
+NATIVE_EXTRA = """
+static uint32_t fx_native_toggle_state = 0;
+static uint32_t fx_native_toggle_get(uint32_t id)
+{ (void)id; return fx_native_toggle_state; }
+static int32_t fx_native_toggle_set(uint32_t id, uint32_t v)
+{ (void)id; fx_native_toggle_state = v ? 1u : 0u; return 0; }
+static uint32_t fx_native_cycle_get(uint32_t id) { (void)id; return 1u; }
+static int32_t fx_native_cycle_set(uint32_t id, uint32_t v)
+{ (void)id; return (int32_t)v; }
+static int32_t fx_native_action_set(uint32_t id, uint32_t v)
+{ (void)id; (void)v; return 0; }
+static const uint32_t fx_native_opts[2] = { 1u, 2u };
+static int32_t fx_native_handler(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
+{ (void)a; (void)b; (void)c; (void)d; return 0; }
+__attribute__((visibility("default")))
+const A7cNativeHookDef a7c_mod_hooks = {
+    A7C_NHOOK_MAGIC, A7C_NHOOK_VERSION, 2u,
+    {
+        { A7C_NHOOK_BASE_LIBOBJ, 0x1000u, 12u,
+          (uint32_t)(uintptr_t)fx_native_handler, 0x11u,
+          A7C_NHOOK_MODE_REPLACE,
+          { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 } },
+        { A7C_NHOOK_BASE_ABS, 0x20000000u, 8u, 0xAABBCCDDu, 0u,
+          A7C_NHOOK_MODE_WORD_PATCH,
+          { 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17 } },
+    }
+};
+__attribute__((visibility("default")))
+const A7cCmdDef a7c_mod_cmds = {
+    3u,
+    {
+        { 1u, 0x21u, A7C_CMD_TOGGLE, 10, fx_native_toggle_get,
+          fx_native_toggle_set, 0, 0u },
+        { 2u, 0x22u, A7C_CMD_CYCLE, 20, fx_native_cycle_get,
+          fx_native_cycle_set, fx_native_opts, 2u },
+        { 3u, 0x23u, A7C_CMD_ACTION, 30, 0, fx_native_action_set, 0, 0u },
+    }
+};
+"""
 
-def fixture_src(mod_id, budget, route, order, extra="", required_abi=None):
+
+def fixture_src(mod_id, budget, route, order, extra="", required_abi=None,
+                kind="ZVC_UI_KIND_PAGE"):
     abi_define = ""
     if required_abi is not None:
         abi_define = f"#define A7C_UI_MOD_REQUIRED_ABI {required_abi}u\n"
@@ -96,6 +141,7 @@ def fixture_src(mod_id, budget, route, order, extra="", required_abi=None):
         route=route,
         order=order,
         extra=extra,
+        kind=kind,
     )
 
 
@@ -208,12 +254,21 @@ class UiModHostTest(unittest.TestCase):
                 None,
             ),
         ]
-        for mod_id, budget, route, order, extra, req_abi in specs:
+        specs.append(
+            ("fx_native", 0, 0, 15, NATIVE_EXTRA, None, "ZVC_UI_KIND_CMD")
+        )
+        for spec in specs:
+            if len(spec) == 7:
+                mod_id, budget, route, order, extra, req_abi, kind = spec
+            else:
+                mod_id, budget, route, order, extra, req_abi = spec
+                kind = "ZVC_UI_KIND_PAGE"
             d = src_root / mod_id
             d.mkdir(parents=True)
             (d / f"{mod_id}.c").write_text(
                 fixture_src(
-                    mod_id, budget, route, order, extra, required_abi=req_abi
+                    mod_id, budget, route, order, extra,
+                    required_abi=req_abi, kind=kind,
                 ),
                 encoding="utf-8",
             )
@@ -238,6 +293,9 @@ class UiModHostTest(unittest.TestCase):
         assert big["span"] > TOTAL_SPAN // 5  # 5 个必超 384K
         assert big["span"] <= MAX_SPAN
         assert big["container_size"] <= MAX_FILE
+        nat = cls.mods["fx_native"]
+        assert nat["hooks_vaddr"] is not None and nat["hooks_count"] == 2
+        assert nat["cmds_vaddr"] is not None and nat["cmds_count"] == 3
 
         # 畸形样本
         bad_dir = cls.work / "bad"
@@ -327,6 +385,42 @@ class UiModHostTest(unittest.TestCase):
         add("no_entry.7CM", mut_pl(mut_no_entry))
         add("aeabi_sym.7CM", mut_pl(mut_aeabi))
 
+        # 声明式 hooks/cmds 表畸形样本（保持容器 CRC 合法，仅破坏表内容）
+        nat = cls.mods["fx_native"]
+        nat_pl = bytearray(Path(nat["container"]).read_bytes()[HDR:])
+        nat_elf = Elf(bytes(nat_pl))
+        hooks_off = nat_elf.vaddr_to_off(nat["hooks_vaddr"])
+        cmds_off = nat_elf.vaddr_to_off(nat["cmds_vaddr"])
+        assert hooks_off is not None and cmds_off is not None
+
+        def nat_mut(fn):
+            p = bytearray(nat_pl)
+            fn(p)
+            return build_ui_mod.pack_7cm(bytes(p), 0)
+
+        add("hooks_magic.7CM", nat_mut(
+            lambda p: set_u32(p, hooks_off, 0x12345678)))
+        add("hooks_ver.7CM", nat_mut(
+            lambda p: set_u32(p, hooks_off + 4, 2)))
+        add("hooks_count.7CM", nat_mut(
+            lambda p: set_u32(p, hooks_off + 8, 9)))
+        add("hooks_base.7CM", nat_mut(
+            lambda p: set_u32(p, hooks_off + 12, 9)))
+        add("hooks_origlen.7CM", nat_mut(
+            lambda p: set_u32(p, hooks_off + 12 + 8, 7)))
+        add("hooks_handler.7CM", nat_mut(
+            lambda p: set_u32(p, hooks_off + 12 + 12, 0x20001)))
+        add("hooks_mode.7CM", nat_mut(
+            lambda p: set_u32(p, hooks_off + 12 + 20, 3)))
+        add("cmds_count.7CM", nat_mut(
+            lambda p: set_u32(p, cmds_off, 9)))
+        add("cmds_type.7CM", nat_mut(
+            lambda p: set_u32(p, cmds_off + 4 + 8, 7)))
+        add("cmds_get.7CM", nat_mut(
+            lambda p: set_u32(p, cmds_off + 4 + 16, 0)))
+        add("cmds_opts.7CM", nat_mut(
+            lambda p: set_u32(p, cmds_off + 4 + 32 + 28, 0)))
+
         # 编译主机测试 exe
         zig = build_ui_mod._zig_path()
         cls.exe = cls.work / "ui_mod_host_test.exe"
@@ -345,6 +439,8 @@ class UiModHostTest(unittest.TestCase):
             str(SRC / "ui_core" / "a7c_mod_parse.c"),
             str(SRC / "ui_core" / "a7c_mod_loader.c"),
             str(SRC / "ui_core" / "a7c_ui_arena.c"),
+            str(SRC / "ui_core" / "a7c_native_hooks.c"),
+            str(SRC / "ui_core" / "ui_cmd_page.c"),
             str(SRC / "host_svc" / "a7c_ui_wifi.c"),
             str(SRC / "host_svc" / "a7c_ui_svc.c"),
         ]
@@ -395,6 +491,7 @@ class UiModHostTest(unittest.TestCase):
             ("fx_big", 0, 7),
             ("fx_ram", 20480, 7),
             ("fx_abi6", 0, 6),
+            ("fx_native", 0, 7),
         ]
         for mod_id, ram, abi in cases:
             out = self.run_case("parse", OK, self.mod_path(mod_id))
@@ -431,6 +528,17 @@ class UiModHostTest(unittest.TestCase):
             "entry_oob.7CM": NOENTRY,
             "no_entry.7CM": NOENTRY,
             "aeabi_sym.7CM": ELF,
+            "hooks_magic.7CM": HOOK_FAIL,
+            "hooks_ver.7CM": HOOK_FAIL,
+            "hooks_count.7CM": HOOK_FAIL,
+            "hooks_base.7CM": HOOK_FAIL,
+            "hooks_origlen.7CM": HOOK_FAIL,
+            "hooks_handler.7CM": HOOK_FAIL,
+            "hooks_mode.7CM": HOOK_FAIL,
+            "cmds_count.7CM": CMD_FAIL,
+            "cmds_type.7CM": CMD_FAIL,
+            "cmds_get.7CM": CMD_FAIL,
+            "cmds_opts.7CM": CMD_FAIL,
         }
         for name, rc in expects.items():
             out = self.run_case("parse", rc, self.bad[name])
@@ -512,12 +620,53 @@ class UiModHostTest(unittest.TestCase):
         out = self.run_case("services")
         self.assertIn("services ok", out)
 
+    def test_native_hooks(self):
+        out = self.run_case("native_hooks")
+        self.assertIn("native_hooks ok", out)
+
+    def test_cmd_page(self):
+        out = self.run_case("cmd_page")
+        self.assertIn("cmd_page ok", out)
+
+    def test_loader_native(self):
+        out = self.run_case("loader_native", self.mod_path("fx_native"))
+        self.assertIn("loader_native ok", out)
+
+    def test_bad_hooks_cmds_rejected_at_build(self):
+        bad_src = fixture_src(
+            "badnat", 0, 0, 1,
+            extra=NATIVE_EXTRA.replace(
+                "A7C_NHOOK_MAGIC, A7C_NHOOK_VERSION",
+                "0x12345678u, A7C_NHOOK_VERSION"),
+            kind="ZVC_UI_KIND_CMD",
+        )
+        d = self.work / "src" / "badnat"
+        d.mkdir(parents=True)
+        (d / "badnat.c").write_text(bad_src, encoding="utf-8")
+        with self.assertRaises(build_ui_mod.BuildError):
+            build_ui_mod.build_module(d, self.work / "out_bad")
+        bad_cmd = fixture_src(
+            "badcmd", 0, 0, 1,
+            extra=NATIVE_EXTRA.replace(
+                "A7C_CMD_ACTION, 30",
+                "9u, 30"),
+            kind="ZVC_UI_KIND_CMD",
+        )
+        d = self.work / "src" / "badcmd"
+        d.mkdir(parents=True)
+        (d / "badcmd.c").write_text(bad_cmd, encoding="utf-8")
+        with self.assertRaises(build_ui_mod.BuildError):
+            build_ui_mod.build_module(d, self.work / "out_bad")
+
     def test_lcd_cal_module_builds(self):
         mod_dir = ROOT / "src" / "mods" / "lcd_cal"
         meta = build_ui_mod.build_module(mod_dir, self.work / "out_real")
         self.assertEqual(meta["id"], "lcd_cal")
         self.assertEqual(meta["ram_budget"], 0)
-        self.assertEqual(meta["services"], [])
+        # lcd_cal 通过 SD 服务持久化校准参数（A7C_UI_SVC_SD）。
+        self.assertEqual(meta["services"], [{"id": 5, "version": 1}])
+        self.assertEqual(meta["hooks_vaddr"], None)
+        self.assertEqual(meta["cmds_vaddr"], None)
         self.assertGreater(meta["span"], 0)
         self.assertLessEqual(meta["span"], MAX_SPAN)
         self.assertLessEqual(meta["container_size"], MAX_FILE)
@@ -540,7 +689,9 @@ class UiModHostTest(unittest.TestCase):
                 {"id": 0x0005, "version": 1},
                 {"id": 0x0007, "version": 1},
             ],
-            "lcd_cal": [],
+            "lcd_cal": [
+                {"id": 0x0005, "version": 1},  # A7C_UI_SVC_SD
+            ],
             "wifi_shell": [
                 {"id": 0x0001, "version": 1},  # A7C_UI_SVC_FS
                 {"id": 0x0003, "version": 1},  # A7C_UI_SVC_IPC

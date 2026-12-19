@@ -53,7 +53,21 @@ int zvc_ui_label_init_i(const ZvcUiLayer *ly, void *p, uint32_t x, uint32_t y,
                         uint32_t w, uint32_t h, uint32_t ha, const char *text,
                         const uint32_t *attr)
 { (void)ly; (void)p; (void)x; (void)y; (void)w; (void)h; (void)ha; (void)text; (void)attr; return 1; }
-void zvc_ui_label_text(void *p, const char *text) { (void)p; (void)text; }
+static char g_label_log[32][40];
+static int g_label_log_n;
+void zvc_ui_label_text(void *p, const char *text)
+{
+    (void)p;
+    if (g_label_log_n < 32) {
+        int i = 0;
+        while (i < 39 && text && text[i]) {
+            g_label_log[g_label_log_n][i] = text[i];
+            i++;
+        }
+        g_label_log[g_label_log_n][i] = 0;
+        g_label_log_n++;
+    }
+}
 uint32_t zvc_ui_view(const ZvcUi *ui) { (void)ui; return 0x20u; }
 void *zvc_ui_pool(ZvcUi *ui, uint32_t bytes) { (void)ui; return zvc_ui_pool_alloc(bytes); }
 int32_t zvc_ui_launch(ZvcUi *ui, const A7cUiModule *mod) { (void)ui; (void)mod; return 0; }
@@ -458,6 +472,17 @@ typedef struct {
     uint32_t base_seen;
     uint32_t abi_seen[16];
     int abi_n;
+    /* v1 声明式原生钩子 / 命令模块回调观测 */
+    int call_init_calls;
+    int mod_hooks_calls, mod_hooks_remove_calls;
+    int mod_cmds_calls, mod_cmds_remove_calls;
+    int hook_fail, cmds_fail;
+    uint32_t hook_magic_seen, hook_count_seen;
+    uint32_t hook_base_seen, hook_span_seen;
+    uint32_t cmds_count_seen, cmds_base_seen, cmds_span_seen;
+    int add_seq, hooks_seq, init_seq, cmds_seq;
+    int hooks_rm_seq, cmds_rm_seq, remove_seq;
+    int seq;
 } FakeCtx;
 
 static FakeCtx fc;
@@ -576,13 +601,67 @@ static int32_t f_mod_add(void *ctx, const void *token, const A7cUiModule *m,
     FakeCtx *c = (FakeCtx *)ctx;
     (void)token; (void)m; (void)budget; (void)file_id;
     c->add_calls++;
+    c->add_seq = ++c->seq;
     return c->pending ? c->pending->add_rc : 0;
+}
+static int32_t f_call_init(void *ctx, uint8_t *img, uint32_t base,
+                           uint32_t init_vaddr, uint32_t abi)
+{
+    FakeCtx *c = (FakeCtx *)ctx;
+    (void)img; (void)base; (void)init_vaddr; (void)abi;
+    c->call_init_calls++;
+    c->init_seq = ++c->seq;
+    return 0;
+}
+static int32_t f_mod_hooks(void *ctx, const void *token, const A7cUiModule *m,
+                           const A7cNativeHookDef *def, uint32_t base,
+                           uint32_t span)
+{
+    FakeCtx *c = (FakeCtx *)ctx;
+    (void)token; (void)m;
+    c->mod_hooks_calls++;
+    c->hooks_seq = ++c->seq;
+    if (def) {
+        c->hook_magic_seen = def->magic;
+        c->hook_count_seen = def->count;
+    }
+    c->hook_base_seen = base;
+    c->hook_span_seen = span;
+    return c->hook_fail ? -1 : 0;
+}
+static void f_mod_hooks_remove(void *ctx, const A7cUiModule *m)
+{
+    FakeCtx *c = (FakeCtx *)ctx;
+    (void)m;
+    c->mod_hooks_remove_calls++;
+    c->hooks_rm_seq = ++c->seq;
+}
+static int32_t f_mod_cmds(void *ctx, const A7cUiModule *m, const A7cCmdDef *def,
+                          uint32_t base, uint32_t span)
+{
+    FakeCtx *c = (FakeCtx *)ctx;
+    (void)m;
+    c->mod_cmds_calls++;
+    c->cmds_seq = ++c->seq;
+    if (def)
+        c->cmds_count_seen = def->count;
+    c->cmds_base_seen = base;
+    c->cmds_span_seen = span;
+    return c->cmds_fail ? -1 : 0;
+}
+static void f_mod_cmds_remove(void *ctx, const A7cUiModule *m)
+{
+    FakeCtx *c = (FakeCtx *)ctx;
+    (void)m;
+    c->mod_cmds_remove_calls++;
+    c->cmds_rm_seq = ++c->seq;
 }
 static void f_mod_remove(void *ctx, const A7cUiModule *m)
 {
     FakeCtx *c = (FakeCtx *)ctx;
     (void)m;
     c->remove_calls++;
+    c->remove_seq = ++c->seq;
 }
 static int32_t f_mod_busy(void *ctx, const A7cUiModule *m)
 {
@@ -604,10 +683,15 @@ static A7cModOps make_ops(void)
     o.image_base = f_image_base;
     o.flush_image = f_flush_image;
     o.call_entry = f_call_entry;
+    o.call_init = f_call_init;
     o.owner_begin = f_owner_begin;
     o.owner_end = f_owner_end;
     o.owner_rollback = f_owner_rollback;
     o.mod_add = f_mod_add;
+    o.mod_hooks = f_mod_hooks;
+    o.mod_hooks_remove = f_mod_hooks_remove;
+    o.mod_cmds = f_mod_cmds;
+    o.mod_cmds_remove = f_mod_cmds_remove;
     o.mod_remove = f_mod_remove;
     o.mod_busy = f_mod_busy;
     return o;
@@ -1562,6 +1646,526 @@ static int t_route_rule(int argc, char **argv)
     return 0;
 }
 
+/* ---------------- v1 声明式原生钩子管理器 ---------------- */
+#define NH_MEM_BASE 0x20000000u
+#define NH_MEM_SIZE 0x10000u
+static uint8_t g_nh_mem[NH_MEM_SIZE] __attribute__((aligned(4096)));
+static uint8_t g_nh_stub[4096] __attribute__((aligned(4096)));
+static const void *g_nh_cur_owner;
+static int g_nh_protect_calls;
+static int g_nh_flush_calls;
+static int g_nh_write16_calls;
+static int g_nh_fail_write16_at = -1;
+
+static uint8_t *nh_xlat(uint32_t va, uint32_t len)
+{
+    if (va >= NH_MEM_BASE && va - NH_MEM_BASE <= NH_MEM_SIZE &&
+        len <= NH_MEM_SIZE - (va - NH_MEM_BASE))
+        return g_nh_mem + (va - NH_MEM_BASE);
+    uint32_t sb = (uint32_t)(uintptr_t)g_nh_stub;
+    if (va >= sb && va - sb <= 4096u && len <= 4096u - (va - sb))
+        return g_nh_stub + (va - sb);
+    return 0;
+}
+static int32_t nh_base(void *ctx, uint32_t kind, uint32_t *out)
+{
+    (void)ctx;
+    if (!out)
+        return -1;
+    if (kind == A7C_NHOOK_BASE_ABS) { *out = 0u; return 0; }
+    if (kind == A7C_NHOOK_BASE_LIBOBJ) { *out = NH_MEM_BASE; return 0; }
+    if (kind == A7C_NHOOK_BASE_VIEW) { *out = NH_MEM_BASE + 0x4000u; return 0; }
+    return -1;
+}
+static int32_t nh_read(void *ctx, uint32_t va, void *buf, uint32_t len)
+{
+    (void)ctx;
+    uint8_t *p = nh_xlat(va, len);
+    if (!p)
+        return -1;
+    uint8_t *d = (uint8_t *)buf;
+    for (uint32_t i = 0; i < len; i++)
+        d[i] = p[i];
+    return 0;
+}
+static int32_t nh_write16(void *ctx, uint32_t va, uint16_t v)
+{
+    (void)ctx;
+    g_nh_write16_calls++;
+    if (g_nh_fail_write16_at >= 0 && g_nh_write16_calls == g_nh_fail_write16_at)
+        return -1;
+    uint8_t *p = nh_xlat(va, 2);
+    if (!p)
+        return -1;
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    return 0;
+}
+static int32_t nh_write32(void *ctx, uint32_t va, uint32_t v)
+{
+    (void)ctx;
+    uint8_t *p = nh_xlat(va, 4);
+    if (!p)
+        return -1;
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+    return 0;
+}
+static int32_t nh_protect(void *ctx, uint32_t va, uint32_t len, uint32_t prot)
+{
+    (void)ctx; (void)va; (void)len; (void)prot;
+    g_nh_protect_calls++;
+    return 0;
+}
+static void nh_flush(void *ctx, uint32_t start, uint32_t end)
+{
+    (void)ctx; (void)start; (void)end;
+    g_nh_flush_calls++;
+}
+static void *nh_alloc_stub(void *ctx, uint32_t bytes)
+{
+    (void)ctx; (void)bytes;
+    return g_nh_stub;
+}
+static const void *nh_owner_get(void *ctx)
+{
+    (void)ctx;
+    return g_nh_cur_owner;
+}
+static void nh_mem_put(uint32_t va, const uint8_t *p, uint32_t len)
+{
+    uint8_t *d = nh_xlat(va, len);
+    if (d)
+        for (uint32_t i = 0; i < len; i++)
+            d[i] = p[i];
+}
+static int nh_mem_is(uint32_t va, const uint8_t *p, uint32_t len)
+{
+    uint8_t *d = nh_xlat(va, len);
+    if (!d)
+        return 0;
+    for (uint32_t i = 0; i < len; i++)
+        if (d[i] != p[i])
+            return 0;
+    return 1;
+}
+static void nh_def_one(A7cNativeHookDef *def, uint32_t base_kind, uint32_t off,
+                       uint32_t orig_len, uint32_t handler, uint32_t mode,
+                       const uint8_t *orig)
+{
+    memset(def, 0, sizeof(*def));
+    def->magic = A7C_NHOOK_MAGIC;
+    def->version = A7C_NHOOK_VERSION;
+    def->count = 1u;
+    def->hooks[0].base_kind = base_kind;
+    def->hooks[0].offset = off;
+    def->hooks[0].orig_len = orig_len;
+    def->hooks[0].handler = handler;
+    def->hooks[0].arg = 0x1234u;
+    def->hooks[0].mode = mode;
+    if (orig)
+        for (uint32_t i = 0; i < orig_len && i < 16u; i++)
+            def->hooks[0].orig[i] = orig[i];
+}
+
+static int t_native_hooks(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    const A7cUiModule *owner = mk_mod("nh_owner");
+    const A7cUiModule *owner2 = mk_mod("nh_owner2");
+    const A7cUiModule *owner3 = mk_mod("nh_owner3");
+    A7cNativeHookOps ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.base_addr = nh_base;
+    ops.mem_read = nh_read;
+    ops.mem_write16 = nh_write16;
+    ops.mem_write32 = nh_write32;
+    ops.mem_protect = nh_protect;
+    ops.cacheflush = nh_flush;
+    ops.alloc_stub = nh_alloc_stub;
+    ops.current_owner = nh_owner_get;
+    a7c_native_hooks_reset();
+    a7c_native_hooks_set_ops(&ops);
+    memset(g_nh_mem, 0, sizeof(g_nh_mem));
+    memset(g_nh_stub, 0, sizeof(g_nh_stub));
+    g_nh_cur_owner = 0;
+    g_nh_protect_calls = g_nh_flush_calls = g_nh_write16_calls = 0;
+    g_nh_fail_write16_at = -1;
+
+    const uint32_t BASE = NH_MEM_BASE;
+    const uint32_t SPAN = NH_MEM_SIZE;
+    const uint32_t HANDLER = BASE + 0x9001u;
+    uint8_t orig1[12] = {0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xaa,0xbb,0xcc};
+    uint8_t orig2[8] = {0xa1,0xa2,0xa3,0xa4,0xa5,0xa6,0xa7,0xa8};
+    uint8_t orig4[12] = {0x41,0x42,0x43,0x44,0x45,0x46,0x47,0x48,0x49,0x4a,0x4b,0x4c};
+    uint8_t orig5[8] = {0x51,0x52,0x53,0x54,0x55,0x56,0x57,0x58};
+    uint32_t t1 = BASE + 0x1000u;
+    uint32_t t2 = BASE + 0x1400u;
+    uint32_t t3 = BASE + 0x1800u;
+    uint32_t t4 = BASE + 0x4000u + 0x202u; /* mod4 == 2 */
+    uint32_t t5 = BASE + 0x8000u;           /* ABS */
+    nh_mem_put(t1, orig1, 12u);
+    nh_mem_put(t2, orig2, 8u);
+    nh_mem_put(t4, orig4, 12u);
+    nh_mem_put(t5, orig5, 8u);
+
+    /* 核心保留站点与模块钩子冲突。 */
+    CHECK(a7c_native_hooks_reserve(A7C_NHOOK_BASE_LIBOBJ, 0x3000u, 8u) ==
+          A7C_NHOOK_OK);
+    A7cNativeHookDef def;
+    nh_def_one(&def, A7C_NHOOK_BASE_LIBOBJ, 0x3000u, 8u, HANDLER,
+               A7C_NHOOK_MODE_REPLACE, orig2);
+    CHECK(a7c_native_hooks_install(owner, &def, BASE, SPAN) ==
+          A7C_NHOOK_ERR_CONFLICT);
+    CHECK(a7c_native_hooks_diag()->rejects == 1u);
+
+    /* REPLACE：4 字节对齐站点 → ldr.w pc,[pc,#0] + literal。 */
+    nh_def_one(&def, A7C_NHOOK_BASE_LIBOBJ, 0x1000u, 12u, HANDLER,
+               A7C_NHOOK_MODE_REPLACE, orig1);
+    CHECK(a7c_native_hooks_install(owner, &def, BASE, SPAN) == A7C_NHOOK_OK);
+    const uint8_t exp1[8] = {0xDF,0xF8,0x00,0xF0,0x01,0x90,0x00,0x20};
+    CHECK(nh_mem_is(t1, exp1, 8u));
+    CHECK(nh_mem_is(t1 + 8u, orig1 + 8u, 4u));
+    CHECK(a7c_native_hooks_diag()->installed == 1u);
+    CHECK(a7c_native_hooks_diag()->modules == 1u);
+    CHECK(g_nh_protect_calls > 0 && g_nh_flush_calls > 0);
+    /* 已安装钩子与核心保留站点反向冲突。 */
+    CHECK(a7c_native_hooks_reserve(A7C_NHOOK_BASE_LIBOBJ, 0x1000u, 12u) ==
+          A7C_NHOOK_ERR_CONFLICT);
+
+    /* 回放桩内容：原 12 字节 + ldr.w pc,[pc,#0] + (target+12)|1。 */
+    g_nh_cur_owner = owner;
+    const A7cUiService *svc = a7c_ui_service_get(A7C_UI_SVC_HOOK, 1u);
+    CHECK(svc != 0 && svc->version >= 1u && svc->size >= A7C_UI_SVC_SIZE);
+    const A7cUiHookSvcVt *hvt = (const A7cUiHookSvcVt *)svc->vt;
+    CHECK(hvt != 0);
+    uint32_t stub1 = hvt->replay(0u);
+    CHECK(stub1 == ((uint32_t)(uintptr_t)g_nh_stub | 1u));
+    uint8_t exp_stub[20];
+    for (uint32_t i = 0; i < 12u; i++)
+        exp_stub[i] = orig1[i];
+    exp_stub[12] = 0xDF; exp_stub[13] = 0xF8;
+    exp_stub[14] = 0x00; exp_stub[15] = 0xF0;
+    uint32_t back1 = (t1 + 12u) | 1u;
+    exp_stub[16] = (uint8_t)back1; exp_stub[17] = (uint8_t)(back1 >> 8);
+    exp_stub[18] = (uint8_t)(back1 >> 16); exp_stub[19] = (uint8_t)(back1 >> 24);
+    CHECK(nh_mem_is(stub1 & ~1u, exp_stub, 20u));
+    CHECK(hvt->state(0u) == 1);
+    CHECK(hvt->state(9u) == A7C_NHOOK_ERR_ARG);
+    CHECK(hvt->replay(9u) == 0u);
+    CHECK(hvt->enable(9u, 1u) == A7C_NHOOK_ERR_ARG);
+
+    /* 跨模块区间冲突。 */
+    CHECK(a7c_native_hooks_install(owner2, &def, BASE, SPAN) ==
+          A7C_NHOOK_ERR_CONFLICT);
+
+    /* 原字节门禁失败。 */
+    nh_def_one(&def, A7C_NHOOK_BASE_LIBOBJ, 0x1400u, 8u, HANDLER,
+               A7C_NHOOK_MODE_REPLACE, orig1);
+    CHECK(a7c_native_hooks_install(owner2, &def, BASE, SPAN) ==
+          A7C_NHOOK_ERR_ORIG);
+
+    /* 两 hook 整表安装：第二条门禁失败 → 第一条不落盘。 */
+    memset(&def, 0, sizeof(def));
+    def.magic = A7C_NHOOK_MAGIC;
+    def.version = A7C_NHOOK_VERSION;
+    def.count = 2u;
+    def.hooks[0].base_kind = A7C_NHOOK_BASE_LIBOBJ;
+    def.hooks[0].offset = 0x1400u;
+    def.hooks[0].orig_len = 8u;
+    def.hooks[0].handler = HANDLER;
+    def.hooks[0].mode = A7C_NHOOK_MODE_REPLACE;
+    for (uint32_t i = 0; i < 8u; i++)
+        def.hooks[0].orig[i] = orig2[i];
+    def.hooks[1].base_kind = A7C_NHOOK_BASE_LIBOBJ;
+    def.hooks[1].offset = 0x1800u;
+    def.hooks[1].orig_len = 8u;
+    def.hooks[1].handler = HANDLER;
+    def.hooks[1].mode = A7C_NHOOK_MODE_REPLACE;
+    /* t3 内存全 0，orig 非 0 → 门禁失败 */
+    for (uint32_t i = 0; i < 8u; i++)
+        def.hooks[1].orig[i] = orig2[i];
+    CHECK(a7c_native_hooks_install(owner2, &def, BASE, SPAN) ==
+          A7C_NHOOK_ERR_ORIG);
+    CHECK(nh_mem_is(t2, orig2, 8u));
+    CHECK(a7c_native_hooks_diag()->installed == 1u);
+
+    /* 2 mod 4 站点：nop; ldr.w pc,[pc,#0]; literal（需 orig_len>=12）。 */
+    nh_def_one(&def, A7C_NHOOK_BASE_VIEW, 0x202u, 12u, HANDLER,
+               A7C_NHOOK_MODE_REPLACE, orig4);
+    CHECK(a7c_native_hooks_install(owner2, &def, BASE, SPAN) == A7C_NHOOK_OK);
+    const uint8_t exp4[10] = {0x00,0xBF,0xDF,0xF8,0x00,0xF0,0x01,0x90,0x00,0x20};
+    CHECK(nh_mem_is(t4, exp4, 10u));
+    CHECK(nh_mem_is(t4 + 10u, orig4 + 10u, 2u));
+    g_nh_cur_owner = owner2;
+    uint32_t stub2 = hvt->replay(0u);
+    CHECK(stub2 == stub1 + 32u);
+    CHECK(nh_mem_is(stub2 & ~1u, orig4, 12u));
+
+    /* WORD_PATCH：首 32 位字替换为 handler，其余 orig_len 字节不变。 */
+    nh_def_one(&def, A7C_NHOOK_BASE_ABS, t5, 8u, 0xAABBCCDDu,
+               A7C_NHOOK_MODE_WORD_PATCH, orig5);
+    CHECK(a7c_native_hooks_install(owner3, &def, BASE, SPAN) == A7C_NHOOK_OK);
+    const uint8_t exp5[8] = {0xDD,0xCC,0xBB,0xAA,0x55,0x56,0x57,0x58};
+    CHECK(nh_mem_is(t5, exp5, 8u));
+    g_nh_cur_owner = owner3;
+    CHECK(hvt->replay(0u) == 0u);
+    CHECK(hvt->state(0u) == 1);
+    CHECK(hvt->enable(0u, 0u) == A7C_NHOOK_OK);
+    CHECK(nh_mem_is(t5, orig5, 8u));
+    CHECK(hvt->state(0u) == 0);
+    CHECK(hvt->replay(0u) == 0u);
+    CHECK(hvt->enable(0u, 1u) == A7C_NHOOK_OK);
+    CHECK(nh_mem_is(t5, exp5, 8u));
+    CHECK(a7c_native_hooks_diag()->enable_ops == 2u);
+    /* 运行期停用/重启用对 REPLACE 同样生效。 */
+    g_nh_cur_owner = owner;
+    CHECK(hvt->enable(0u, 0u) == A7C_NHOOK_OK);
+    CHECK(nh_mem_is(t1, orig1, 12u));
+    CHECK(hvt->state(0u) == 0);
+    CHECK(hvt->replay(0u) == 0u);
+    CHECK(hvt->enable(0u, 1u) == A7C_NHOOK_OK);
+    CHECK(nh_mem_is(t1, exp1, 8u));
+
+    /* 卸载前目标被外部改写：拒绝覆盖并记 uninstall_skipped。 */
+    g_nh_mem[0x1000] ^= 0xFFu;
+    uint8_t foreign = g_nh_mem[0x1000];
+    a7c_native_hooks_uninstall(owner);
+    CHECK(g_nh_mem[0x1000] == foreign);
+    CHECK(a7c_native_hooks_diag()->uninstall_skipped == 1u);
+    a7c_native_hooks_uninstall(owner2);
+    CHECK(nh_mem_is(t4, orig4, 12u));
+    a7c_native_hooks_uninstall(owner3);
+    CHECK(nh_mem_is(t5, orig5, 8u));
+    CHECK(a7c_native_hooks_diag()->installed == 0u);
+    CHECK(a7c_native_hooks_diag()->modules == 0u);
+
+    /* 写失败回滚：第二条补丁写失败时第一条必须恢复原字节（含当前半写条目）。 */
+    nh_mem_put(t2, orig2, 8u);
+    nh_mem_put(t3, orig2, 8u);
+    memset(&def, 0, sizeof(def));
+    def.magic = A7C_NHOOK_MAGIC;
+    def.version = A7C_NHOOK_VERSION;
+    def.count = 2u;
+    for (uint32_t k = 0; k < 2u; k++) {
+        def.hooks[k].base_kind = A7C_NHOOK_BASE_LIBOBJ;
+        def.hooks[k].offset = k == 0 ? 0x1400u : 0x1800u;
+        def.hooks[k].orig_len = 8u;
+        def.hooks[k].handler = HANDLER;
+        def.hooks[k].mode = A7C_NHOOK_MODE_REPLACE;
+        for (uint32_t i = 0; i < 8u; i++)
+            def.hooks[k].orig[i] = orig2[i];
+    }
+    g_nh_fail_write16_at = g_nh_write16_calls + 8 + 8 + 4 + 1;
+    CHECK(a7c_native_hooks_install(owner, &def, BASE, SPAN) ==
+          A7C_NHOOK_ERR_WRITE);
+    g_nh_fail_write16_at = -1;
+    CHECK(nh_mem_is(t2, orig2, 8u));
+    CHECK(nh_mem_is(t3, orig2, 8u));
+    CHECK(a7c_native_hooks_diag()->installed == 0u);
+    printf("native_hooks ok\n");
+    return 0;
+}
+
+/* ---------------- v1 命令型模块核心命令页 ---------------- */
+static uint32_t g_cp_toggle;
+static uint32_t g_cp_cycle;
+static uint32_t g_cp_actions;
+static int g_cp_set_cycle_calls;
+static int g_cp_set_toggle_calls;
+static uint32_t cp_get_toggle(uint32_t id) { (void)id; return g_cp_toggle; }
+static int32_t cp_set_toggle(uint32_t id, uint32_t v)
+{ (void)id; g_cp_set_toggle_calls++; g_cp_toggle = v ? 1u : 0u; return 0; }
+static uint32_t cp_get_cycle(uint32_t id) { (void)id; return g_cp_cycle; }
+static int32_t cp_set_cycle(uint32_t id, uint32_t v)
+{ (void)id; g_cp_set_cycle_calls++; g_cp_cycle = v; return (int32_t)v; }
+static int32_t cp_set_action(uint32_t id, uint32_t v)
+{ (void)id; if (v) g_cp_actions++; return 0; }
+
+static uint32_t cp_min_u32(uint32_t a, uint32_t b) { return a < b ? a : b; }
+static uint32_t cp_max_u32(uint32_t a, uint32_t b) { return a > b ? a : b; }
+
+static int t_cmd_page(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    static A7cCmdDef def;
+    static uint32_t opts[2] = {10u, 11u};
+    memset(&def, 0, sizeof(def));
+    def.count = 3u;
+    def.items[0].title = 1u;
+    def.items[0].id = 0x21u;
+    def.items[0].type = A7C_CMD_TOGGLE;
+    def.items[0].order = 30;
+    def.items[0].get = cp_get_toggle;
+    def.items[0].set = cp_set_toggle;
+    def.items[1].title = 2u;
+    def.items[1].id = 0x22u;
+    def.items[1].type = A7C_CMD_CYCLE;
+    def.items[1].order = 10;
+    def.items[1].get = cp_get_cycle;
+    def.items[1].set = cp_set_cycle;
+    def.items[1].option_titles = opts;
+    def.items[1].option_count = 2u;
+    def.items[2].title = 3u;
+    def.items[2].id = 0x23u;
+    def.items[2].type = A7C_CMD_ACTION;
+    def.items[2].order = 20;
+    def.items[2].set = cp_set_action;
+
+    const A7cUiModule *owner = mk_mod("cmd_owner");
+    /* mk_mod 返回全局数组内的 const 指针；host 测试需改 kind */
+    A7cUiModule *mut = (A7cUiModule *)(uintptr_t)owner;
+    mut->kind = ZVC_UI_KIND_CMD;
+    mut->panel_budget = 0u;
+    mut->label_budget = 0u;
+
+    uint32_t addrs[7];
+    addrs[0] = (uint32_t)(uintptr_t)&def;
+    addrs[1] = (uint32_t)(uintptr_t)opts;
+    addrs[2] = (uint32_t)(uintptr_t)cp_get_toggle;
+    addrs[3] = (uint32_t)(uintptr_t)cp_set_toggle;
+    addrs[4] = (uint32_t)(uintptr_t)cp_get_cycle;
+    addrs[5] = (uint32_t)(uintptr_t)cp_set_cycle;
+    addrs[6] = (uint32_t)(uintptr_t)cp_set_action;
+    uint32_t mn = addrs[0], mx = addrs[0];
+    for (int i = 1; i < 7; i++) {
+        mn = cp_min_u32(mn, addrs[i]);
+        mx = cp_max_u32(mx, addrs[i]);
+    }
+    uint32_t base = mn & ~0xFFFu;
+    uint32_t span = (mx - base) + 0x1000u;
+
+    /* 非 CMD 模块 / 非法定义注册被拒。 */
+    const A7cUiModule *page_mod = mk_mod("cmd_page_mod");
+    CHECK(a7c_ui_cmd_register(page_mod, &def, base, span) ==
+          (int32_t)A7C_MOD_FAIL_CMD);
+    A7cCmdDef bad = def;
+    bad.items[1].option_titles = 0;
+    CHECK(a7c_ui_cmd_register(owner, &bad, base, span) ==
+          (int32_t)A7C_MOD_FAIL_CMD);
+    CHECK(a7c_ui_cmd_register(owner, &def, base, span) == 0);
+    CHECK(a7c_ui_cmd_count(owner) == 3u);
+    CHECK(a7c_ui_cmd_activate(owner) == 0);
+
+    const A7cUiModule *pm = a7c_ui_cmd_page_module();
+    CHECK(pm != 0 && pm->struct_size == (uint32_t)sizeof(A7cUiModule));
+    ZvcUi ui;
+    memset(&ui, 0, sizeof(ui));
+    ui.mod = pm;
+    g_cp_toggle = 0u;
+    g_cp_cycle = 0u;
+    g_cp_actions = 0u;
+    g_cp_set_cycle_calls = 0;
+    g_cp_set_toggle_calls = 0;
+    g_label_log_n = 0;
+    CHECK(pm->enter(&ui, 0u) == 1);
+    pm->draw(&ui);
+    /* 排序后：cycle(10) / action(20) / toggle(30)；值栏应含 "S10"（cycle 选项0）
+     * 与 "S29"/"S30"（开/关文本 ID，由 stub 输出 "S<id>"）。 */
+    char expect_on[16], expect_off[16], expect_opt[16];
+    snprintf(expect_on, sizeof(expect_on), "S%u", (unsigned)ZVC_TXT_LCD_ON);
+    snprintf(expect_off, sizeof(expect_off), "S%u", (unsigned)ZVC_TXT_LCD_OFF);
+    snprintf(expect_opt, sizeof(expect_opt), "S10");
+    int saw_off = 0, saw_opt = 0, saw_title = 0;
+    for (int i = 0; i < g_label_log_n; i++) {
+        if (strcmp(g_label_log[i], expect_off) == 0) saw_off = 1;
+        if (strcmp(g_label_log[i], expect_opt) == 0) saw_opt = 1;
+        if (strcmp(g_label_log[i], "S1") == 0) saw_title = 1;
+    }
+    CHECK(saw_off && saw_opt && saw_title);
+
+    /* 排序后 index0=cycle(order10)：RIGHT/LEFT 循环，OK 确认当前值。 */
+    CHECK(pm->action(&ui, ZVC_UI_KEY_RIGHT) == 1);
+    CHECK(g_cp_cycle == 1u);
+    CHECK(g_cp_set_cycle_calls == 1);
+    CHECK(pm->action(&ui, ZVC_UI_KEY_LEFT) == 1);
+    CHECK(g_cp_cycle == 0u);
+    CHECK(pm->action(&ui, ZVC_UI_KEY_OK) == 1);
+    CHECK(g_cp_set_cycle_calls == 3);
+    /* DOWN 选中 action（index1）：OK 触发 set(id,1)。 */
+    CHECK(pm->action(&ui, ZVC_UI_KEY_DOWN) == 1);
+    CHECK(pm->action(&ui, ZVC_UI_KEY_OK) == 1);
+    CHECK(g_cp_actions == 1u);
+    /* DOWN 选中 toggle（index2）：OK/LEFT/RIGHT 切换。 */
+    CHECK(pm->action(&ui, ZVC_UI_KEY_DOWN) == 1);
+    CHECK(pm->action(&ui, ZVC_UI_KEY_OK) == 1);
+    CHECK(g_cp_toggle == 1u);
+    CHECK(g_cp_set_toggle_calls == 1);
+    g_label_log_n = 0;
+    pm->draw(&ui);
+    int saw_on = 0;
+    for (int i = 0; i < g_label_log_n; i++)
+        if (strcmp(g_label_log[i], expect_on) == 0) saw_on = 1;
+    CHECK(saw_on);
+    CHECK(pm->action(&ui, ZVC_UI_KEY_LEFT) == 1);
+    CHECK(g_cp_toggle == 0u);
+    CHECK(g_cp_set_toggle_calls == 2);
+    CHECK(pm->leave(&ui) == (int32_t)ZVC_UI_LEAVE_CLOSE_TO_TAB7);
+    /* leave 后目标清空；重新激活并移除定义。 */
+    CHECK(a7c_ui_cmd_activate(owner) == 0);
+    CHECK(pm->leave(&ui) == (int32_t)ZVC_UI_LEAVE_CLOSE_TO_TAB7);
+    a7c_ui_cmd_remove(owner);
+    CHECK(a7c_ui_cmd_count(owner) == 0u);
+    CHECK(a7c_ui_cmd_activate(owner) != 0);
+    printf("cmd_page ok\n");
+    return 0;
+}
+
+/* ---------------- 装载器 v1 hooks/cmds 集成 ---------------- */
+static int t_loader_native(int argc, char **argv)
+{
+    CHECK(argc >= 2);
+    uint32_t len = 0;
+    uint8_t *data = load_file(argv[1], &len);
+    CHECK(data != 0);
+    const A7cUiModule *m = mk_mod("fx_native");
+
+    reset_loader_fake();
+    add_ent(0, "fx_native", data, len, m);
+    fc.ent_n = 1;
+    CHECK(a7c_ui_modules_ensure_loaded() == 0u);
+    CHECK(a7c_mod_loaded_count() == 1u);
+    CHECK(fc.add_calls == 1 && fc.mod_hooks_calls == 1 && fc.mod_cmds_calls == 1);
+    CHECK(fc.add_seq < fc.hooks_seq && fc.hooks_seq < fc.cmds_seq);
+    CHECK(fc.hook_magic_seen == A7C_NHOOK_MAGIC);
+    CHECK(fc.hook_count_seen == 2u);
+    CHECK(fc.cmds_count_seen == 3u);
+    CHECK(fc.hook_base_seen == fc.base_seen && fc.hook_span_seen > 0u);
+    CHECK(fc.cmds_base_seen == fc.base_seen && fc.cmds_span_seen > 0u);
+    /* 卸载：先撤销 hooks/cmds，再 mod_remove，再解映射。 */
+    CHECK(a7c_mod_unload("fx_native") == 0u);
+    CHECK(fc.mod_hooks_remove_calls == 1 && fc.mod_cmds_remove_calls == 1);
+    CHECK(fc.remove_calls == 1);
+    CHECK(fc.hooks_rm_seq < fc.cmds_rm_seq && fc.cmds_rm_seq < fc.remove_seq);
+    CHECK(fc.unmap_image_calls == 1);
+
+    /* hooks 安装失败：回滚注册并弃载。 */
+    reset_loader_fake();
+    add_ent(0, "fx_native", data, len, mk_mod("fx_native"));
+    fc.ent_n = 1;
+    fc.hook_fail = 1;
+    CHECK(a7c_ui_modules_ensure_loaded() == 0u);
+    CHECK(a7c_mod_loaded_count() == 0u);
+    CHECK(a7c_mod_diag()->rejects[A7C_MOD_FAIL_HOOK] == 1u);
+    CHECK(fc.mod_hooks_calls == 1 && fc.mod_cmds_calls == 0);
+    CHECK(fc.mod_hooks_remove_calls == 1 && fc.mod_cmds_remove_calls == 1);
+    CHECK(fc.remove_calls == 1 && fc.unmap_image_calls == 1);
+
+    /* cmds 注册失败：同样弃载。 */
+    reset_loader_fake();
+    add_ent(0, "fx_native", data, len, mk_mod("fx_native"));
+    fc.ent_n = 1;
+    fc.cmds_fail = 1;
+    CHECK(a7c_ui_modules_ensure_loaded() == 0u);
+    CHECK(a7c_mod_loaded_count() == 0u);
+    CHECK(a7c_mod_diag()->rejects[A7C_MOD_FAIL_CMD] == 1u);
+    CHECK(fc.mod_hooks_calls == 1 && fc.mod_cmds_calls == 1);
+    CHECK(fc.remove_calls == 1 && fc.unmap_image_calls == 1);
+    printf("loader_native ok\n");
+    free(data);
+    return 0;
+}
+
 /* ---------------- v6 wifi 快照/命令服务 ---------------- */
 static char g_wifi_files[4][16384];
 static int g_wifi_file_ok[4]; /* 0=status 1=scan 2=job 3=profiles */
@@ -2246,6 +2850,12 @@ int main(int argc, char **argv)
         return t_loader_abi(argc - 1, argv + 1);
     if (strcmp(c, "services") == 0)
         return t_services(argc - 1, argv + 1);
+    if (strcmp(c, "native_hooks") == 0)
+        return t_native_hooks(argc - 1, argv + 1);
+    if (strcmp(c, "cmd_page") == 0)
+        return t_cmd_page(argc - 1, argv + 1);
+    if (strcmp(c, "loader_native") == 0)
+        return t_loader_native(argc - 1, argv + 1);
     printf("unknown case: %s\n", c);
     return 2;
 }

@@ -7,6 +7,7 @@
 #pragma once
 
 #include <stdint.h>
+#include "a7c_ui_mod.h"
 
 /* 装载器常量（docs/40-UI与菜单/42 §6.1）。 */
 #define A7C_MOD_MAX_FILE       (96u * 1024u)
@@ -42,7 +43,9 @@ enum {
     A7C_MOD_FAIL_NOMEM      = 11, /* 映射失败/超配额 */
     A7C_MOD_FAIL_DUP        = 12, /* 重复 id 或 route */
     A7C_MOD_FAIL_ABI        = 13, /* 容器声明的 Host 视图 ABI 不受支持 */
-    A7C_MOD_FAIL_COUNT      = 14
+    A7C_MOD_FAIL_HOOK       = 14, /* a7c_mod_hooks 校验或安装失败 */
+    A7C_MOD_FAIL_CMD        = 15, /* a7c_mod_cmds 校验或注册失败 */
+    A7C_MOD_FAIL_COUNT      = 16
 };
 
 typedef struct A7cModSeg {
@@ -67,6 +70,10 @@ typedef struct A7cModPlan {
     uint32_t reloc_off;     /* 文件内绝对偏移（指向首条 Elf32_Rel） */
     uint32_t reloc_count;
     uint32_t page7_vaddr;   /* 可选 a7c_mod_page7 对象地址（0=未声明） */
+    uint32_t hooks_vaddr;   /* 可选 a7c_mod_hooks 对象地址（0=未声明） */
+    uint32_t hooks_count;   /* 校验通过的 hook 条数（1..A7C_NHOOK_MAX） */
+    uint32_t cmds_vaddr;    /* 可选 a7c_mod_cmds 对象地址（0=未声明） */
+    uint32_t cmds_count;    /* 校验通过的命令条数（1..A7C_CMD_MAX_ITEMS） */
 } A7cModPlan;
 
 /* 解析并完整校验一个 .7CM 文件。成功返回 A7C_MOD_OK (0) 并填 *plan；

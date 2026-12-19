@@ -172,6 +172,125 @@ static uint32_t check_reloc_target(const A7cModPlan *plan, uint32_t r_offset)
     return A7C_MOD_FAIL_RELOC;
 }
 
+/* 指针/函数字段（文件中为链接期 vaddr）必须落在可执行 PT_LOAD 文件体内。 */
+static int exec_vaddr_ok(const A7cModPlan *plan, uint32_t v)
+{
+    uint32_t ev = v & ~1u;
+    for (uint32_t i = 0; i < plan->seg_count; i++) {
+        const A7cModSeg *seg = &plan->segs[i];
+        if ((seg->flags & PF_X_) && ev >= seg->vaddr &&
+            ev - seg->vaddr < seg->filesz)
+            return 1;
+    }
+    return 0;
+}
+
+/* 函数地址（ARM 偶数或 Thumb 奇数均可）必须落在可执行 PT_LOAD 文件体内。 */
+static int func_addr_ok(const A7cModPlan *plan, uint32_t v)
+{
+    return v != 0u && exec_vaddr_ok(plan, v);
+}
+
+/* 数据指针必须落在某个 PT_LOAD 的内存跨度内且区间 [v, v+size) 不越界。 */
+static int mem_range_ok(const A7cModPlan *plan, uint32_t v, uint32_t size)
+{
+    if (!v)
+        return 0;
+    for (uint32_t i = 0; i < plan->seg_count; i++) {
+        const A7cModSeg *seg = &plan->segs[i];
+        if (v >= seg->vaddr) {
+            uint32_t d = v - seg->vaddr;
+            if (d <= seg->memsz && size <= seg->memsz - d)
+                return 1;
+        }
+    }
+    return 0;
+}
+
+/* a7c_mod_hooks 表内容校验（与 tools/build_ui_mod.py 同规则）。 */
+static uint32_t parse_hooks_table(const uint8_t *pl, const A7cModPlan *plan,
+                                  uint32_t vaddr, uint32_t *out_count)
+{
+    uint32_t off = 0;
+    if (map_vaddr_to_off(pl, plan, vaddr, (uint32_t)sizeof(A7cNativeHookDef),
+                         &off) != A7C_MOD_OK)
+        return A7C_MOD_FAIL_ELF;
+    const uint8_t *t = pl + off;
+    uint32_t magic = p32(t + 0);
+    uint32_t version = p32(t + 4);
+    uint32_t count = p32(t + 8);
+    if (magic != A7C_NHOOK_MAGIC || version != A7C_NHOOK_VERSION ||
+        count == 0u || count > A7C_NHOOK_MAX)
+        return A7C_MOD_FAIL_HOOK;
+    for (uint32_t i = 0; i < count; i++) {
+        const uint8_t *e = t + 12u + i * 40u;
+        uint32_t base_kind = p32(e + 0);
+        uint32_t offset = p32(e + 4);
+        uint32_t orig_len = p32(e + 8);
+        uint32_t handler = p32(e + 12);
+        uint32_t mode = p32(e + 20);
+        if (base_kind > A7C_NHOOK_BASE_AVCAM ||
+            mode > A7C_NHOOK_MODE_WORD_PATCH)
+            return A7C_MOD_FAIL_HOOK;
+        if (offset == 0u || (offset & 1u) != 0u || offset >= 0x80000000u)
+            return A7C_MOD_FAIL_HOOK;
+        if (orig_len != 8u && orig_len != 12u && orig_len != 16u)
+            return A7C_MOD_FAIL_HOOK;
+        if (mode == A7C_NHOOK_MODE_WORD_PATCH && (offset & 3u) != 0u)
+            return A7C_MOD_FAIL_HOOK;
+        if (mode == A7C_NHOOK_MODE_REPLACE && !func_addr_ok(plan, handler))
+            return A7C_MOD_FAIL_HOOK;
+    }
+    if (out_count)
+        *out_count = count;
+    return A7C_MOD_OK;
+}
+
+/* a7c_mod_cmds 表内容校验（与 tools/build_ui_mod.py 同规则）。 */
+static uint32_t parse_cmds_table(const uint8_t *pl, const A7cModPlan *plan,
+                                 uint32_t vaddr, uint32_t *out_count)
+{
+    uint32_t off = 0;
+    if (map_vaddr_to_off(pl, plan, vaddr, (uint32_t)sizeof(A7cCmdDef), &off) !=
+        A7C_MOD_OK)
+        return A7C_MOD_FAIL_ELF;
+    const uint8_t *t = pl + off;
+    uint32_t count = p32(t + 0);
+    if (count == 0u || count > A7C_CMD_MAX_ITEMS)
+        return A7C_MOD_FAIL_CMD;
+    for (uint32_t i = 0; i < count; i++) {
+        const uint8_t *e = t + 4u + i * 32u;
+        uint32_t type = p32(e + 8);
+        uint32_t get = p32(e + 16);
+        uint32_t set = p32(e + 20);
+        uint32_t opts = p32(e + 24);
+        uint32_t optn = p32(e + 28);
+        if (type > A7C_CMD_CYCLE)
+            return A7C_MOD_FAIL_CMD;
+        if (get != 0u && !func_addr_ok(plan, get))
+            return A7C_MOD_FAIL_CMD;
+        if (set != 0u && !func_addr_ok(plan, set))
+            return A7C_MOD_FAIL_CMD;
+        if (type == A7C_CMD_TOGGLE) {
+            if (!get || !set)
+                return A7C_MOD_FAIL_CMD;
+        } else if (type == A7C_CMD_ACTION) {
+            if (!set)
+                return A7C_MOD_FAIL_CMD;
+        } else {
+            if (!get || !set)
+                return A7C_MOD_FAIL_CMD;
+            if (optn == 0u || optn > A7C_CMD_MAX_OPTIONS ||
+                opts == 0u || (opts & 3u) != 0u ||
+                !mem_range_ok(plan, opts, optn * 4u))
+                return A7C_MOD_FAIL_CMD;
+        }
+    }
+    if (out_count)
+        *out_count = count;
+    return A7C_MOD_OK;
+}
+
 static uint32_t parse_elf(const uint8_t *buf, A7cModPlan *plan)
 {
     const uint8_t *pl = buf + A7C_MOD_HDR_SIZE;
@@ -348,6 +467,8 @@ static uint32_t parse_elf(const uint8_t *buf, A7cModPlan *plan)
     uint32_t entry_count = 0, entry_val = 0, entry_bad = 0;
     uint32_t p7_count = 0, p7_val = 0, p7_bad = 0;
     uint32_t init_count = 0, init_val = 0, init_bad = 0;
+    uint32_t hooks_count_sym = 0, hooks_val = 0, hooks_bad = 0;
+    uint32_t cmds_count_sym = 0, cmds_val = 0, cmds_bad = 0;
     for (uint32_t i = 1; i < sym_count; i++) {
         const uint8_t *s = pl + sym_off + i * ELF_SYM_BYTES;
         uint32_t st_name = p32(s + 0);
@@ -384,6 +505,20 @@ static uint32_t parse_elf(const uint8_t *buf, A7cModPlan *plan)
                 (st_other & 3u) != STV_DEFAULT_)
                 init_bad = 1;
             init_val = st_value;
+        } else if (name_eq(nm, nlen, "a7c_mod_hooks")) {
+            hooks_count_sym++;
+            if ((st_info >> 4) != STB_GLOBAL_ ||
+                (st_info & 0x0fu) != STT_OBJECT_ ||
+                (st_other & 3u) != STV_DEFAULT_)
+                hooks_bad = 1;
+            hooks_val = st_value;
+        } else if (name_eq(nm, nlen, "a7c_mod_cmds")) {
+            cmds_count_sym++;
+            if ((st_info >> 4) != STB_GLOBAL_ ||
+                (st_info & 0x0fu) != STT_OBJECT_ ||
+                (st_other & 3u) != STV_DEFAULT_)
+                cmds_bad = 1;
+            cmds_val = st_value;
         }
     }
     if (entry_count != 1u || entry_bad || entry_val == 0u)
@@ -434,6 +569,32 @@ static uint32_t parse_elf(const uint8_t *buf, A7cModPlan *plan)
         if (!iok)
             return A7C_MOD_FAIL_ELF;
         plan->init_vaddr = init_val;
+    }
+    if (hooks_count_sym > 1u || hooks_bad)
+        return A7C_MOD_FAIL_ELF;
+    if (hooks_count_sym == 1u) {
+        if ((hooks_val & 3u) != 0u ||
+            !mem_range_ok(plan, hooks_val, (uint32_t)sizeof(A7cNativeHookDef)))
+            return A7C_MOD_FAIL_ELF;
+        uint32_t cnt = 0;
+        uint32_t rc = parse_hooks_table(pl, plan, hooks_val, &cnt);
+        if (rc != A7C_MOD_OK)
+            return rc;
+        plan->hooks_vaddr = hooks_val;
+        plan->hooks_count = cnt;
+    }
+    if (cmds_count_sym > 1u || cmds_bad)
+        return A7C_MOD_FAIL_ELF;
+    if (cmds_count_sym == 1u) {
+        if ((cmds_val & 3u) != 0u ||
+            !mem_range_ok(plan, cmds_val, (uint32_t)sizeof(A7cCmdDef)))
+            return A7C_MOD_FAIL_ELF;
+        uint32_t cnt = 0;
+        uint32_t rc = parse_cmds_table(pl, plan, cmds_val, &cnt);
+        if (rc != A7C_MOD_OK)
+            return rc;
+        plan->cmds_vaddr = cmds_val;
+        plan->cmds_count = cnt;
     }
     return A7C_MOD_OK;
 }

@@ -227,6 +227,8 @@ static uint32_t ensure_scan(uint32_t boot_only)
         const A7cUiModule *m =
             ops->call_entry(ops->ctx, img, base, plan.entry_vaddr, plan.host_abi);
         int32_t add_rc;
+        int added = 0;     /* 后续步骤仍可继续 */
+        int was_added = 0; /* mod_add 已成功（失败时需移除注册） */
         if (!m) {
             add_rc = A7C_MOD_FAIL_REJECTED;
             if (ops->owner_rollback)
@@ -235,15 +237,58 @@ static uint32_t ensure_scan(uint32_t boot_only)
             add_rc = ops->mod_add
                          ? ops->mod_add(ops->ctx, token, m, plan.ram_budget, id)
                          : A7C_MOD_FAIL_DESC;
-            if (add_rc != 0 && ops->owner_rollback)
-                ops->owner_rollback(ops->ctx, token);
+            if (add_rc != 0) {
+                if (ops->owner_rollback)
+                    ops->owner_rollback(ops->ctx, token);
+            } else {
+                added = 1;
+                was_added = 1;
+            }
         }
-        if (add_rc == 0 && plan.init_vaddr && ops->call_init)
+        /* 声明式原生钩子：mod_add 之后、call_init 之前整表安装。 */
+        if (added && plan.hooks_vaddr && plan.hooks_count) {
+            if (!ops->mod_hooks) {
+                add_rc = A7C_MOD_FAIL_HOOK;
+                added = 0;
+            } else {
+                const A7cNativeHookDef *hdef =
+                    (const A7cNativeHookDef *)(img + plan.hooks_vaddr);
+                if (ops->mod_hooks(ops->ctx, token, m, hdef, base,
+                                   plan.span) != 0) {
+                    add_rc = A7C_MOD_FAIL_HOOK;
+                    added = 0;
+                }
+            }
+        }
+        if (added && plan.init_vaddr && ops->call_init)
             (void)ops->call_init(ops->ctx, img, base, plan.init_vaddr,
                                  plan.host_abi);
+        /* 声明式命令模块：call_init 之后注册（动态文案已可用）。 */
+        if (added && plan.cmds_vaddr && plan.cmds_count) {
+            if (!ops->mod_cmds) {
+                add_rc = A7C_MOD_FAIL_CMD;
+                added = 0;
+            } else {
+                const A7cCmdDef *cdef =
+                    (const A7cCmdDef *)(img + plan.cmds_vaddr);
+                if (ops->mod_cmds(ops->ctx, m, cdef, base, plan.span) != 0) {
+                    add_rc = A7C_MOD_FAIL_CMD;
+                    added = 0;
+                }
+            }
+        }
+        if (was_added && !added) {
+            /* 已加入注册表但后续步骤失败：撤销钩子/命令定义并移除注册。 */
+            if (ops->mod_hooks_remove)
+                ops->mod_hooks_remove(ops->ctx, m);
+            if (ops->mod_cmds_remove)
+                ops->mod_cmds_remove(ops->ctx, m);
+            if (ops->mod_remove)
+                ops->mod_remove(ops->ctx, m);
+        }
         if (ops->owner_end)
             ops->owner_end(ops->ctx);
-        if (add_rc != 0) {
+        if (!added) {
             if (ops->unmap_image)
                 ops->unmap_image(ops->ctx, img, plan.span);
             fail_record((uint32_t)add_rc, id);
@@ -302,6 +347,10 @@ uint32_t a7c_mod_unload(const char *id)
     if (ops && ops->mod_busy && ops->mod_busy(ops->ctx, g_ml.rt[idx].mod))
         return 1;
     g_ml.unload_busy = 1u;
+    if (ops && ops->mod_hooks_remove)
+        ops->mod_hooks_remove(ops->ctx, g_ml.rt[idx].mod);
+    if (ops && ops->mod_cmds_remove)
+        ops->mod_cmds_remove(ops->ctx, g_ml.rt[idx].mod);
     if (ops && ops->mod_remove)
         ops->mod_remove(ops->ctx, g_ml.rt[idx].mod);
     if (ops && ops->unmap_image && g_ml.rt[idx].img)

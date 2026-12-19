@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include "ui_internal.h"
 #include "a7c_mod_loader.h"
+#include "a7c_native_hooks.h"
 #include "a7c_ui_arena.h"
 #include "zvc_ui_widget.h"
 #include "../zvc_lang.h"
@@ -52,6 +53,7 @@ static u32 g_pool_total;
 
 /* ================= 归属上下文 ================= */
 static const void *g_load_owner;
+static const A7cUiModule *g_load_owner_mod; /* 装载期 token 解析到的已注册模块 */
 static const void *g_active_owner;
 static const void *g_owner_stack[8];
 static u32 g_owner_depth;
@@ -703,6 +705,154 @@ static void dev_arena_unmap(void *ctx, uint32_t base, uint32_t size)
     dev_unmap(base, size);
 }
 
+/* ---------------- 声明式原生钩子设备侧 ops ---------------- */
+#if defined(__arm__)
+static int32_t dev_nh_base_addr(void *ctx, uint32_t base_kind, uint32_t *out)
+{
+    (void)ctx;
+    if (!out)
+        return -1;
+    if (base_kind == A7C_NHOOK_BASE_ABS) {
+        *out = 0u;
+        return 0;
+    }
+    if (base_kind == A7C_NHOOK_BASE_LIBOBJ) {
+        *out = zvc_ui_libobj_base();
+        return *out ? 0 : -1;
+    }
+    if (base_kind == A7C_NHOOK_BASE_VIEW) {
+        *out = zvc_ui_binding.view_base;
+        return *out ? 0 : -1;
+    }
+    return -1;
+}
+
+static int32_t dev_nh_mem_read(void *ctx, uint32_t va, void *buf, uint32_t len)
+{
+    (void)ctx;
+    if (!va || (!buf && len))
+        return -1;
+    const volatile uint8_t *s = (const volatile uint8_t *)(uintptr_t)va;
+    uint8_t *d = (uint8_t *)buf;
+    for (uint32_t i = 0; i < len; i++)
+        d[i] = s[i];
+    return 0;
+}
+
+static int32_t dev_nh_mem_write16(void *ctx, uint32_t va, uint16_t v)
+{
+    (void)ctx;
+    if (!va || (va & 1u))
+        return -1;
+    *(volatile uint16_t *)(uintptr_t)va = v;
+    return 0;
+}
+
+static int32_t dev_nh_mem_write32(void *ctx, uint32_t va, uint32_t v)
+{
+    (void)ctx;
+    if (!va || (va & 3u))
+        return -1;
+    *(volatile uint32_t *)(uintptr_t)va = v;
+    return 0;
+}
+
+static int32_t dev_nh_mem_protect(void *ctx, uint32_t va, uint32_t len,
+                                  uint32_t prot)
+{
+    (void)ctx;
+    if (!va || !len)
+        return -1;
+    long rc = svc6(125L, (long)va, (long)len, (long)prot, 0L, 0L, 0L);
+    return rc < 0 ? -1 : 0;
+}
+
+static void dev_nh_cacheflush(void *ctx, uint32_t start, uint32_t end)
+{
+    (void)ctx;
+    dev_cacheflush(start, end);
+}
+
+static void *dev_nh_alloc_stub(void *ctx, uint32_t bytes)
+{
+    (void)ctx;
+    return (void *)(uintptr_t)dev_map(bytes, 7);
+}
+
+static const void *dev_nh_current_owner(void *ctx)
+{
+    (void)ctx;
+    if (g_current_mod)
+        return g_current_mod;
+    if (g_active_owner)
+        return g_active_owner;
+    if (g_load_owner)
+        return g_load_owner_mod ? (const void *)g_load_owner_mod : g_load_owner;
+    return 0;
+}
+#else
+static int32_t dev_nh_base_addr(void *ctx, uint32_t base_kind, uint32_t *out)
+{
+    (void)ctx;
+    if (out)
+        *out = 0u;
+    return base_kind == A7C_NHOOK_BASE_ABS ? 0 : -1;
+}
+static int32_t dev_nh_mem_read(void *ctx, uint32_t va, void *buf, uint32_t len)
+{
+    (void)ctx; (void)va; (void)buf; (void)len;
+    return -1;
+}
+static int32_t dev_nh_mem_write16(void *ctx, uint32_t va, uint16_t v)
+{
+    (void)ctx; (void)va; (void)v;
+    return -1;
+}
+static int32_t dev_nh_mem_write32(void *ctx, uint32_t va, uint32_t v)
+{
+    (void)ctx; (void)va; (void)v;
+    return -1;
+}
+static int32_t dev_nh_mem_protect(void *ctx, uint32_t va, uint32_t len,
+                                  uint32_t prot)
+{
+    (void)ctx; (void)va; (void)len; (void)prot;
+    return -1;
+}
+static void dev_nh_cacheflush(void *ctx, uint32_t start, uint32_t end)
+{
+    (void)ctx; (void)start; (void)end;
+}
+static void *dev_nh_alloc_stub(void *ctx, uint32_t bytes)
+{
+    (void)ctx; (void)bytes;
+    return 0;
+}
+static const void *dev_nh_current_owner(void *ctx)
+{
+    (void)ctx;
+    if (g_current_mod)
+        return g_current_mod;
+    if (g_active_owner)
+        return g_active_owner;
+    if (g_load_owner)
+        return g_load_owner_mod ? (const void *)g_load_owner_mod : g_load_owner;
+    return 0;
+}
+#endif
+
+static const A7cNativeHookOps g_nh_ops = {
+    .ctx = 0,
+    .base_addr = dev_nh_base_addr,
+    .mem_read = dev_nh_mem_read,
+    .mem_write16 = dev_nh_mem_write16,
+    .mem_write32 = dev_nh_mem_write32,
+    .mem_protect = dev_nh_mem_protect,
+    .cacheflush = dev_nh_cacheflush,
+    .alloc_stub = dev_nh_alloc_stub,
+    .current_owner = dev_nh_current_owner,
+};
+
 static void dev_owner_begin(void *ctx, const void *token, uint32_t ram_budget);
 static void dev_owner_end(void *ctx);
 static void dev_owner_rollback(void *ctx, const void *token);
@@ -712,6 +862,13 @@ static void dev_mod_page7(void *ctx, const A7cUiModule *m,
                           const A7cPage7Def *def);
 static void dev_mod_remove(void *ctx, const A7cUiModule *m);
 static int32_t dev_mod_busy(void *ctx, const A7cUiModule *m);
+static int32_t dev_mod_hooks(void *ctx, const void *token, const A7cUiModule *m,
+                             const A7cNativeHookDef *def, uint32_t base,
+                             uint32_t span);
+static void dev_mod_hooks_remove(void *ctx, const A7cUiModule *m);
+static int32_t dev_mod_cmds(void *ctx, const A7cUiModule *m,
+                            const A7cCmdDef *def, uint32_t base, uint32_t span);
+static void dev_mod_cmds_remove(void *ctx, const A7cUiModule *m);
 
 static const A7cModOps g_mod_ops = {
     .ctx = 0,
@@ -730,6 +887,10 @@ static const A7cModOps g_mod_ops = {
     .owner_rollback = dev_owner_rollback,
     .mod_add = dev_mod_add,
     .mod_page7 = dev_mod_page7,
+    .mod_hooks = dev_mod_hooks,
+    .mod_hooks_remove = dev_mod_hooks_remove,
+    .mod_cmds = dev_mod_cmds,
+    .mod_cmds_remove = dev_mod_cmds_remove,
     .mod_remove = dev_mod_remove,
     .mod_busy = dev_mod_busy,
 };
@@ -752,6 +913,7 @@ static void dev_owner_end(void *ctx)
 {
     (void)ctx;
     g_load_owner = 0;
+    g_load_owner_mod = 0;
 }
 
 static void dev_owner_rollback(void *ctx, const void *token)
@@ -759,6 +921,7 @@ static void dev_owner_rollback(void *ctx, const void *token)
     (void)ctx;
     titles_remove_owner(token);
     hooks_remove_owner(token);
+    g_load_owner_mod = 0;
 }
 
 static int32_t dev_mod_add(void *ctx, const void *token, const A7cUiModule *m,
@@ -775,6 +938,8 @@ static int32_t dev_mod_add(void *ctx, const void *token, const A7cUiModule *m,
     }
     titles_retarget(token, m);
     hooks_retarget(token, m);
+    if (g_load_owner == token)
+        g_load_owner_mod = m;
     return 0;
 }
 
@@ -785,11 +950,55 @@ static void dev_mod_page7(void *ctx, const A7cUiModule *m,
     a7c_ui_page7_register(m, def);
 }
 
+static int32_t dev_mod_hooks(void *ctx, const void *token, const A7cUiModule *m,
+                             const A7cNativeHookDef *def, uint32_t base,
+                             uint32_t span)
+{
+    (void)ctx;
+    (void)token;
+    return a7c_native_hooks_install(m, def, base, span);
+}
+
+static void dev_mod_hooks_remove(void *ctx, const A7cUiModule *m)
+{
+    (void)ctx;
+    a7c_native_hooks_uninstall(m);
+}
+
+static int32_t dev_mod_cmds(void *ctx, const A7cUiModule *m,
+                            const A7cCmdDef *def, uint32_t base, uint32_t span)
+{
+    (void)ctx;
+    int32_t rc = a7c_ui_cmd_register(m, def, base, span);
+    if (rc != 0)
+        return rc;
+    if (m->kind == (uint32_t)ZVC_UI_KIND_CMD && a7c_ui_cmd_count(m) > 0u) {
+        /* 仅声明命令、未显式导出 a7c_mod_page7 时由核心合成 page7 入口；
+         * 模块若导出显式入口，loader 的 mod_page7 随后会覆盖此合成项。 */
+        A7cPage7Def p7;
+        p7.count = 1u;
+        p7.entries[0].title = m->title;
+        p7.entries[0].route = 0u;
+        p7.entries[0].kind = A7C_PAGE7_KIND_PAGE;
+        p7.entries[0].order = m->order;
+        a7c_ui_page7_register(m, &p7);
+    }
+    return 0;
+}
+
+static void dev_mod_cmds_remove(void *ctx, const A7cUiModule *m)
+{
+    (void)ctx;
+    a7c_ui_cmd_remove(m);
+}
+
 static void dev_mod_remove(void *ctx, const A7cUiModule *m)
 {
     (void)ctx;
     if (!m)
         return;
+    a7c_native_hooks_uninstall(m);
+    a7c_ui_cmd_remove(m);
     a7c_ui_page7_remove(m);
     titles_remove_owner(m);
     hooks_remove_owner(m);
@@ -961,5 +1170,6 @@ void a7c_ui_services_init(void)
         return;
     inited = 1u;
     a7c_mod_loader_set_ops(&g_mod_ops);
+    a7c_native_hooks_set_ops(&g_nh_ops);
     a7c_arena_set_ops(&g_arena_ops);
 }

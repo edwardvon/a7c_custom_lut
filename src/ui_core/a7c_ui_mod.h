@@ -92,6 +92,101 @@ typedef struct ZvcPage7Item {
     uint32_t armed;
 } ZvcPage7Item;
 
+/* ---------------- 声明式原生代码钩子（可选导出对象 a7c_mod_hooks，2026-12-18） ----------------
+ * 模块导出 GLOBAL DEFAULT OBJECT a7c_mod_hooks（A7cNativeHookDef，ARM32 332 B）：
+ * 核心在模块注册后统一安装并在卸载前撤销，模块不直接改任何原生代码。
+ * 站点由 base_kind + offset 描述：ABS=绝对 VA（offset 即 VA）；LIBOBJ=libObj 基址
+ * + offset；VIEW=viewUnified2 基址 + offset；AVCAM 保留（当前宿主不支持，安装拒绝）。
+ * 安装前核心逐条做原字节门禁（目标内存必须等于 orig[0..orig_len-1]）与区间冲突
+ * 检查（核心既有站点 + 其它模块），整表全成或全回滚。
+ * mode：REPLACE=在目标处写入 Thumb 跳转（ldr.w pc,[pc,#imm]）到 handler；
+ *       WORD_PATCH=把目标首个 32 位字替换为 handler（数据/内联常量补丁，目标 4 字节对齐）。
+ * orig_len 只接受 8/12/16；orig 保存原字节供门禁/回滚。REPLACE 的 handler 为模块内
+ * Thumb 函数地址（bit0=1），核心生成回放桩（原字节 + 跳回 target+orig_len）供模块调用。
+ * 运行期可用 v7 服务 A7C_UI_SVC_HOOK 按 index 取回放桩/开关/查询状态。 */
+#define A7C_NHOOK_MAGIC   0x4B483741u
+#define A7C_NHOOK_VERSION 1u
+#define A7C_NHOOK_MAX     8u
+enum {
+    A7C_NHOOK_BASE_ABS = 0,
+    A7C_NHOOK_BASE_LIBOBJ = 1,
+    A7C_NHOOK_BASE_VIEW = 2,
+    A7C_NHOOK_BASE_AVCAM = 3
+};
+enum {
+    A7C_NHOOK_MODE_REPLACE = 0,
+    A7C_NHOOK_MODE_WORD_PATCH = 1
+};
+/* 钩子安装/控制返回码（0=成功，负值=失败原因）。 */
+enum {
+    A7C_NHOOK_OK = 0,
+    A7C_NHOOK_ERR_ARG = -1,
+    A7C_NHOOK_ERR_DEF = -2,
+    A7C_NHOOK_ERR_RANGE = -3,
+    A7C_NHOOK_ERR_CONFLICT = -4,
+    A7C_NHOOK_ERR_ORIG = -5,
+    A7C_NHOOK_ERR_PROTECT = -6,
+    A7C_NHOOK_ERR_WRITE = -7,
+    A7C_NHOOK_ERR_NOMEM = -8,
+    A7C_NHOOK_ERR_STATE = -9,
+    A7C_NHOOK_ERR_MODE = -10
+};
+
+typedef struct A7cNativeHook {
+    uint32_t base_kind;
+    uint32_t offset;
+    uint32_t orig_len; /* 8/12/16 */
+    uint32_t handler;  /* REPLACE: Thumb 函数地址；WORD_PATCH: 新 32 位值 */
+    uint32_t arg;
+    uint32_t mode;
+    uint8_t orig[16];
+} A7cNativeHook;
+
+typedef struct A7cNativeHookDef {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t count;
+    A7cNativeHook hooks[A7C_NHOOK_MAX];
+} A7cNativeHookDef;
+
+/* ---------------- 声明式命令模块（可选导出对象 a7c_mod_cmds，2026-12-18） ----------------
+ * ZVC_UI_KIND_CMD 模块导出 GLOBAL DEFAULT OBJECT a7c_mod_cmds（A7cCmdDef，ARM32 260 B）：
+ * 核心通用命令页负责渲染/按键/返回第 7 页签，模块只提供条目与 get/set 回调；
+ * 不占用模块控件池预算（panel_budget/label_budget 可为 0，enter 等回调可省略）。
+ * 条目类型：TOGGLE=开关（get 返回 0/1；左右/OK 切换）；ACTION=动作（OK 调
+ * set(id,1)）；CYCLE=枚举循环（get 返回选项下标，option_titles 为文本 ID 数组，
+ * 左右循环改变，OK 调 set(id, cur) 确认当前值）。 */
+#define A7C_CMD_MAX_ITEMS   8u
+#define A7C_CMD_MAX_OPTIONS 16u
+enum {
+    A7C_CMD_TOGGLE = 0,
+    A7C_CMD_ACTION = 1,
+    A7C_CMD_CYCLE = 2
+};
+
+typedef struct A7cCmdItem {
+    uint32_t title; /* zvc_lang 文本 ID（含 title_register 返回值） */
+    uint32_t id;
+    uint32_t type; /* A7C_CMD_* */
+    int32_t order;
+    uint32_t (*get)(uint32_t id);
+    int32_t (*set)(uint32_t id, uint32_t v);
+    const uint32_t *option_titles; /* CYCLE：文本 ID 数组 */
+    uint32_t option_count;
+} A7cCmdItem;
+
+typedef struct A7cCmdDef {
+    uint32_t count;
+    A7cCmdItem items[A7C_CMD_MAX_ITEMS];
+} A7cCmdDef;
+
+#if defined(__arm__) && !defined(ZVC_PACK_HOST)
+_Static_assert(sizeof(A7cNativeHook) == 40u, "A7cNativeHook ABI size");
+_Static_assert(sizeof(A7cNativeHookDef) == 332u, "A7cNativeHookDef ABI size");
+_Static_assert(sizeof(A7cCmdItem) == 32u, "A7cCmdItem ABI size");
+_Static_assert(sizeof(A7cCmdDef) == 260u, "A7cCmdDef ABI size");
+#endif
+
 /* 钩子回调（输入线程）：evt_push 返回非 0 表示吞掉本次事件；frame_pump 返回值忽略。 */
 typedef int32_t (*A7cUiHookFn)(uint32_t mgr, uint32_t ev, uint32_t flag, uint32_t arg);
 
@@ -155,6 +250,7 @@ enum {
 #define A7C_UI_SVC_SD   0x0005u /* SD 卡（B:）Fsys 文件原语（A7cUiSdVt） */
 #define A7C_UI_SVC_KMOD 0x0006u /* 通用内核模块加载/控制通道（A7cUiKmodVt） */
 #define A7C_UI_SVC_MEM  0x0007u /* 进程内存/临时工作区原语（A7cUiMemVt） */
+#define A7C_UI_SVC_HOOK 0x0008u /* 声明式原生钩子运行期控制（A7cUiHookSvcVt） */
 
 typedef struct A7cUiService {
     uint32_t id;
@@ -264,6 +360,18 @@ typedef struct A7cUiMemVt {
     int32_t (*write)(uint32_t va, const void *buf, uint32_t len);
     int32_t (*protect)(uint32_t va, uint32_t len, uint32_t prot);
 } A7cUiMemVt;
+
+/* --- HOOK v1（声明式原生钩子运行期控制，index 为本模块 a7c_mod_hooks 下标） ---
+ * replay(index)：返回核心生成的回放桩地址（执行被覆盖的原字节后跳回 target+orig_len）；
+ *   仅 REPLACE 且已启用时返回非 0，其余返回 0。
+ * enable(index, on)：运行时启用/停用单条钩子（0=还原原字节，1=重新写入补丁）；
+ *   0 成功，负值为 A7C_NHOOK_ERR_*。
+ * state(index)：返回 1=启用的补丁态，0=停用/原字节态，负值为错误。 */
+typedef struct A7cUiHookSvcVt {
+    uint32_t (*replay)(uint32_t index);
+    int32_t (*enable)(uint32_t index, uint32_t on);
+    int32_t (*state)(uint32_t index);
+} A7cUiHookSvcVt;
 
 /* --- TIME v1 --- */
 typedef struct A7cUiTimeVt {
@@ -424,3 +532,7 @@ const A7cUiService *a7c_ui_service_get(uint32_t id, uint32_t min_version);
 
 /* 可选导出：模块 page7 入口定义（不定义 = 不向 page7 注入入口）。 */
 extern const A7cPage7Def a7c_mod_page7;
+
+/* 可选导出：声明式原生钩子表 / 命令模块定义（不定义 = 不使用该能力）。 */
+extern const A7cNativeHookDef a7c_mod_hooks;
+extern const A7cCmdDef a7c_mod_cmds;

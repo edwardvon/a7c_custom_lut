@@ -27,7 +27,8 @@ typedef enum {
 
 typedef enum {
     ZVC_UI_KIND_PAGE = 1, /* 占用 view 0x20 宿主，全屏自绘菜单页 */
-    ZVC_UI_KIND_HUD = 2   /* 跨 view 叠加层（自带 layer 与键 hook） */
+    ZVC_UI_KIND_HUD = 2,  /* 跨 view 叠加层（自带 layer 与键 hook） */
+    ZVC_UI_KIND_CMD = 3   /* 命令型模块：核心通用命令页渲染/交互（模块只声明 a7c_mod_cmds） */
 } ZvcUiKind;
 
 typedef enum {

@@ -142,6 +142,40 @@ class CheckUiModulesTest(unittest.TestCase):
         errors = cm.analyze(sources)
         self.assertTrue(any("label_budget" in e for e in errors), errors)
 
+    def test_cmd_kind_minimal_descriptor_accepted(self):
+        sources = base_sources()
+        sources["src/mods/cmdtest/ui_cmdtest.c"] = """#include "../../ui_core/zvc_ui.h"
+
+const A7cUiModule zvc_mod_cmdtest = {
+    .struct_size = sizeof(A7cUiModule),
+    .id = "cmdtest",
+    .title = 1u,
+    .route = 0u,
+    .kind = (uint32_t)ZVC_UI_KIND_CMD,
+    .order = 5,
+};
+A7C_UI_MODULE_REGISTER(zvc_mod_cmdtest);
+"""
+        self.assertEqual(cm.analyze(sources), [])
+
+    def test_cmd_kind_budgets_limited_but_zero_ok(self):
+        sources = base_sources()
+        sources["src/mods/cmdtest/ui_cmdtest.c"] = """#include "../../ui_core/zvc_ui.h"
+
+const A7cUiModule zvc_mod_cmdtest = {
+    .struct_size = sizeof(A7cUiModule),
+    .id = "cmdtest",
+    .title = 1u,
+    .route = 0u,
+    .kind = (uint32_t)ZVC_UI_KIND_CMD,
+    .panel_budget = 0u,
+    .label_budget = 0u,
+    .order = 5,
+};
+A7C_UI_MODULE_REGISTER(zvc_mod_cmdtest);
+"""
+        self.assertEqual(cm.analyze(sources), [])
+
     def test_bad_id_and_kind(self):
         sources = base_sources()
         sources["src/mods/alpha/ui_alpha.c"] = mod_src(

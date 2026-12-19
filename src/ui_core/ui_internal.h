@@ -61,11 +61,22 @@ const ZvcPage7Item *zvc_ui_page7_entries(uint32_t *count);
 int32_t a7c_ui_evt_hook_install(void);
 int32_t a7c_ui_pump_hook_install(void);
 
+/* 命令型模块注册表与核心通用命令页（ui_cmd_page.c）。 */
+int32_t a7c_ui_cmd_register(const A7cUiModule *m, const A7cCmdDef *def,
+                            uint32_t base, uint32_t span);
+void a7c_ui_cmd_remove(const A7cUiModule *m);
+uint32_t a7c_ui_cmd_count(const A7cUiModule *m);
+int32_t a7c_ui_cmd_activate(const A7cUiModule *m);
+const A7cUiModule *a7c_ui_cmd_page_module(void);
+
 /* 通用路由规则（docs/40-UI与菜单/42 §7.1）：从非 0 armed 路由进入的非 hub PAGE 模块按 HUD
  * 方式在 enter/draw 后合成 MENU 关闭宿主视图；hub 自身与 route=0（hub 进入）
  * 不触发。纯函数供核心与主机单测共用。 */
 static inline int zvc_ui_route_needs_host_close(uint32_t kind,
                                                 uint32_t route_armed, int is_hub)
 {
-    return !is_hub && kind == (uint32_t)ZVC_UI_KIND_PAGE && route_armed != 0u;
+    return !is_hub &&
+           (kind == (uint32_t)ZVC_UI_KIND_PAGE ||
+            kind == (uint32_t)ZVC_UI_KIND_CMD) &&
+           route_armed != 0u;
 }

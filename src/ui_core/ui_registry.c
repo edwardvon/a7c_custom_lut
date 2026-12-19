@@ -45,6 +45,13 @@ static int module_valid(const A7cUiModule *m)
         return 0;
     if (!a7c_ui_title_valid(m->title))
         return 0;
+    if (m->kind == (uint32_t)ZVC_UI_KIND_CMD) {
+        /* 命令型模块由核心命令页渲染：无 enter/预算下限要求。 */
+        if (m->panel_budget > ZVC_UI_MAX_PANELS ||
+            m->label_budget > ZVC_UI_MAX_LABELS)
+            return 0;
+        return 1;
+    }
     if (m->kind != (uint32_t)ZVC_UI_KIND_PAGE &&
         m->kind != (uint32_t)ZVC_UI_KIND_HUD)
         return 0;

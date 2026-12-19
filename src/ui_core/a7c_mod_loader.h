@@ -52,6 +52,20 @@ typedef struct A7cModOps {
     /* v4 可选：模块镜像内声明了 a7c_mod_page7（plan.page7_vaddr != 0）时调用；
      * 实现校验并复制定义到核心 page7 入口表。 */
     void (*mod_page7)(void *ctx, const A7cUiModule *m, const A7cPage7Def *def);
+    /* 可选 v1：安装模块导出 a7c_mod_hooks（plan.hooks_vaddr != 0）；在 mod_add
+     * 之后、call_init 之前调用。0=成功；非 0 → 装载器回滚弃载并计 A7C_MOD_FAIL_HOOK。 */
+    int32_t (*mod_hooks)(void *ctx, const void *token, const A7cUiModule *m,
+                         const A7cNativeHookDef *def, uint32_t base,
+                         uint32_t span);
+    /* 可选 v1：撤销模块原生钩子（卸载/回滚前调用，幂等）。 */
+    void (*mod_hooks_remove)(void *ctx, const A7cUiModule *m);
+    /* 可选 v1：注册模块导出 a7c_mod_cmds（plan.cmds_vaddr != 0）；在 mod_add
+     * 之后、call_init 之后调用（允许 init 注册动态文案）。0=成功；非 0 计
+     * A7C_MOD_FAIL_CMD 并回滚弃载。 */
+    int32_t (*mod_cmds)(void *ctx, const A7cUiModule *m, const A7cCmdDef *def,
+                        uint32_t base, uint32_t span);
+    /* 可选 v1：移除模块命令定义（卸载/回滚前调用，幂等）。 */
+    void (*mod_cmds_remove)(void *ctx, const A7cUiModule *m);
     /* 卸载：注册表移除 + title/hook/pool/arena 回收 + 镜像由装载器释放。 */
     void (*mod_remove)(void *ctx, const A7cUiModule *m);
     /* 当前活动模块/回调中/生命周期切换中返回非 0（禁止卸载）。 */

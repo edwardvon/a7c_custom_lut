@@ -3,6 +3,7 @@
  * 服务：FS(只读沙箱)、TIME、LOG、IPC(通用外部 daemon 通道，非阻塞)。
  * 全部为定长 POD + 只读函数表；不阻塞、不睡眠、不起线程。 */
 #include "a7c_ui_svc.h"
+#include "../ui_core/a7c_native_hooks.h"
 #if defined(__arm__)
 #include "a7c_ui_wifi.h"
 #include "../sd_import/zvc_fsys.h"
@@ -500,6 +501,12 @@ static const A7cUiIpcVt g_ipc_vt = {
     .status = svc_ipc_status,
 };
 
+static const A7cUiHookSvcVt g_hook_vt = {
+    .replay = a7c_ui_hook_svc_replay,
+    .enable = a7c_ui_hook_svc_enable,
+    .state = a7c_ui_hook_svc_state,
+};
+
 static const A7cUiService g_svc_fs = {
     A7C_UI_SVC_FS, 2u, (uint32_t)sizeof(A7cUiService), 0u, &g_fs2_vt,
 };
@@ -521,10 +528,13 @@ static const A7cUiService g_svc_kmod = {
 static const A7cUiService g_svc_mem = {
     A7C_UI_SVC_MEM, 1u, (uint32_t)sizeof(A7cUiService), 0u, &g_mem_vt,
 };
+static const A7cUiService g_svc_hook = {
+    A7C_UI_SVC_HOOK, 1u, (uint32_t)sizeof(A7cUiService), 0u, &g_hook_vt,
+};
 
 static const A7cUiService *const g_services[] = {
     &g_svc_fs, &g_svc_time, &g_svc_ipc, &g_svc_log,
-    &g_svc_sd, &g_svc_kmod, &g_svc_mem,
+    &g_svc_sd, &g_svc_kmod, &g_svc_mem, &g_svc_hook,
 };
 
 const A7cUiService *a7c_ui_service_get(uint32_t id, uint32_t min_version)

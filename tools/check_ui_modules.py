@@ -255,6 +255,7 @@ class ConstEnv:
         self.macros = {
             "ZVC_UI_KIND_PAGE": "1",
             "ZVC_UI_KIND_HUD": "2",
+            "ZVC_UI_KIND_CMD": "3",
             "ZVC_TXT_COUNT": "65",
         }
 
@@ -389,9 +390,16 @@ def analyze(sources: dict):
         if not sym.startswith("zvc_mod_"):
             errors.append(f"{rel}: descriptor symbol {sym} must be zvc_mod_<id>")
             continue
-        missing = [f for f in ("struct_size", "id", "title", "route", "kind",
-                               "panel_budget", "label_budget", "order", "enter")
-                   if f not in fields]
+        kind_early = None
+        if "kind" in fields:
+            try:
+                kind_early = env.eval(fields["kind"])
+            except (ValueError, SyntaxError):
+                kind_early = None
+        base_req = ("struct_size", "id", "title", "route", "kind", "order")
+        if kind_early != 3:
+            base_req = base_req + ("panel_budget", "label_budget", "enter")
+        missing = [f for f in base_req if f not in fields]
         if missing:
             errors.append(f"{rel}: {sym} missing fields: {', '.join(missing)}")
             continue
@@ -413,8 +421,8 @@ def analyze(sources: dict):
             title = env.eval(fields["title"])
             route = env.eval(fields["route"])
             kind = env.eval(fields["kind"])
-            panels = env.eval(fields["panel_budget"])
-            labels = env.eval(fields["label_budget"])
+            panels = env.eval(fields.get("panel_budget", "0"))
+            labels = env.eval(fields.get("label_budget", "0"))
             order = env.eval(fields["order"])
         except (ValueError, SyntaxError) as exc:
             errors.append(f"{rel}: {sym} bad field expression: {exc}")
@@ -433,17 +441,26 @@ def analyze(sources: dict):
                     f"{rel}: {sym} duplicate non-zero route {route} "
                     f"(also {seen_routes[route]})")
             seen_routes[route] = sym
-        if kind not in (1, 2):
-            errors.append(f"{rel}: {sym} kind {kind} must be PAGE(1) or HUD(2)")
-        if panels <= 0 or panels > MAX_PANELS:
-            errors.append(f"{rel}: {sym} panel_budget {panels} invalid")
-        if labels <= 0 or labels > MAX_LABELS:
-            errors.append(f"{rel}: {sym} label_budget {labels} invalid")
+        if kind not in (1, 2, 3):
+            errors.append(
+                f"{rel}: {sym} kind {kind} must be PAGE(1), HUD(2) or CMD(3)")
+        if kind == 3:
+            # 命令型模块由核心命令页渲染，预算可为 0。
+            if panels < 0 or panels > MAX_PANELS:
+                errors.append(f"{rel}: {sym} panel_budget {panels} invalid")
+            if labels < 0 or labels > MAX_LABELS:
+                errors.append(f"{rel}: {sym} label_budget {labels} invalid")
+        else:
+            if panels <= 0 or panels > MAX_PANELS:
+                errors.append(f"{rel}: {sym} panel_budget {panels} invalid")
+            if labels <= 0 or labels > MAX_LABELS:
+                errors.append(f"{rel}: {sym} label_budget {labels} invalid")
         if not (-32768 <= order <= 32767):
             errors.append(f"{rel}: {sym} order {order} out of int16 range")
-        enter = fields["enter"].strip()
-        if not re.match(r"^[A-Za-z_]\w*$", enter):
-            errors.append(f"{rel}: {sym} .enter must be a function")
+        if "enter" in fields:
+            enter = fields["enter"].strip()
+            if not re.match(r"^[A-Za-z_]\w*$", enter):
+                errors.append(f"{rel}: {sym} .enter must be a function")
         for cb in ("action", "draw", "leave"):
             if cb in fields and not re.match(r"^[A-Za-z_]\w*$", fields[cb].strip()):
                 errors.append(f"{rel}: {sym} .{cb} must be a function")

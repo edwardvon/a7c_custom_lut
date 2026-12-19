@@ -41,6 +41,16 @@ MAX_SEGS = 4
 MAX_RELOCS = 4096
 MAX_ARENA_MOD = 24 * 1024
 STACK_LIMIT = 2048
+# 与 src/ui_core/a7c_ui_mod.h 声明式原生钩子 / 命令模块 ABI 一致。
+NHOOK_MAGIC = 0x4B483741
+NHOOK_VERSION = 1
+NHOOK_MAX = 8
+NHOOK_SIZE = 40
+NHOOK_DEF_SIZE = 12 + NHOOK_MAX * NHOOK_SIZE
+CMD_MAX_ITEMS = 8
+CMD_MAX_OPTIONS = 16
+CMD_ITEM_SIZE = 32
+CMD_DEF_SIZE = 4 + CMD_MAX_ITEMS * CMD_ITEM_SIZE
 
 ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,14}$")
 BUDGET_RE = re.compile(
@@ -408,6 +418,27 @@ def verify_payload(payload: bytes) -> dict:
             if not ok:
                 raise BuildError("relocation target outside writable PT_LOAD")
 
+    def exec_vaddr_ok(v):
+        ev = v & ~1
+        return any(
+            (s["flags"] & 1) and ev >= s["vaddr"]
+            and ev - s["vaddr"] < s["filesz"]
+            for s in segs
+        )
+
+    def thumb_func_ok(v):
+        # ARM(偶) 或 Thumb(奇) 函数地址均可，只需落在模块可执行 PT_LOAD。
+        return v != 0 and exec_vaddr_ok(v)
+
+    def mem_range_ok(v, size):
+        if not v:
+            return False
+        return any(
+            v >= s["vaddr"] and v - s["vaddr"] <= s["memsz"]
+            and size <= s["memsz"] - (v - s["vaddr"])
+            for s in segs
+        )
+
     # 符号表：无未解析符号，恰一个公开 a7c_mod_entry。
     dynsym = None
     for sec in elf.iter_sections():
@@ -423,6 +454,10 @@ def verify_payload(payload: bytes) -> dict:
     p7_count = 0
     init_val = 0
     init_count = 0
+    hooks_val = 0
+    hooks_count = 0
+    cmds_val = 0
+    cmds_count = 0
     for idx, sym in enumerate(dynsym.iter_symbols()):
         if idx == 0:
             continue
@@ -457,6 +492,24 @@ def verify_payload(payload: bytes) -> dict:
             if sym["st_other"]["visibility"] != "STV_DEFAULT":
                 raise BuildError("a7c_mod_init must have default visibility")
             init_val = sym["st_value"]
+        elif sym.name == "a7c_mod_hooks":
+            hooks_count += 1
+            if sym["st_info"]["bind"] != "STB_GLOBAL":
+                raise BuildError("a7c_mod_hooks must be GLOBAL")
+            if sym["st_info"]["type"] != "STT_OBJECT":
+                raise BuildError("a7c_mod_hooks must be OBJECT")
+            if sym["st_other"]["visibility"] != "STV_DEFAULT":
+                raise BuildError("a7c_mod_hooks must have default visibility")
+            hooks_val = sym["st_value"]
+        elif sym.name == "a7c_mod_cmds":
+            cmds_count += 1
+            if sym["st_info"]["bind"] != "STB_GLOBAL":
+                raise BuildError("a7c_mod_cmds must be GLOBAL")
+            if sym["st_info"]["type"] != "STT_OBJECT":
+                raise BuildError("a7c_mod_cmds must be OBJECT")
+            if sym["st_other"]["visibility"] != "STV_DEFAULT":
+                raise BuildError("a7c_mod_cmds must have default visibility")
+            cmds_val = sym["st_value"]
     if entry_count != 1 or entry_val == 0:
         raise BuildError("module must export exactly one a7c_mod_entry")
     ev = entry_val & ~1
@@ -484,6 +537,81 @@ def verify_payload(payload: bytes) -> dict:
             for s in segs
         ):
             raise BuildError("a7c_mod_init not inside executable PT_LOAD")
+    # a7c_mod_hooks（可选声明式原生钩子表）校验。
+    if hooks_count > 1:
+        raise BuildError("module may export at most one a7c_mod_hooks")
+    n_hooks = 0
+    if hooks_count == 1:
+        if hooks_val & 3:
+            raise BuildError("a7c_mod_hooks not 4-byte aligned")
+        if not mem_range_ok(hooks_val, NHOOK_DEF_SIZE):
+            raise BuildError("a7c_mod_hooks not inside a PT_LOAD segment")
+        off = vaddr_to_off(hooks_val, NHOOK_DEF_SIZE)
+        magic, ver, cnt = struct.unpack_from("<III", payload, off)
+        if magic != NHOOK_MAGIC:
+            raise BuildError(f"a7c_mod_hooks bad magic {magic:#x}")
+        if ver != NHOOK_VERSION:
+            raise BuildError(f"a7c_mod_hooks unsupported version {ver}")
+        if not (1 <= cnt <= NHOOK_MAX):
+            raise BuildError(f"a7c_mod_hooks count {cnt} out of range")
+        for i in range(cnt):
+            eo = off + 12 + i * NHOOK_SIZE
+            (base_kind, offset, orig_len, handler, _arg, mode) = (
+                struct.unpack_from("<6I", payload, eo)
+            )
+            if base_kind > 3:
+                raise BuildError(f"a7c_mod_hooks[{i}] bad base_kind {base_kind}")
+            if mode > 1:
+                raise BuildError(f"a7c_mod_hooks[{i}] bad mode {mode}")
+            if offset == 0 or (offset & 1) or offset >= 0x80000000:
+                raise BuildError(f"a7c_mod_hooks[{i}] bad offset {offset:#x}")
+            if orig_len not in (8, 12, 16):
+                raise BuildError(f"a7c_mod_hooks[{i}] bad orig_len {orig_len}")
+            if mode == 1 and (offset & 3):
+                raise BuildError(
+                    f"a7c_mod_hooks[{i}] word patch offset not 4-byte aligned")
+            if mode == 0 and not thumb_func_ok(handler):
+                raise BuildError(
+                    f"a7c_mod_hooks[{i}] handler {handler:#x} not in module code")
+        n_hooks = cnt
+    # a7c_mod_cmds（可选声明式命令模块表）校验。
+    if cmds_count > 1:
+        raise BuildError("module may export at most one a7c_mod_cmds")
+    n_cmds = 0
+    if cmds_count == 1:
+        if cmds_val & 3:
+            raise BuildError("a7c_mod_cmds not 4-byte aligned")
+        if not mem_range_ok(cmds_val, CMD_DEF_SIZE):
+            raise BuildError("a7c_mod_cmds not inside a PT_LOAD segment")
+        off = vaddr_to_off(cmds_val, CMD_DEF_SIZE)
+        (cnt,) = struct.unpack_from("<I", payload, off)
+        if not (1 <= cnt <= CMD_MAX_ITEMS):
+            raise BuildError(f"a7c_mod_cmds count {cnt} out of range")
+        for i in range(cnt):
+            eo = off + 4 + i * CMD_ITEM_SIZE
+            (_title, _id, typ, _order, get_fn, set_fn, opts, optn) = (
+                struct.unpack_from("<8I", payload, eo)
+            )
+            if typ > 2:
+                raise BuildError(f"a7c_mod_cmds[{i}] bad type {typ}")
+            if get_fn and not thumb_func_ok(get_fn):
+                raise BuildError(
+                    f"a7c_mod_cmds[{i}] get {get_fn:#x} not in module code")
+            if set_fn and not thumb_func_ok(set_fn):
+                raise BuildError(
+                    f"a7c_mod_cmds[{i}] set {set_fn:#x} not in module code")
+            if typ == 0 and (not get_fn or not set_fn):
+                raise BuildError(f"a7c_mod_cmds[{i}] toggle needs get/set")
+            if typ == 1 and not set_fn:
+                raise BuildError(f"a7c_mod_cmds[{i}] action needs set")
+            if typ == 2:
+                if not get_fn or not set_fn:
+                    raise BuildError(f"a7c_mod_cmds[{i}] cycle needs get/set")
+                if (optn == 0 or optn > CMD_MAX_OPTIONS or opts == 0
+                        or (opts & 3) or not mem_range_ok(opts, optn * 4)):
+                    raise BuildError(
+                        f"a7c_mod_cmds[{i}] bad option_titles/option_count")
+        n_cmds = cnt
 
     return {
         "span": span,
@@ -492,6 +620,10 @@ def verify_payload(payload: bytes) -> dict:
         "entry_vaddr": entry_val,
         "page7_vaddr": p7_val if p7_count == 1 else None,
         "init_vaddr": init_val if init_count == 1 else None,
+        "hooks_vaddr": hooks_val if hooks_count == 1 else None,
+        "hooks_count": n_hooks if hooks_count == 1 else 0,
+        "cmds_vaddr": cmds_val if cmds_count == 1 else None,
+        "cmds_count": n_cmds if cmds_count == 1 else 0,
     }
 
 
@@ -695,6 +827,10 @@ def build_module(mod_dir, out_dir=None, keep_work=False) -> dict:
             "entry_vaddr": info["entry_vaddr"],
             "page7_vaddr": info["page7_vaddr"],
             "init_vaddr": info["init_vaddr"],
+            "hooks_vaddr": info["hooks_vaddr"],
+            "hooks_count": info["hooks_count"],
+            "cmds_vaddr": info["cmds_vaddr"],
+            "cmds_count": info["cmds_count"],
             "stack_max": stack_max,
             "stack_entries": stack_entries,
         }

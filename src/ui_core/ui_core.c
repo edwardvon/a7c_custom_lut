@@ -8,6 +8,7 @@
  */
 #include "ui_internal.h"
 #include "a7c_mod_loader.h"
+#include "a7c_native_hooks.h"
 #include "zvc_ui_widget.h"
 #include "../zvc_lang.h"
 #include "../zvc_platform.h"
@@ -116,6 +117,9 @@ int a7c_ui_module_hub_visible(const A7cUiModule *m)
                 has_page = 1;
         }
     }
+    /* 仅含钩子的命令型模块（无命令项）不进 hub。 */
+    if (m->kind == (uint32_t)ZVC_UI_KIND_CMD && a7c_ui_cmd_count(m) == 0u)
+        return 0;
     /* VIEW-only 入口模块不进 hub；无 page7 声明的模块保持旧行为可见。 */
     return !(has_p7 && !has_page);
 }
@@ -308,6 +312,11 @@ int32_t a7c_ui_evt_hook_install(void)
         }
     }
     uint32_t page = va & ~0xFFFu;
+    if (a7c_native_hooks_reserve(A7C_NHOOK_BASE_LIBOBJ, EVT_PUSH_OFF, 12u) !=
+        A7C_NHOOK_OK) {
+        g_evt_state = 2u;
+        return -1;
+    }
     if (ui_sys3(125L, (long)page, 0x1000L, 7L) != 0) {
         g_evt_state = 2u;
         return -1;
@@ -350,6 +359,11 @@ int32_t a7c_ui_pump_hook_install(void)
         }
     }
     uint32_t page = va & ~0xFFFu;
+    if (a7c_native_hooks_reserve(A7C_NHOOK_BASE_LIBOBJ, PUMP_OFF, 8u) !=
+        A7C_NHOOK_OK) {
+        g_pump_state = 2u;
+        return -1;
+    }
     if (ui_sys3(125L, (long)page, 0x1000L, 7L) != 0) {
         g_pump_state = 2u;
         return -1;
@@ -474,8 +488,15 @@ void *zvc_ui_pool(ZvcUi *ui, uint32_t bytes)
 static int32_t ui_launch_route(ZvcUi *ui, const A7cUiModule *mod, uint32_t route)
 {
     a7c_ui_registry_init();
-    if (!ui || !mod || mod->struct_size != (uint32_t)sizeof(A7cUiModule) ||
-        !mod->enter)
+    if (!ui || !mod || mod->struct_size != (uint32_t)sizeof(A7cUiModule))
+        return 0;
+    if (mod->kind == (uint32_t)ZVC_UI_KIND_CMD) {
+        /* 命令型模块由核心通用命令页接管渲染与交互。 */
+        if (a7c_ui_cmd_activate(mod) != 0)
+            return 0;
+        mod = a7c_ui_cmd_page_module();
+    }
+    if (!mod || !mod->enter)
         return 0;
     const A7cUiModule *prev = ui->mod;
     g_pending_hub = 0u;

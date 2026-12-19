@@ -36,6 +36,8 @@ SRC_MOD_PARSE = ROOT / "ui_core" / "a7c_mod_parse.c"
 SRC_MOD_LOADER = ROOT / "ui_core" / "a7c_mod_loader.c"
 SRC_UI_ARENA = ROOT / "ui_core" / "a7c_ui_arena.c"
 SRC_UI_SERVICES = ROOT / "ui_core" / "a7c_ui_services.c"
+SRC_NATIVE_HOOKS = ROOT / "ui_core" / "a7c_native_hooks.c"
+SRC_CMD_PAGE = ROOT / "ui_core" / "ui_cmd_page.c"
 SRC_UI_WIFI = ROOT / "host_svc" / "a7c_ui_wifi.c"
 SRC_UI_SVC = ROOT / "host_svc" / "a7c_ui_svc.c"
 SRC_FSYS = ROOT / "sd_import" / "zvc_fsys.c"
@@ -112,7 +114,8 @@ def build_commands():
                 str(SRC_UI_WIDGET), str(SRC_UI_CORE), str(SRC_UI_REGISTRY),
                 str(SRC_UI_HUB),
                 str(SRC_MOD_PARSE), str(SRC_MOD_LOADER), str(SRC_UI_ARENA),
-                str(SRC_UI_SERVICES), str(SRC_UI_WIFI),
+                str(SRC_UI_SERVICES), str(SRC_NATIVE_HOOKS), str(SRC_CMD_PAGE),
+                str(SRC_UI_WIFI),
                 str(SRC_UI_SVC), str(SRC_LUT_VIEW),
                 str(SRC_FSYS), str(SRC_UI_EVT_HOOK), "-o", str(SO),
             ]]
@@ -132,6 +135,8 @@ def build_commands():
     loader_obj = OUT / "a7c_mod_loader.o"
     arena_obj = OUT / "a7c_ui_arena.o"
     svc_obj = OUT / "a7c_ui_services.o"
+    nhook_obj = OUT / "a7c_native_hooks.o"
+    cmd_obj = OUT / "ui_cmd_page.o"
     wifi_obj = OUT / "a7c_ui_wifi.o"
     svc_gen_obj = OUT / "a7c_ui_svc.o"
     huikh_obj = OUT / "ui_evt_hook.o"
@@ -160,6 +165,8 @@ def build_commands():
         thumb_flags + inc + cfg_flags + [str(SRC_MOD_LOADER), "-o", str(loader_obj)],
         thumb_flags + inc + cfg_flags + [str(SRC_UI_ARENA), "-o", str(arena_obj)],
         thumb_flags + inc + cfg_flags + [str(SRC_UI_SERVICES), "-o", str(svc_obj)],
+        thumb_flags + inc + cfg_flags + [str(SRC_NATIVE_HOOKS), "-o", str(nhook_obj)],
+        thumb_flags + inc + cfg_flags + [str(SRC_CMD_PAGE), "-o", str(cmd_obj)],
         thumb_flags + inc + cfg_flags + [str(SRC_UI_WIFI), "-o", str(wifi_obj)],
         thumb_flags + inc + cfg_flags + [str(SRC_UI_SVC), "-o", str(svc_gen_obj)],
         thumb_flags + inc + cfg_flags + [str(SRC_LUT_VIEW), "-o", str(lv_obj)],
@@ -171,6 +178,7 @@ def build_commands():
             "-o", str(SO), str(arm_obj), str(rt_obj), str(ui_obj),
             str(core_obj), str(reg_obj), str(hub_obj),
             str(parse_obj), str(loader_obj), str(arena_obj), str(svc_obj),
+            str(nhook_obj), str(cmd_obj),
             str(wifi_obj), str(svc_gen_obj), str(lv_obj),
             str(fsys_obj), str(huikh_obj),
         ],
