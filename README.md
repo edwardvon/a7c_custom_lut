@@ -27,11 +27,24 @@ A7C 官方不支持机内自定义 LUT。本项目在不修改固件、不替换
 - **可扩展功能**：基于通用 UI 核心与 Host 服务，同一入口可加载 LCD 校准、Wi-Fi 管理页等模块；支持简体中文、繁体中文与 English。
 - **可恢复**：不刷固件；支持软停用、运行期试用与卸载恢复原厂。
 
+## 界面预览
+
 <p align="center">
-  <img src="picture/menu1.jpg" alt="设置菜单第 7 页签「扩展模块」" width="48%">
-  <img src="picture/menu2.jpg" alt="LUT 选择与实时预览" width="48%">
+  <img src="picture/page7.jpg" alt="设置菜单第 7 页签「扩展模块」" width="48%">
+  <img src="picture/lut_selector.jpg" alt="原生风格 LUT 选择界面" width="48%">
 </p>
-<p align="center"><sub>设置菜单第 7 页签与 LUT 选择界面（示例）</sub></p>
+<p align="center"><sub>左：第 7 页签「扩展模块」 · 右：原生风格 LUT 选择与实时微调</sub></p>
+
+<p align="center">
+  <img src="picture/lut_manage.jpg" alt="LUT 管理界面" width="48%">
+  <img src="picture/function_menu.jpg" alt="模块功能菜单" width="48%">
+</p>
+<p align="center"><sub>左：LUT 管理界面（包列表 / 导入 / 删除） · 右：模块功能菜单</sub></p>
+
+<p align="center">
+  <img src="picture/lcd_cal.jpg" alt="LCD 校准界面" width="48%">
+</p>
+<p align="center"><sub>LCD 校准界面</sub></p>
 
 ## 快速开始
 
