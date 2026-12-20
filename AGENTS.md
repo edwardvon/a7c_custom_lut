@@ -32,7 +32,7 @@
 | `src/zvc_boot/zvc_boot.c` | freestanding ARM 启动器/注入器 | 守卫记录（28 B，`pending_cnt>=2` 熔断）、逐产物长度+CRC（仅 page7/view/preload；KO 已移出基座载荷）、`gate_sites()`（av-cam 4 窗口）、`gate_ui()`（viewUnified2 仅 3 个 page7 窗口，面板五站点由 LUTSEL 注入）、`SIGSTOP`+全 tid 轮询、journal 回滚、原子写；运行期写 `ZvcUiBinding`、5 个薄壳函数 cell 与 cave 暂存 binding/通用路由状态（不再播种 LUT 状态）；不再 insmod/读包/灌 catalog |
 | `src/zvc_boot/build_boot.py` | 生成 `boot_cfg.h` + `zvc_boot.elf` | 从 `src/sites/av-cam-sites.tsv`、固件与各组件 `build/*_manifest.json`（含 preload 符号偏移）读取站点与 CRC；PAYLOADS 为 P7/VIEW/PRELOAD；`tools/gen_lutsel_plan.py` 从 view 清单生成 LUTSEL 面板计划头 |
 | `src/zvc_boot/build_preload.py` | 构建 `libzvc_preload.so` | 多源构建（preload/runtime + Thumb PIC `lut_view.c` 薄转发 + `ui_core/*` + `host_svc/a7c_ui_svc.c`/`a7c_ui_wifi.c` + `sd_import/zvc_fsys.c`；功能模块不编入 preload，`LUTSEL`/`LUTMGR`/`lcd_cal`/`wifi_shell` 均为 SD 动态 `.7CM`；`a7c_ui_modules` 仅剩 `zvc_mod_hub`），生成 `preload_manifest.json`；工具链解析顺序：`ZVC_ARM_TOOLCHAIN` → `ZVC_ZIG` → PATH |
-| `src/fl4_kmod/module_fl4.c` | 内核模块主体 | 7 站点打补丁（四管道 + EC Gamma/EC_RETURN + COORD_ENTRY）、双缓冲、v2 三组色度/网格、fd 通道 |
+| `src/fl4_kmod/module_fl4.c` | 内核模块主体 | 5 活动站点打补丁（四管道 + COORD_ENTRY；EC_GAMMA/EC_RETURN 仅保留门禁未安装）、双缓冲、v2 三组色度/网格、fd 通道 |
 | `src/fl4_kmod/stub_fl4.c` | 站点旁路桩 | 站点原始字节的二次断言，漂移即编译失败 |
 | `src/fl4_kmod/build_fl4.py` | 生成 `fl4_sites.h` + `zvc_fl4.ko` | 站点表与 `av-cam.bin` 逐字节比对；唯一性检查 |
 | `src/fl4_kmod/build/fl4_sites.h` | 生成的站点常量 | 不要手改，由构建重写 |
@@ -120,7 +120,7 @@ B:/7CM/MODS/{LUTSEL,LUTMGR,LCDCAL,WIFI}.7CM  # SD 动态 UI 模块（Host ABI v7
 
 **fd 控制通道**（`dyn_look.h`）：`0x7E57 SEL`、`0x7E58 MASK`、`0x7E59 STAT`、`0x7E5A ADJ`、`0x7E5B TONE`、`0x7E5C LOAD`、`0x7E5D APPLY`、`0x7E5E CATALOG`；catalog 控制码 `0x100 COMMIT` / `0x101 ABORT` / `0x102 MATCH`。
 
-**七个补丁站点**（`src/sites/av-cam-sites.tsv`，由 `build_fl4.py` 生成 `fl4_sites.h` 并逐字节门禁）：`PHOTO_GAMMA` `0x63C43778` 14 B、`COORD` `0x63DFD206` 12 B、`GRID` `0x63E00E84` 12 B、`EC_GAMMA` `0x63BF490A` 12 B、`EC_RETURN` `0x63BF4D20` 8 B、`PGAMMA` `0x63E2F24C` 14 B、`COORD_ENTRY` `0x63DFD1D8` 12 B（成功日志沿用历史文案 `M1 patched 6/6 sites (incl. EC gamma)`，实际为 7 站）。UI 侧另有 8 个窗口在 `viewUnified2.so`（运行期基址 `0x16529000`，无 ASLR），由 `gate_ui()` 校验。
+**站点表与活动补丁**（`src/sites/av-cam-sites.tsv`，由 `build_fl4.py` 生成 `fl4_sites.h` 并逐字节门禁）：TSV 有 7 条 gate 记录（`PHOTO_GAMMA` `0x63C43778` 14 B、`COORD` `0x63DFD206` 12 B、`GRID` `0x63E00E84` 12 B、`EC_GAMMA` `0x63BF490A` 12 B、`EC_RETURN` `0x63BF4D20` 8 B、`PGAMMA` `0x63E2F24C` 14 B、`COORD_ENTRY` `0x63DFD1D8` 12 B），其中 `zvc_boot` 预检全部 7 条；内核模块 `module_fl4.c::zvc_sites[]` 只安装 5 个活动站点（四管道 + `COORD_ENTRY`），`EC_GAMMA`/`EC_RETURN` 不在活动补丁列表（ZV-E10 路线，A7C 走 preview/photo gamma）。成功日志为 `zvc_fl4: patched 5/5 sites, fd 0x7e57-0x7e5e, grid bank/perm ok`。UI 侧另有 8 个窗口在 `viewUnified2.so`（运行期基址 `0x16529000`，无 ASLR），由 `gate_ui()` 校验。
 
 ## 5. 数据格式（ABI）
 

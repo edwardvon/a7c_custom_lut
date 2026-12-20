@@ -229,10 +229,6 @@ static const PatchSite zvc_sites[] = {
       photo_gamma_patch },
     { "coord",       ZVC_COORD_VA,       ZVC_COORD_LEN,       zvc_coord_orig,  coord_patch },
     { "grid",        ZVC_GRID_VA,        ZVC_GRID_LEN,        zvc_grid_orig,   grid_patch },
-    { "ec_return",   ZVC_EC_RETURN_VA,   ZVC_EC_RETURN_LEN,   zvc_ec_return_orig,
-      ec_return_patch },
-    { "ec_gamma",    ZVC_EC_GAMMA_VA,    ZVC_EC_GAMMA_LEN,    zvc_ec_gamma_orig,
-      ec_gamma_patch },
     { "pgamma",      ZVC_PGAMMA_VA,      ZVC_PGAMMA_LEN,      zvc_pgamma_orig, pgamma_patch },
     { "coord_entry", ZVC_COORD_ENTRY_VA, ZVC_COORD_ENTRY_LEN, zvc_coord_entry_orig,
       coord_entry_patch },
@@ -610,40 +606,14 @@ static void publish(uint32_t sel, uint32_t mask, unsigned int gamma_slot)
             out->gamma[i] = 0;
         out->grid = ZERO_GRID_1620;
     }
-    /* M1 EC Gamma: publish std / g0s1 12-bit records on the reserved slot,
-     * then atomically advertise slot + active + style bits via state. */
-    {
-        uint32_t gamma_state = next << 8;
-        if (out->sel && (mask & 4u)) {
-            static const uint32_t exps_std[9]  = { 2u, 2u, 3u, 4u, 4u, 4u, 4u, 3u, 3u };
-            static const uint32_t exps_g0s1[9] = { 2u, 2u, 3u, 4u, 4u, 4u, 3u, 3u, 4u };
-            uint32_t gamma10[96], g0s1_y[96];
-            for (unsigned int i = 0; i < 96; i++)
-                gamma10[i] = out->gamma[i];
-            int g0s1_ok = zvc_resample_gamma_g0s1(g0s1_y, gamma10);
-            volatile ZvcEcGammaRecord *rstd  = &zvc_ec_gamma_std[gamma_slot];
-            volatile ZvcEcGammaRecord *rg0s1 = &zvc_ec_gamma_g0s1[gamma_slot];
-            for (unsigned int i = 0; i < 96; i++) {
-                rstd->y[i]  = gamma10[i] << 6;
-                rg0s1->y[i] = (g0s1_ok ? g0s1_y[i] : gamma10[i]) << 6;
-            }
-            for (unsigned int i = 0; i < 9; i++) {
-                rstd->exps[i]  = exps_std[i];
-                rg0s1->exps[i] = exps_g0s1[i];
-            }
-            rstd->bit_depth = 12u;  rstd->gamma_id = 0u;
-            rstd->sub_flag = 1u;    rstd->tail_flag = 1u;
-            rg0s1->bit_depth = 12u; rg0s1->gamma_id = 0u;
-            rg0s1->sub_flag = 0u;   rg0s1->tail_flag = 1u;
-            data_barrier();
-            zvc_ec_gamma_guards[gamma_slot] = gamma_state;
-            gamma_state |= (gamma_slot << 1) | 1u;
-        }
-        if (out->sel)
-            gamma_state |= ZVC_STYLE_STD_ACTIVE;
-        data_barrier();
-        zvc_ec_gamma_state = gamma_state;
-    }
+    /* A7C follows the community fl4 gamma path: preview/photo descriptor hooks
+     * apply the composed curve directly.  ZV-E10 only uses the EC Gamma hook
+     * because it has no preview/photo hooks; keeping both on A7C risks applying
+     * the curve twice in the photo path.  Only keep the style-active bit for
+     * coord_entry style immunity.  gamma_slot / guard rotation stay unused. */
+    (void)gamma_slot;
+    data_barrier();
+    zvc_ec_gamma_state = out->sel ? ZVC_STYLE_STD_ACTIVE : 0u;
     data_barrier();
     generation = next;
 
@@ -1006,6 +976,7 @@ int init_module(void)
     flush_line((uint32_t)(uintptr_t)&syscall_table[NR_WRITE]);
     data_barrier();
 
-    printk("zvc_fl4: M1 patched 6/6 sites (incl. EC gamma), fd 0x7e57-0x7e5e, grid bank/perm ok\n");
+    printk("zvc_fl4: patched %u/%u sites, fd 0x7e57-0x7e5e, grid bank/perm ok\n",
+           (unsigned int)ZVC_SITE_COUNT, (unsigned int)ZVC_SITE_COUNT);
     return 0;
 }

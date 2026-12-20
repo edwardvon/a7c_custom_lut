@@ -281,8 +281,9 @@ def main():
                        "no trampoline cave: gamma hook on callee entry 0x63c43778",
                        "M5.5 double-buffer + seqlock; M5.6 fd 0x7e57-0x7e5e",
                        "M6 catalog: 18 x 2048B slot packets, CRC32 digest commit",
-                       "M1 EC Gamma: 7 sites incl. EC_GAMMA 0x63bf490a / EC_RETURN 0x63bf4d20 / "
-                       "COORD_ENTRY 0x63dfd1d8 style immunity"],
+                       "A7C active patches: 5 sites (COORD/GRID/PHOTO_GAMMA/PGAMMA/"
+                       "COORD_ENTRY style immunity); EC_GAMMA/EC_RETURN gated but not "
+                       "installed (ZV-E10-only path; A7C uses preview/photo gamma hooks)"],
         "elf": info,
     }
     (OUT / "fl4_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")

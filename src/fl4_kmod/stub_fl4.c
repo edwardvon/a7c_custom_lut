@@ -532,12 +532,18 @@ static const int16_t *a7c_pick_delta(uint32_t b3)
     return 0;
 }
 
+void zvc_grid_refresh(void);
+
 /* Matrix (mask&1) and coef (mask&2), using the A7C context graph:
  * b3 = *(B+0xc) holds the 9x3 matrix at +0x50 (row-major) and the chroma
  * coefs at +0x36; the transposed copy lives at *(*(B))+0xae and the mirror
  * copy at *(B+8)+0x6a. Gates are the same as the ZV-E10 blueprint. */
 void stub_coord_c(uint32_t C, uint32_t B)
 {
+    /* Cheap per-frame safety net: also covers bypass exit and adapter/publish
+     * races; no-op while the descriptors already match the published grid. */
+    zvc_grid_refresh();
+
     ZvcCoordSnapshot live;
     if (!B || zvc_should_bypass() || !zvc_read_coord(&live))
         return;
@@ -679,61 +685,11 @@ __attribute__((naked, noinline)) void stub_entry(void)
 /* Photo submit runs on the capture path; the consumer copies the curve before
  * returning, so one module-static staging buffer is enough. */
 static uint32_t photo_curve[96];
-static uint32_t photo_warp[96];
 
-/* Below base ISO the camera keeps the exposure pull inside the native tone
- * curve, and the still path consumes that curve directly (live view applies
- * its gain elsewhere, which is why only stills drift with ISO).  Replacing the
- * curve with the look drops the pull, so re-anchor the look on the camera's own
- * table: q = stock^-1(native(x)), out = look(q).  At the ISO-100 reference the
- * native table equals stock_gamma10 point by point (09 §6), so q == i and the
- * output is bit-identical to the un-warped curve. */
-static int warp_to_native(uint32_t out[96], const uint32_t look[96],
-                          const uint32_t native[96])
-{
-    int changed = 0;
-    uint32_t prev = 0;
-    unsigned int j = 0;
-
-    for (unsigned int i = 0; i < 96u; i++) {
-        uint32_t y = native[i] > 1023u ? 1023u : native[i];
-        uint32_t q; /* 1/16 sample position on the stock curve */
-
-        if (y <= stock_gamma10[0]) {
-            q = 0;
-        } else if (y >= stock_gamma10[95]) {
-            q = 95u << 4;
-        } else {
-            while (j + 1u < 96u && stock_gamma10[j + 1u] < y)
-                j++;
-            uint32_t y0 = stock_gamma10[j], y1 = stock_gamma10[j + 1u];
-            if (y <= y0) {
-                q = j << 4;
-            } else if (y >= y1) {
-                q = (j + 1u) << 4;
-            } else {
-                uint32_t dy = y1 - y0;
-                q = (j << 4) + udiv32((y - y0) * 16u + (dy >> 1), dy);
-            }
-        }
-        if (q != (i << 4))
-            changed = 1;
-
-        unsigned int i0 = q >> 4, f = q & 15u;
-        uint32_t lo = look[i0];
-        uint32_t hi = look[i0 < 95u ? i0 + 1u : i0];
-        uint32_t v = lo + (((hi - lo) * f + 8u) >> 4);
-
-        if (v < prev)
-            v = prev;
-        if (v > 1023u)
-            v = 1023u;
-        out[i] = v;
-        prev = v;
-    }
-    return changed;
-}
-
+/* Match the community A7C fl4 path: photo gamma returns the published curve
+ * resampled to the caller's segment axis.  Do not re-anchor/invert through the
+ * native table here: that mixed segment-index ordinates with FL_SEG-index
+ * inverse positions whenever segment != fl_seg, distorting JPEG tone/color. */
 const uint32_t *photo_gamma_curve(const uint32_t *native, const uint32_t *segment)
 {
     ZvcGammaSnapshot live;
@@ -743,15 +699,13 @@ const uint32_t *photo_gamma_curve(const uint32_t *native, const uint32_t *segmen
     if (known_segments(segment)) {
         for (unsigned int i = 0; i < 96; i++)
             photo_curve[i] = live.gamma[i];
-    } else {
-        if (!resample_gamma(photo_curve, live.gamma, segment)) {
-            /* Invalid axis metadata: keep the native curve, as the reference does. */
-            return native;
-        }
-    }
-    if (!warp_to_native(photo_warp, photo_curve, native))
         return photo_curve;
-    return photo_warp;
+    }
+    if (!resample_gamma(photo_curve, live.gamma, segment)) {
+        /* Invalid axis metadata: keep the native curve, as the reference does. */
+        return native;
+    }
+    return photo_curve;
 }
 
 /* Replay the stock prologue, then swap r6 (ordinates) for the composed curve
@@ -800,12 +754,18 @@ __attribute__((naked, noinline)) void photo_gamma_entry(void)
  * descriptor would keep pointing at the previous look's grid. Remember all of
  * them (bounded) and let publish() repoint the whole set; remembering only the
  * last one left the other six on the look's grid. */
-#define ZVC_GRID_DESTS 8
+/* There are 7 rebuild call sites, and the camera can instantiate more than one
+ * live context set (the coordinator alternates two contexts every frame); 8
+ * slots fills before all descriptors are seen, leaving the overflow descriptors
+ * stuck on whichever look grid they were built with.  Keep room for all live
+ * instances and log once if the bound is ever exceeded. */
+#define ZVC_GRID_DESTS 32
 static uint8_t *g_grid_dest[ZVC_GRID_DESTS];       /* descriptor written by adapter */
 static uint32_t g_grid_native_ptr[ZVC_GRID_DESTS]; /* native ptr from compact[0xac]  */
 static uint8_t g_grid_native_en[ZVC_GRID_DESTS];   /* native enable from compact[0xb0] */
 static uint32_t g_grid_written[ZVC_GRID_DESTS];    /* installed value at dest+0x14 */
 static unsigned int g_grid_dest_count;
+static int g_grid_full_logged;
 
 static int grid_slot(uint8_t *dest)
 {
@@ -846,6 +806,20 @@ void zvc_grid_sync(uint32_t sel, uint32_t grid_ptr, uint32_t mask)
     }
 }
 
+/* Coordinator entry runs every frame in each live context.  Re-run the cheap
+ * descriptor sync here so a publish that raced with the adapter, or a PP/PE
+ * bypass exiting without another control write, cannot leave a descriptor on
+ * the previous look's grid.  Stable state performs no stores and no prints. */
+void zvc_grid_refresh(void)
+{
+    ZvcGridSnapshot live;
+    if (!zvc_read_grid(&live))
+        return;
+    zvc_grid_sync(live.sel,
+                  live.sel ? (uint32_t)(uintptr_t)live.grid : 0u,
+                  live.mask);
+}
+
 /* Function-entry replacement: replay the stock prologue and body. When a look
  * with a grid is active, point the adapter at the module's packed 1620-byte
  * grid; otherwise keep the native descriptor so stock behaviour is untouched. */
@@ -854,9 +828,6 @@ void grid_adapter_entry(uint8_t *dest, const uint8_t *compact)
     if (!dest || !compact)
         return;
 
-    ZvcGridSnapshot live;
-    int ok = zvc_read_grid(&live);
-
     volatile uint8_t *d = dest;
     for (unsigned int i = 0; i < 18; i++)
         d[i] = compact[0x99 + i];
@@ -864,36 +835,52 @@ void grid_adapter_entry(uint8_t *dest, const uint8_t *compact)
     uint32_t native_ptr = (uint32_t)compact[0xac] | (uint32_t)compact[0xad] << 8 |
                           (uint32_t)compact[0xae] << 16 | (uint32_t)compact[0xaf] << 24;
     uint8_t native_en = compact[0xb0];
-    uint32_t pointer = native_ptr;
-    uint8_t enabled = native_en;
-    int bypass = zvc_should_bypass();
-    if (ok && !bypass && live.sel && (live.mask & 8u) && live.grid) {
-        pointer = (uint32_t)(uintptr_t)live.grid;
-        enabled = 1;
-    } else if (zvc_grid_was_selected && (!native_ptr || !native_en)) {
-        pointer = (uint32_t)(uintptr_t)ZERO_GRID_1620;
-        enabled = 1;
-    }
-    *(volatile uint32_t *)(dest + 0x14) = pointer;
-    dest[0x18] = enabled;
 
-    /* Remember this descriptor so publish() can repoint it on a selection
-     * change without waiting for another native rebuild. */
-    int slot = grid_slot(dest);
-    int fresh = 0;
-    if (slot < 0) {
-        if (g_grid_dest_count >= ZVC_GRID_DESTS)
-            return;
-        slot = (int)g_grid_dest_count++;
-        g_grid_dest[slot] = dest;
-        fresh = 1;
+    /* If publish() advances the snapshot while we are here, do not leave the
+     * old look's grid in the descriptor: re-read and write the newer snapshot. */
+    for (unsigned int attempt = 0; attempt < 2u; attempt++) {
+        ZvcGridSnapshot live;
+        int ok = zvc_read_grid(&live);
+        uint32_t pointer = native_ptr;
+        uint8_t enabled = native_en;
+        int bypass = zvc_should_bypass();
+        if (ok && !bypass && live.sel && (live.mask & 8u) && live.grid) {
+            pointer = (uint32_t)(uintptr_t)live.grid;
+            enabled = 1;
+        } else if (zvc_grid_was_selected && (!native_ptr || !native_en)) {
+            pointer = (uint32_t)(uintptr_t)ZERO_GRID_1620;
+            enabled = 1;
+        }
+        *(volatile uint32_t *)(dest + 0x14) = pointer;
+        dest[0x18] = enabled;
+
+        /* Remember this descriptor so publish()/coordinator can repoint it on a
+         * selection change without waiting for another native rebuild. */
+        int slot = grid_slot(dest);
+        int fresh = 0;
+        if (slot < 0) {
+            if (g_grid_dest_count >= ZVC_GRID_DESTS) {
+                if (!g_grid_full_logged) {
+                    g_grid_full_logged = 1;
+                    printk("zvc: grid cache full (%u), dest=%08x untracked\n",
+                           (unsigned int)ZVC_GRID_DESTS,
+                           *(uint32_t *)(uintptr_t)&dest);
+                }
+                return;
+            }
+            slot = (int)g_grid_dest_count++;
+            g_grid_dest[slot] = dest;
+            fresh = 1;
+        }
+        g_grid_native_ptr[slot] = native_ptr;
+        g_grid_native_en[slot] = native_en;
+        g_grid_written[slot] = pointer;
+        if (fresh)
+            printk("zvc: grid-new %d dest=%08x nat=%08x en=%u\n",
+                   slot, *(uint32_t *)(uintptr_t)&dest, native_ptr, native_en);
+        if (!ok || live.generation == generation)
+            break;
     }
-    g_grid_native_ptr[slot] = native_ptr;
-    g_grid_native_en[slot] = native_en;
-    g_grid_written[slot] = pointer;
-    if (fresh)
-        printk("zvc: grid-new %d dest=%08x nat=%08x en=%u\n",
-               slot, *(uint32_t *)(uintptr_t)&dest, native_ptr, native_en);
 }
 
 /* The composed 96 ordinates replace the native preview curve when the mask

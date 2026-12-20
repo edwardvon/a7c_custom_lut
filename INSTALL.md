@@ -185,7 +185,7 @@ LCD校准     [调整 / 取消]
 
 > `LUTSEL.7CM`（boot）与 `LUTMGR.7CM`（on_demand）为独立模块：`LUTSEL` 负责 `look.conf`、FL4/catalog 与 viewUnified2 五站点注入；`LUTMGR` 只负责包库/管理页并原子写 `look.conf`，不加载 FL4。详见 [47-LUT选择与LUT管理说明](docs/40-UI与菜单/47-LUT选择与LUT管理说明.md)。
 >
-> 首次打开菜单才会触发 `libzvc_preload.so` 的 deferred 映射与 `LUTSEL` 的 `a7c_mod_init`（注入五站点并加载 `B:/7CM/LUTSEL/zvc_fl4.ko`）；冷开机不进菜单时 `/proc/modules` 暂时没有 `zvc_fl4` 属预期。首次打开菜单后可用 shell 查看 `grep zvc_fl4 /proc/modules` 与 `dmesg | grep zvc_fl4`（应见 `M1 patched ... sites`）验收；`/tmp` 是持久 vfat，`page7.log` 的旧记录可能来自上一次开机，判断本次菜单操作以新记录或 `dmesg` 为准。
+> 首次打开菜单才会触发 `libzvc_preload.so` 的 deferred 映射与 `LUTSEL` 的 `a7c_mod_init`（注入五站点并加载 `B:/7CM/LUTSEL/zvc_fl4.ko`）；冷开机不进菜单时 `/proc/modules` 暂时没有 `zvc_fl4` 属预期。首次打开菜单后可用 shell 查看 `grep zvc_fl4 /proc/modules` 与 `dmesg | grep zvc_fl4`（应见 `zvc_fl4: patched 5/5 sites ...`）验收；`/tmp` 是持久 vfat，`page7.log` 的旧记录可能来自上一次开机，判断本次菜单操作以新记录或 `dmesg` 为准。
 
 ## 6. 多包管理、导入与临时试用
 
