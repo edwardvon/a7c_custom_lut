@@ -59,6 +59,7 @@ uint32_t lut_web_state(void); /* 0=停止 1=等待连接 2=传输中 */
 uint32_t lut_web_take_dirty(void); /* 成功上传/删除后置位，由 UI 取走刷新列表 */
 const char *lut_web_ip(void);
 const char *lut_web_token(void);
+void lut_web_refresh_token(void);
 
 /* 管理页。 */
 int32_t lut_manage_enter(ZvcUi *ui);

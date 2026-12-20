@@ -6,15 +6,15 @@
     },
     "lut_view.bin": {
       "bytes": 1900,
-      "sha256": "8f3f0b12ca67ec958553fd89f98f94bb7efaab580732dcda027859ae500113b8"
+      "sha256": "33eb8b3293f1b87b018e853f10f4bffe1869e1cf1462a6a8b3f7bc7f6fb8e4e0"
     },
     "zvc_boot.elf": {
       "bytes": 18132,
-      "sha256": "aae0dfed220b641501f53b9e0061f38c0553301ef8255dfe0dbc28eff38f7d67"
+      "sha256": "3f263c64e6a992283c7a2de9b9ba2793ef77369cd48ad1acbba09dc021cc08ee"
     },
     "libzvc_preload.so": {
-      "bytes": 77740,
-      "sha256": "af9e58cabb0a0032ee5530f56935772ed6fdd619de24b62c7e8a58a6455bcf04"
+      "bytes": 77796,
+      "sha256": "04851ca0a9c62c68a821c11a63f3942fae5990edace0db473df8fe6cd6baa684"
     }
   }
 }

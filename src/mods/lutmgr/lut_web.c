@@ -128,6 +128,8 @@ static const A7cUiSdVt *g_sd;
 static const A7cUiMemVt *g_mem;
 static u32 g_rng = 0x2545F491u;
 static u32 g_dirty;
+static char g_saved_token[10];
+static u32 g_saved_token_valid;
 
 /* ---------------- 基础工具 ---------------- */
 static void lw_zero(void *dst, u32 n)
@@ -358,6 +360,31 @@ static u32 lw_rng_next(void)
     x ^= x << 5;
     g_rng = x;
     return x;
+}
+
+/* 生成并保存 6 位口令；同一开机周期内跨服务启停复用，仅手动刷新时更换。 */
+static void lw_token_make(void)
+{
+    static const char alpha[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    u32 now = lw_now();
+    u32 seed = now * 2654435761u;
+    seed ^= (u32)(uintptr_t)&g_lw * 2246822519u;
+    if (g_time && g_time->wall_epoch_s)
+        seed ^= g_time->wall_epoch_s() * 3266489917u;
+    g_rng ^= seed;
+    char tmp[LW_TOKEN_LEN + 1u];
+    for (u32 attempt = 0u; attempt < 4u; attempt++) {
+        for (u32 i = 0u; i < LW_TOKEN_LEN; i++)
+            tmp[i] = alpha[lw_rng_next() & 31u];
+        tmp[LW_TOKEN_LEN] = 0;
+        if (!g_saved_token_valid || !lw_eq(tmp, g_saved_token))
+            break;
+        seed = seed * 1664525u + 1013904223u;
+        g_rng ^= seed;
+    }
+    for (u32 i = 0u; i <= LW_TOKEN_LEN; i++)
+        g_saved_token[i] = tmp[i];
+    g_saved_token_valid = 1u;
 }
 
 /* ---------------- HTTP 响应拼装 ---------------- */
@@ -1791,15 +1818,9 @@ int32_t lut_web_start(char *ip_out, uint32_t ip_cap, char *token_out,
     u32 now = lw_now();
     c->last_ms = now;
     c->last_ip_ms = now;
-    u32 seed = now * 2654435761u;
-    seed ^= (u32)(uintptr_t)c * 2246822519u;
-    if (g_time->wall_epoch_s)
-        seed ^= g_time->wall_epoch_s() * 3266489917u;
-    g_rng ^= seed;
-    static const char k_alpha[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    for (u32 i = 0; i < LW_TOKEN_LEN; i++)
-        c->token[i] = k_alpha[lw_rng_next() & 31u];
-    c->token[LW_TOKEN_LEN] = 0;
+    if (!g_saved_token_valid)
+        lw_token_make();
+    lw_copy(c->token, (u32)sizeof(c->token), g_saved_token);
     lw_refresh_ip(c);
     lw_copy(ip_out, ip_cap, c->ip);
     lw_copy(token_out, token_cap, c->token);
@@ -1899,4 +1920,14 @@ const char *lut_web_ip(void)
 const char *lut_web_token(void)
 {
     return g_lw.token;
+}
+
+void lut_web_refresh_token(void)
+{
+    lw_token_make();
+    if (g_lw.active) {
+        lw_copy(g_lw.token, (u32)sizeof(g_lw.token), g_saved_token);
+        g_lw.auth_fail = 0u;
+        g_lw.auth_block_until = 0u;
+    }
 }

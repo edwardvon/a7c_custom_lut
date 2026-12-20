@@ -853,6 +853,10 @@ int32_t lut_manage_action(ZvcUi *ui, ZvcUiKey key)
             return 0;
         }
         if (key == ZVC_UI_KEY_REFRESH) {
+            if (m->web_on) {
+                lut_web_refresh_token();
+                m->notice = 0u;
+            }
             mg_draw(0u);
             return 1;
         }

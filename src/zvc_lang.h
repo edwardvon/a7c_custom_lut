@@ -275,7 +275,7 @@ enum {
     X(WEB_WAIT, "等待连接", "等待連線", "Waiting") \
     X(WEB_BUSY, "传输中", "傳輸中", "Transferring") \
     X(WEB_NOIP, "先连接 Wi-Fi", "先連線 Wi-Fi", "Connect Wi-Fi first") \
-    X(WEB_HINT, "OK开关 左右换页", "OK開關 左右換頁", "OK toggle L/R page") \
+    X(WEB_HINT, "OK开关 左右换页 刷新换口令", "OK開關 左右換頁 重新整理換口令", "OK toggle L/R · refresh token") \
     X(WEB_START_FAIL, "服务启动失败", "服務啟動失敗", "Service start failed") \
     X(WEB_PORT_ERR, "端口7790被占用", "連接埠7790被佔用", "Port 7790 in use") \
     X(WEB_KEEP, "保持本页打开·退出即停", "保持本頁開啟·退出即停", "Keep page open; exit stops")
