@@ -86,4 +86,6 @@ int zvc_ui_label_init(const ZvcUiLayer *ly, void *p,
 int zvc_ui_label_init_i(const ZvcUiLayer *ly, void *p,
                         uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                         uint32_t ha, const char *text, const uint32_t *attr);
+/* 热更新已有 Label 的位置/尺寸（与 panel_rect_i 对称；不改对齐/字体/文本）。 */
+void zvc_ui_label_rect_i(void *p, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 void zvc_ui_label_text(void *p, const char *text);

@@ -70,6 +70,7 @@
 | `zvc_fsys_mounted(api)` | `1` = `B:`（SD）已挂载 |
 | `zvc_fsys_list(api, pattern, fi, out, max)` | 按通配枚举，解析 DTA 名字/大小/属性，返回条数 |
 | `zvc_fsys_list_dir(api, dir, glob, fi, out, max)` | 目录 + 通配的便捷枚举，`glob` 空视为 `*` |
+| `zvc_fsys_find_entry(api, dir, name, want_dir, fi)` | 在父目录中查找指定名称子项（遍历全部条目，不受输出容量限制，`1/0/负`） |
 | `zvc_fsys_read_file(api, path, buf, cap, &len)` | 读整个文件；缓冲不足返回 `EFULL` |
 | `zvc_fsys_copy_file(api, path, buf, cap, sink, ctx, &len)` | **流式**读，按 `cap` 分块交给 `sink`；不要求装下整个文件 |
 | `zvc_fsys_write_file(api, path, data, len)` | 覆盖写整个文件（建立/截断），分块 `Write` + `Flush` |

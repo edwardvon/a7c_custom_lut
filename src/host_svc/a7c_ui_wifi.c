@@ -242,7 +242,10 @@ static int j_get_bool(const char *s, const char *key, uint32_t *out)
 }
 
 /* ---------------- I/O 抽象 ---------------- */
-static char g_rd[20480];
+/* 快照/配置读缓冲（常驻 BSS 由 20 KB 收到 8 KB）：status/job/profiles 典型 <2 KB，
+ * scan 解析按 A7C_WIFI_MAX_SCAN=32 条上限循环，超长截断只会少列尾部热点，不越界。 */
+#define A7C_WIFI_RD_BYTES 8192u
+static char g_rd[A7C_WIFI_RD_BYTES];
 
 #if defined(__arm__)
 #define W_NR_read    3

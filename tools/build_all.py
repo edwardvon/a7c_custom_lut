@@ -105,7 +105,6 @@ def main():
 
     if not args.no_clean:
         clean()
-    verify_ui_modules()
     for _, script in BUILDS:
         run(script)
         if script.parent == ROOT / "src" / "lut_view_v2":
@@ -114,6 +113,7 @@ def main():
 
     if args.prebuilt:
         run(ROOT / "tools" / "make_prebuilt.py")
+    verify_ui_modules()
 
 
 if __name__ == "__main__":

@@ -3,6 +3,8 @@ tmp/
 baseline/
 reports/
 new_training/real_frames/
+build/wifi_ui_test/
+build/.zig*
 # v11 副本管线的数据/工具挂载点（junction，指向 new_training 内的原目录，不入库）
 new_training_v11/real_frames/
 new_training_v11/vendor/

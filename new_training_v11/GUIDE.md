@@ -1,15 +1,17 @@
 # 新 cube / DCP 接入训练指南
 
-拿到一个新的 `.cube` 或 `.dcp`，从零到产出一个可上机的 2156 字节 look 条目的完整流程。
+拿到一个新的 `.cube` 或 `.dcp`，从零到产出一个可上机的 look 条目的完整流程。
 管线原理见 [`ARCHITECTURE.md`](ARCHITECTURE.md)，历史分析见
-[`docs/30-色彩与训练/14`](../docs/30-色彩与训练/14-Edit旧路径-色彩管线分析与移植.md)。
+[`docs/30-色彩与训练/14`](../docs/30-色彩与训练/14-Edit旧路径-色彩管线分析与移植.md)；
+v17 换源训练与当前基线的完整记录见
+[`docs/30-色彩与训练/31`](../docs/30-色彩与训练/31-训练管线色彩科学审计-2026-12-15.md) §8.6。
 
 ## 0. 总览
 
 ```
 选 ARW（场景组） ─┐
                   ├─> B_fit/fit_target.py ─> targetfit_*.json（指标 + 配方）
-确认目标输入空间 ─┘                     └─> pack_*.zvelook.bin（2156B 单条目）
+确认目标输入空间 ─┘                     └─> pack_*.zvelook.bin（2204B v2 条目，v1 为 2156B）
                                              │
                           ΔE00 / qualify / replay 判定
                                              │
@@ -20,9 +22,10 @@
                                  上机写入（L4，需用户批准）
 ```
 
-机内条目固定 2156 字节，四个参数块：`matrix_q10`（9×int16）、`coef8`（8×int16，模型域，
-打包时做 R₊₁）、`gamma96`（96×uint32）、405 点三线性网格（405×uint32）。
-18 槽整包为 `ZVLOOK01` + 18 条 + 尾部 CRC32。
+机内条目默认 v2 为 2204 字节（v1 为 2156 字节）：`matrix_q10`（9×int16）、`coef8`（8×int16，模型域，
+打包时做 R₊₁）、`gamma96`（96×uint32）、405 点三线性网格（405×uint32），以及 v2 新增的 24×int16
+`coef24`（base / Δ1 / Δ2 三组色度）。
+18 槽整包为 `ZVLOOK01` + 18 条 + 尾部 CRC32（v2/18 槽 39696 B）。
 
 ## 1. 前置条件
 
@@ -33,11 +36,11 @@ numpy / scipy / rawpy / tifffile / Pillow）。另外需要：
    `matrix_q10 / gamma96` 基座。缺失时先生成（只需一次）：
 
    ```powershell
-   ..\.venv\Scripts\python.exe -B new_training\B_fit\fit_coef8_wb.py --style Standard --shared-grid --out tmp\new_training\wb
+   ..\.venv\Scripts\python.exe -B new_training_v11\B_fit\fit_coef8_wb.py --style Standard --shared-grid --out tmp\new_training\wb
    ```
 
-2. **Edit 4.1 arm64 slice**：仓库已内置 `new_training/vendor/edit-4.1/slice_arm64.bin`，
-   不需要手工配置。
+2. **Edit 4.1 arm64 slice**：本地工作区通过 `new_training_v11/vendor` junction 复用
+   `new_training/vendor/edit-4.1/slice_arm64.bin`（该二进制不随公开快照发布），不需要手工配置。
 
 3. **目标文件**放在工作区（`e:\coding\sony`）内，推荐 `tools\cubes\<来源>\` 或
    `tools\a7c2-dcp-profiles\<来源>\`，便于 `look_layout.py` 引用与复现。
@@ -85,18 +88,47 @@ DCP 参数：
 **跨包比较前必须确认域一致**，否则整套结果会整体偏亮或偏暗（`docs/30-色彩与训练/14` §6.11）。
 DCP / Edit 渲染路径不受该参数影响。
 
+### 2.4 布局选择与当前基线（v17 / `newsrc-v17`）
+
+槽位表在 `look_layout.py`；1–8 固定 Sony A7M5 Look（ProPhoto cube），9–18 随 `--layout` 切换：
+
+- `snap-v12`：v12–v14，富士 9–16 用 Snapseed sRGB cube（11/14 用 MTriton DCP），17/18 用 GR4 cube。
+- `src18-fuji`：v15/v16，富士 9–16 用 `tools/looks-src-18` 的 abpy display cube，9–16 逐槽白点锚点。
+- `newsrc-v17`：**v17 当前基线**，富士 8 槽换新筛选源；1–8、17/18 与 v14 同源。
+
+v17 逐槽目标与参数已落盘在 `new_training_v11/variants/v17.json`，完整复现直接用
+`B_fit/run_v17.py`（见 5.2）：
+
+| 槽 | 滤镜 | v17 目标源 | 参数 |
+|---|---|---|---|
+| 1–8 | Sony ST/PT/NT/FL/FL2/FL3/IN/SH | A7M5 Look cube（`--cube-input prophoto`） | 线性基座、white 0.250015、sat 1.0、ev 0 |
+| 9 | ClassicChrome | lichtzeichner A7C Adobe Standard classic_chrome DCP | `--dcp-base edit --dcp-tone color-only`、sat 0.70 |
+| 10 | ClassicNeg | Seim Effects Classic Neg cube 1.1 | `--cube-base edit`（display 输入）、white 0.250015、sat 1.0 |
+| 11 | NostalgicNeg | MTriton A7C NostalgicNeg DCP | edit + color-only、sat 0.78 |
+| 12 | Astia | lichtzeichner A7C astia DCP | edit + color-only、sat 0.65 |
+| 13 | Velvia | lichtzeichner A7C velvia DCP | edit + color-only、sat 0.65 |
+| 14 | ProNegHi | MTriton A7C ProNegHi DCP | edit + color-only、sat 0.78 |
+| 15 | ProNegStd | Stuart Sowerby X-Trans III pro_neg_std cube | `--cube-base edit`、white 0.250015、ev −0.25 |
+| 16 | Provia | lichtzeichner A7C provia DCP | edit + color-only、sat 0.65 |
+| 17–18 | GR Positive / Negative | GR4 sRGB cube | 线性基座、white 0.250015、sat 1.0 |
+
+COMMON（全部槽）：`--grid-limits 63 --base-rounds 1 --polish-rounds 1 --coef-prior identity
+--coef-shear 192 --coef-gain 40,200 --schema v2 --seed 0 --grid-model nonlinear --holdout auto
+--base-matrix new_training_v11/calibration/a7c_base_matrix.json`。发布用的混合基线取槽 1–8 的
+v14 条目 + 槽 9–18 的 v17 条目（逐条目拼接，见 `looks/README.md`）。
+
 ## 3. 单 look 训练（`B_fit/fit_target.py`）
 
 ```powershell
 # cube 目标
-..\.venv\Scripts\python.exe -B new_training\B_fit\fit_target.py `
+..\.venv\Scripts\python.exe -B new_training_v11\B_fit\fit_target.py `
   --arw tmp\shots\DSC09375.ARW tmp\shots\DSC09317.ARW tmp\shots\DSC09287.ARW `
         baseline\iso100.arw baseline\iso200.arw baseline\iso6400.arw `
   --style Standard --cube tools\cubes\fuji-srgb\classic_chrome_sRGB.cube --cube-input display `
   --white-point 0.250015 --group fuji-cc --out tmp\new_training\fit_fuji_cc
 
 # DCP 目标
-..\.venv\Scripts\python.exe -B new_training\B_fit\fit_target.py `
+..\.venv\Scripts\python.exe -B new_training_v11\B_fit\fit_target.py `
   --arw <同上> --style Standard `
   --dcp tools\a7c2-dcp-profiles\Ricoh-GRIII\<xxx>.dcp --dcp-tone color-only `
   --group ricoh-gr-pos --out tmp\new_training\fit_gr_pos
@@ -149,7 +181,7 @@ DCP / Edit 渲染路径不受该参数影响。
   `CAMERA JPG | SOURCE | TARGET | RENDERED` 四列对照：
 
   ```powershell
-  ..\.venv\Scripts\python.exe -B new_training\B_fit\render_18_sheets.py `
+  ..\.venv\Scripts\python.exe -B new_training_v11\B_fit\render_18_sheets.py `
     --out tmp\retrain18_vX\out --vis tmp\retrain18_vX\compare `
     --frame tmp\shots\DSC09375.ARW --grid-model linear
   ```
@@ -182,16 +214,25 @@ DCP / Edit 渲染路径不受该参数影响。
 ### 5.2 批量训练与打包（`B_fit/fit_18.py`）
 
 ```powershell
-# 全 18 槽；不足 18 条会打印 "pack skipped"
-..\.venv\Scripts\python.exe -B new_training\B_fit\fit_18.py --out tmp\retrain18_vX\out `
+# 当前基线 v17（参数见 variants\v17.json；先 --dry-run 可只看每槽命令）
+python -B new_training_v11\B_fit\run_v17.py --dry-run
+python -B new_training_v11\B_fit\run_v17.py
+python -B new_training_v11\B_fit\run_v17.py --only 9 10   # 单槽补训
+python -B new_training_v11\B_fit\run_v17.py --pack-only   # 仅汇总打包
+
+# 旧版本预设（v4–v16，见 B_fit/run_18.py 的 VARIANTS）
+python -B new_training_v11\B_fit\run_18.py --variant v14 --schema v2
+
+# 手写 fit_18：全 18 槽；不足 18 条会打印 "pack skipped"
+..\.venv\Scripts\python.exe -B new_training_v11\B_fit\fit_18.py --out tmp\retrain18_vX\out `
   --synthetic 12000 --synthetic-weight 5.0 --polish-rounds 1 --polish-samples 6000 `
   --milp-samples 2048 --base-rounds 2 --white-point 0.250015 `
   --highlight-weight 1.0 --highlight-luma 0.8 `
   --bundle-name a7c_retrained18_vX.bin
 
 # 单槽 pilot，之后 --resume 补齐
-..\.venv\Scripts\python.exe -B new_training\B_fit\fit_18.py --slots 17,18 --out tmp\retrain18_vX\out
-..\.venv\Scripts\python.exe -B new_training\B_fit\fit_18.py --resume --out tmp\retrain18_vX\out `
+..\.venv\Scripts\python.exe -B new_training_v11\B_fit\fit_18.py --slots 17,18 --out tmp\retrain18_vX\out
+..\.venv\Scripts\python.exe -B new_training_v11\B_fit\fit_18.py --resume --out tmp\retrain18_vX\out `
   --bundle-name a7c_retrained18_vX.bin
 ```
 
@@ -205,7 +246,7 @@ DCP / Edit 渲染路径不受该参数影响。
 
 ```powershell
 # 对 v8 派生包：CRC + 1..16 槽矩阵缩放 2.055705、其余三段逐项一致；重训槽自动 SKIP
-..\.venv\Scripts\python.exe -B new_training\B_fit\ops\verify_new_v2.py
+..\.venv\Scripts\python.exe -B new_training_v11\B_fit\ops\verify_new_v2.py
 ```
 
 拼接产物另可跑 `B_fit/ops/gr_metrics.py`：同一 TARGET 下对比各版本条目的 ΔE、L*、矩阵首项。
@@ -269,12 +310,12 @@ DCP / Edit 渲染路径不受该参数影响。
 
 ```powershell
 # 参考 = 目标渲染（cube / DCP 在本机基座上的输出）
-..\.venv\Scripts\python.exe -B new_training\B_fit\ops\slot_report.py `
+..\.venv\Scripts\python.exe -B new_training_v11\B_fit\ops\slot_report.py `
   --bundle looks\a7c_retrained18_new_v2.bin looks\a7c_retrained18_v8_daylow.bin `
   --label new_v2 v8 --slots 1,9,12,13,16 --out tmp\slot_report
 
 # 参考 = 实拍 JPG：文件名按 <look_id>.JPG / <slot>.JPG / <name>.JPG 匹配
-..\.venv\Scripts\python.exe -B new_training\B_fit\ops\slot_report.py `
+..\.venv\Scripts\python.exe -B new_training_v11\B_fit\ops\slot_report.py `
   --bundle looks\a7c_retrained18_new_v2.bin --jpg-dir tmp\ref_jpg --out tmp\slot_report
 ```
 
@@ -290,5 +331,6 @@ DCP / Edit 渲染路径不受该参数影响。
 
 ## 7. 上机
 
-候选包放到相机 `/setting/zvc/a7c_looks.bin` 属于 **L4 flash 写入**：需先备份、给 sha256、
-写明回退路径并取得明确批准；本文档只描述训练与验收，不包含写入步骤。
+当前部署走 SD：`B:/7CM/LUTSEL/a7c_looks.bin`（默认单包）或 `B:/7CM/LUTS/*.bin` 经「LUT管理」导入，
+不再把包写进 `/setting/zvc/`。热导入/替换运行文件前仍需备份并核对 SHA-256/MD5；涉及 L4 flash 写入时
+必须写明回退路径并取得明确批准。本文档只描述训练与验收，不包含写入步骤。

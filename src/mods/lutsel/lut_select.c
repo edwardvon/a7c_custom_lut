@@ -445,6 +445,11 @@ static int commit_preview(u32 view)
         if (rc < 0 && apply_rc >= 0)
             apply_rc = rc;
     }
+    if (apply_rc < 0) {
+        /* FL4 APPLY / 锐度失败：不保存记忆、不确认，保留现场供重试或取消。 */
+        lvst->last_error = (u32)(-apply_rc);
+        return apply_rc;
+    }
     if (sel < NUM_SLOTS) {
         int cfg_rc = lutsel_cfg_save(sel);
         if (cfg_rc < 0) {
@@ -458,7 +463,7 @@ static int commit_preview(u32 view)
     }
     if (sel < NUM_SLOTS)
         lvst->saved_sel = sel;
-    lvst->last_error = (apply_rc < 0) ? (u32)(-apply_rc) : 0u;
+    lvst->last_error = 0u;
     lvst->confirmed = 1u;
     return 0;
 }

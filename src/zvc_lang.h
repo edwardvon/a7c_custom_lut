@@ -129,6 +129,20 @@ enum {
     ZVC_TXT_WIFI_ERR_LOCK,
     ZVC_TXT_WIFI_ERR_FAIL,
     ZVC_TXT_WIFI_CMD_FAIL,
+    /* lutmgr Wi-Fi 网页管理（2026-12-19）。 */
+    ZVC_TXT_WEB_TAB,
+    ZVC_TXT_WEB_TITLE,
+    ZVC_TXT_WEB_ON,
+    ZVC_TXT_WEB_OFF,
+    ZVC_TXT_WEB_URL,
+    ZVC_TXT_WEB_TOKEN,
+    ZVC_TXT_WEB_WAIT,
+    ZVC_TXT_WEB_BUSY,
+    ZVC_TXT_WEB_NOIP,
+    ZVC_TXT_WEB_HINT,
+    ZVC_TXT_WEB_START_FAIL,
+    ZVC_TXT_WEB_PORT_ERR,
+    ZVC_TXT_WEB_KEEP,
     ZVC_TXT_COUNT
 };
 
@@ -251,7 +265,20 @@ enum {
     X(WIFI_ERR_DRV, "Wi-Fi 驱动启动失败", "Wi-Fi 驅動啟動失敗", "Supplicant start failed") \
     X(WIFI_ERR_LOCK, "设备忙，请重试", "裝置忙碌，請重試", "Busy, retry") \
     X(WIFI_ERR_FAIL, "操作失败", "操作失敗", "Operation failed") \
-    X(WIFI_CMD_FAIL, "后台无响应", "後台無回應", "No daemon response")
+    X(WIFI_CMD_FAIL, "后台无响应", "後台無回應", "No daemon response") \
+    X(WEB_TAB, "网页", "網頁", "Web") \
+    X(WEB_TITLE, "Wi-Fi 网页管理", "Wi-Fi 網頁管理", "Wi-Fi Web") \
+    X(WEB_ON, "开", "開", "On") \
+    X(WEB_OFF, "关", "關", "Off") \
+    X(WEB_URL, "地址", "位址", "URL") \
+    X(WEB_TOKEN, "口令", "口令", "Token") \
+    X(WEB_WAIT, "等待连接", "等待連線", "Waiting") \
+    X(WEB_BUSY, "传输中", "傳輸中", "Transferring") \
+    X(WEB_NOIP, "先连接 Wi-Fi", "先連線 Wi-Fi", "Connect Wi-Fi first") \
+    X(WEB_HINT, "OK开关 左右换页", "OK開關 左右換頁", "OK toggle L/R page") \
+    X(WEB_START_FAIL, "服务启动失败", "服務啟動失敗", "Service start failed") \
+    X(WEB_PORT_ERR, "端口7790被占用", "連接埠7790被佔用", "Port 7790 in use") \
+    X(WEB_KEEP, "保持本页打开·退出即停", "保持本頁開啟·退出即停", "Keep page open; exit stops")
 
 const char *zvc_sd_lang_text(uint32_t id);
 int zvc_lang_mode(void);

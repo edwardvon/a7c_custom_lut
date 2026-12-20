@@ -115,6 +115,12 @@ int zvc_fsys_list(const ZvcFsysApi *api, const char *pattern, void *find_info,
 int zvc_fsys_list_dir(const ZvcFsysApi *api, const char *dir, const char *glob,
                       void *find_info, ZvcFsysListEntry *out, int max);
 
+/* 在父目录 dir 中按名称查找子项（want_dir!=0 仅匹配目录），遍历全部条目，
+ * 不受调用方输出容量限制；返回 1=找到、0=未找到、负=参数错误。
+ * find_info 由调用方提供 >= 0x828 B。 */
+int zvc_fsys_find_entry(const ZvcFsysApi *api, const char *dir, const char *name,
+                        int want_dir, void *find_info);
+
 /* 覆盖写整个文件（建立/截断）。返回 ZVC_FSYS_OK/EIO/EARG；api->flush 可空。 */
 int zvc_fsys_write_file(const ZvcFsysApi *api, const char *path,
                         const void *data, uint32_t len);

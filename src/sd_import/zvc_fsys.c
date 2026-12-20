@@ -27,6 +27,22 @@ static int s_eq(const char *a, const char *b)
     return *a == *b;
 }
 
+static int s_eq_ci(const char *a, const char *b)
+{
+    for (;;) {
+        unsigned char ca = (unsigned char)*a++;
+        unsigned char cb = (unsigned char)*b++;
+        if (ca >= 'a' && ca <= 'z')
+            ca = (unsigned char)(ca - 'a' + 'A');
+        if (cb >= 'a' && cb <= 'z')
+            cb = (unsigned char)(cb - 'a' + 'A');
+        if (ca != cb)
+            return 0;
+        if (!ca)
+            return 1;
+    }
+}
+
 static void b_zero(void *p, uint32_t n)
 {
     uint8_t *b = (uint8_t *)p;
@@ -344,6 +360,63 @@ int zvc_fsys_list_dir(const ZvcFsysApi *api, const char *dir, const char *glob,
         return ZVC_FSYS_EARG;
     }
     return zvc_fsys_list(api, pattern, find_info, out, max);
+}
+
+int zvc_fsys_find_entry(const ZvcFsysApi *api, const char *dir, const char *name,
+                        int want_dir, void *find_info)
+{
+    char pattern[ZVC_FSYS_PATH_MAX];
+    int p;
+    int guard = 0;
+
+    if (!api || !api->find_first || !api->find_next || !dir || !dir[0] ||
+        !name || !name[0] || !find_info) {
+        return ZVC_FSYS_EARG;
+    }
+    p = c_len(dir);
+    if (p <= 0 || p >= (int)sizeof(pattern)) {
+        return ZVC_FSYS_EARG;
+    }
+    b_copy(pattern, dir, (uint32_t)p);
+    if (pattern[p - 1] != '/') {
+        p = s_append(pattern, p, (int)sizeof(pattern), "/");
+    }
+    if (p >= 0) {
+        p = s_append(pattern, p, (int)sizeof(pattern), "*");
+    }
+    if (p < 0) {
+        return ZVC_FSYS_EARG;
+    }
+    b_zero(find_info, ZVC_FSYS_FIND_INFO_BYTES);
+    if (api->find_first(pattern, ZVC_FSYS_ATTR_ANY, find_info) != 0) {
+        return 0;
+    }
+    for (;;) {
+        const uint8_t *dta = (const uint8_t *)find_info;
+        uint32_t attr = dta[ZVC_FSYS_DTA_ATTR];
+        if (!want_dir || (attr & ZVC_FSYS_ATTR_DIR)) {
+            char nm[ZVC_FSYS_LNAME_MAX];
+            char sn[ZVC_FSYS_NAME_MAX];
+            int i = 0;
+            dta_name(nm, (int)sizeof(nm), dta);
+            while (i < ZVC_FSYS_NAME_MAX - 1 && i < 13 &&
+                   dta[ZVC_FSYS_DTA_S83 + i]) {
+                sn[i] = (char)dta[ZVC_FSYS_DTA_S83 + i];
+                i++;
+            }
+            sn[i] = '\0';
+            if (s_eq_ci(nm, name) || s_eq_ci(sn, name)) {
+                return 1;
+            }
+        }
+        if (++guard >= ZVC_FSYS_LIST_LIMIT) {
+            break;
+        }
+        if (api->find_next(find_info) != 0) {
+            break;
+        }
+    }
+    return 0;
 }
 
 int zvc_fsys_write_file(const ZvcFsysApi *api, const char *path,

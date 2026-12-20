@@ -53,11 +53,10 @@ static void w_copy(char *dst, uint32_t cap, const char *src, uint32_t n)
 }
 
 /* ---------------- 服务解析 ---------------- */
-static const void *svc_vt(uint32_t id)
+static const void *svc_vt_ok(const A7cUiService *s, uint32_t minv)
 {
-    const A7cUiService *s = a7c_ui_service_get(id, 1u);
     /* 先判 NULL，再按 version/size 校验后才访问 vt（Phase 4 门禁静态核对）。 */
-    if (!s || s->version < 1u || s->reserved != 0u)
+    if (!s || s->version < minv || s->reserved != 0u)
         return 0;
     if (s->size < (uint32_t)sizeof(A7cUiService))
         return 0;
@@ -68,10 +67,32 @@ static const void *svc_vt(uint32_t id)
 
 int wifi_backend_open(WifiBackend *be)
 {
+    const A7cUiService *sfs;
+    const A7cUiService *sfs2;
+    const A7cUiService *sipc;
+    const A7cUiService *smem;
+    const A7cUiService *sproc;
+    const A7cUiService *spm;
     if (!be)
         return 0;
-    be->fs = (const A7cUiFsVt *)svc_vt(A7C_UI_SVC_FS);
-    be->ipc = (const A7cUiIpcVt *)svc_vt(A7C_UI_SVC_IPC);
+    sfs = a7c_ui_service_get(A7C_UI_SVC_FS, 1u);
+    if (sfs)
+        be->fs = (const A7cUiFsVt *)svc_vt_ok(sfs, 1u);
+    sfs2 = a7c_ui_service_get(A7C_UI_SVC_FS, 2u);
+    if (sfs2)
+        be->fs2 = (const A7cUiFsV2Vt *)svc_vt_ok(sfs2, 2u);
+    sipc = a7c_ui_service_get(A7C_UI_SVC_IPC, 1u);
+    if (sipc)
+        be->ipc = (const A7cUiIpcVt *)svc_vt_ok(sipc, 1u);
+    smem = a7c_ui_service_get(A7C_UI_SVC_MEM, 1u);
+    if (smem)
+        be->mem = (const A7cUiMemVt *)svc_vt_ok(smem, 1u);
+    sproc = a7c_ui_service_get(A7C_UI_SVC_PROC, 1u);
+    if (sproc)
+        be->proc = (const A7cUiProcVt *)svc_vt_ok(sproc, 1u);
+    spm = a7c_ui_service_get(A7C_UI_SVC_PM, 1u);
+    if (spm)
+        be->pm = (const A7cUiPmVt *)svc_vt_ok(spm, 1u);
     return (be->fs && be->ipc) ? 1 : 0;
 }
 
@@ -267,6 +288,7 @@ int32_t wifi_backend_status(const WifiBackend *be, char *rd, uint32_t rcap,
     int32_t v;
     uint32_t bv = 0u;
     uint32_t running = 0u;
+    int32_t dpid = 0;
     const char *daemon = j_find_r(rd, end, "daemon");
     const char *wifi = j_find_r(rd, end, "wifi");
     if (j_int_r(rd, end, "schema", &v))
@@ -275,6 +297,11 @@ int32_t wifi_backend_status(const WifiBackend *be, char *rd, uint32_t rcap,
         out->seq = (uint32_t)v;
     if (daemon) {
         j_bool_r(daemon, end, "running", &running);
+        if (running && j_int_r(daemon, end, "pid", &dpid) && dpid > 0 &&
+            be->proc && be->proc->alive) {
+            if (be->proc->alive(dpid) != 1)
+                running = 0u; /* 快照残留：daemon 已不在 */
+        }
         if (running)
             out->flags |= A7C_WIFI_FLAG_ONLINE;
     }
@@ -560,6 +587,7 @@ int32_t wifi_backend_config(const WifiBackend *be, char *rd, uint32_t rcap,
     out->shell = 1u;
     out->save_psk = 1u;
     out->auto_reconnect = 0u;
+    out->allow_sleep = 1u;
     if (!be || !be->fs)
         return 0;
     if (read_all(be->fs, "/tmp/wifi_shell/wifi_shell.conf", rd, rcap, &n)) {
@@ -589,6 +617,8 @@ int32_t wifi_backend_config(const WifiBackend *be, char *rd, uint32_t rcap,
                 out->save_psk = (*vs == '1') ? 1u : 0u;
             if (token_between(p, e, "auto_reconnect", &vs, &ve) && ve > vs)
                 out->auto_reconnect = (*vs == '1') ? 1u : 0u;
+            if (token_between(p, e, "allow_sleep", &vs, &ve) && ve > vs)
+                out->allow_sleep = (*vs == '1') ? 1u : 0u;
             p = (e < end && *e) ? e + 1u : e;
         }
     }

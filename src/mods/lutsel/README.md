@@ -1,6 +1,8 @@
 # lutsel 模块文档（`LUTSEL.7CM`）
 
-> 状态：2026-12-18 已按 Host ABI v7 落地并通过 L4 冷启动实机验收。上级说明见
+> 状态：2026-12-18 已按 Host ABI v7 落地并通过 L4 冷启动实机验收；2026-12-19 切包 HOT catalog
+> 热更新/状态原子性修复（主机回归通过，见
+> [49-LUT选择与LUT管理功能审查与修复](../../../docs/40-UI与菜单/49-LUT选择与LUT管理功能审查与修复.md)）。上级说明见
 > [47-LUT选择与LUT管理说明](../../../docs/40-UI与菜单/47-LUT选择与LUT管理说明.md) 与
 > [46-LUT架构划分与基座边界方案](../../../docs/40-UI与菜单/46-LUT架构划分与基座边界方案.md)。
 
@@ -13,7 +15,7 @@
 | 加载策略 | **boot**（`A7C_UI_MOD_POLICY=1`，容器 `flags=1`；导出 `a7c_mod_init`） |
 | page7 入口 | 「LUT选择」`VIEW`，`route=1`，order=10（VIEW-only，不进入 hub） |
 | Host ABI | 7（`required_abi=7`）；服务依赖 FS v2 / SD v1 / KMOD v1 / MEM v1 |
-| 资源 | `ram_budget=4096`，span 36864，重定位 28；当前容器 30732 B，md5 `f8e203ca96167c1f9031d7b80162f7c2` |
+| 资源 | `ram_budget=4096`，span 40960，重定位 28；当前容器 32172 B，md5 `b03e7e2a4580a3c5e627ff22e0e8734b` |
 | 私有状态 | `lutsel_state.h`：LUT 选择状态 1444 B（不再位于基座/VIEW 壳） |
 
 ## 文件职责

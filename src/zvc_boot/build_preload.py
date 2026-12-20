@@ -42,6 +42,7 @@ SRC_UI_WIFI = ROOT / "host_svc" / "a7c_ui_wifi.c"
 SRC_UI_SVC = ROOT / "host_svc" / "a7c_ui_svc.c"
 SRC_FSYS = ROOT / "sd_import" / "zvc_fsys.c"
 SRC_UI_EVT_HOOK = HERE / "ui_evt_hook.S"
+SRC_PM_HOOK = HERE / "wlan_pm_hook.S"
 
 PF_X = 1
 PF_W = 2
@@ -117,7 +118,7 @@ def build_commands():
                 str(SRC_UI_SERVICES), str(SRC_NATIVE_HOOKS), str(SRC_CMD_PAGE),
                 str(SRC_UI_WIFI),
                 str(SRC_UI_SVC), str(SRC_LUT_VIEW),
-                str(SRC_FSYS), str(SRC_UI_EVT_HOOK), "-o", str(SO),
+                str(SRC_FSYS), str(SRC_UI_EVT_HOOK), str(SRC_PM_HOOK), "-o", str(SO),
             ]]
 
     zig = zig_path()
@@ -140,6 +141,7 @@ def build_commands():
     wifi_obj = OUT / "a7c_ui_wifi.o"
     svc_gen_obj = OUT / "a7c_ui_svc.o"
     huikh_obj = OUT / "ui_evt_hook.o"
+    pmhook_obj = OUT / "wlan_pm_hook.o"
     arm_flags = [
         str(zig), "cc", "-target", "arm-linux-gnueabi", "-mcpu=cortex_a9", "-marm",
         "-fPIC", "-fvisibility=hidden", "-Os", "-ffreestanding", "-fno-builtin",
@@ -172,6 +174,7 @@ def build_commands():
         thumb_flags + inc + cfg_flags + [str(SRC_LUT_VIEW), "-o", str(lv_obj)],
         arm_flags + inc + [str(SRC_FSYS), "-o", str(fsys_obj)],
         thumb_flags + [str(SRC_UI_EVT_HOOK), "-o", str(huikh_obj)],
+        thumb_flags + [str(SRC_PM_HOOK), "-o", str(pmhook_obj)],
         [
             str(zig), "ld.lld", "-m", "armelf_linux_eabi", "-shared", "--no-rosegment",
             "--init=zvc_preload_init", "--soname=libzvc_preload.so", "--build-id=none",
@@ -180,7 +183,7 @@ def build_commands():
             str(parse_obj), str(loader_obj), str(arena_obj), str(svc_obj),
             str(nhook_obj), str(cmd_obj),
             str(wifi_obj), str(svc_gen_obj), str(lv_obj),
-            str(fsys_obj), str(huikh_obj),
+            str(fsys_obj), str(huikh_obj), str(pmhook_obj),
         ],
     ]
 

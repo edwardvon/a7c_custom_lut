@@ -15,7 +15,7 @@
 #define A7C_LCD_CAL_PANELS 10u
 #define A7C_LCD_CAL_LABELS 16u
 #define A7C_LCD_CAL_ROUTE  0u
-#define A7C_LCD_CAL_ORDER  20
+#define A7C_LCD_CAL_ORDER  30
 
 /* 宿主耦合接口保留在 lcd_hud.c，仅本模块使用（见 lcd_hud.h 注释）。 */
 extern void lcd_hud_set_host(int on);

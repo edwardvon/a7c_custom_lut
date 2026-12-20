@@ -27,19 +27,21 @@ UI_MODULES = "src/mods"
 # C-2 后核心不再有模块过渡适配壳；保留空集合以便后续需要时显式登记。
 CORE_ADAPTERS = set()
 CORE_PUBLIC_HEADERS = {"zvc_ui.h", "zvc_ui_widget.h", "zvc_ui_theme.h", "a7c_ui_mod.h"}
-# 模块当前依赖的共享平台/引擎头（阶段 C 打包进模块目录后应移出白名单）。
+# 模块当前依赖的共享头（阶段 C 打包进模块目录后应移出白名单）。
 SHARED_MODULE_HEADERS = {
     "src/zvc_lang.h",
+    # 遗留 6 B ZvcLookAdjust 中性 ABI 头（a7c_ui_mod.h 旧 v2-v4 A7cLutSlot 布局用）
+    "src/zvc_look_adjust.h",
     # LUT 持久化 ABI 头（LUTSEL 读写 a7c.cfg）
     "src/zvc_cfg.h",
-    # a7c_ui_mod.h 自身引入的 FL4 控制 ABI 头
+    # LUT 模块使用的 FL4 控制 ABI 头（dyn_look.h；不再由 a7c_ui_mod.h 引入）
     "src/fl4_kmod/dyn_look.h",
 }
 ALLOWED_ANGLE_HEADERS = {"stdint.h", "stddef.h", "stdbool.h", "stdarg.h", "limits.h"}
 
 MAX_MODULES = 16
 MAX_PANELS = 48
-MAX_LABELS = 65
+MAX_LABELS = 96
 STRUCT_SIZE = 44
 ID_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 FORBIDDEN_MODULE_TOKENS = (
@@ -642,6 +644,11 @@ def collect_sources(root: Path):
         if not base.exists():
             continue
         for p in sorted(base.rglob("*")):
+            rel = p.relative_to(root).as_posix()
+            # 模块自带的独立后端源码（如 wifi_shell/backend/）不编入 .7CM，
+            # 由 embed.py 单独构建压缩，不适用模块侧静态检查。
+            if "/backend/" in rel:
+                continue
             if p.suffix in (".c", ".h") and p.is_file():
                 files.append(p)
     for p in files:
@@ -650,8 +657,77 @@ def collect_sources(root: Path):
     return sources
 
 
+# 常驻基座预算门禁（prebuilt/libzvc_preload.so，LD_PRELOAD 进 im.elf 等进程）。
+# 2026-12-20 优化后实测：file ≈77 KB、text ≈42 KB、bss ≈28 KB；留少量余量。
+PRELOAD_FILE_LIMIT = 80 * 1024
+PRELOAD_TEXT_LIMIT = 46 * 1024
+PRELOAD_BSS_LIMIT = 32 * 1024
+
+
+def _elf_alloc_stats(path: Path):
+    """极简 ELF 节表解析，汇总可分配段大小（text/bss/alloc）。"""
+    import struct
+    data = path.read_bytes()
+    if len(data) < 52 or data[:4] != b"\x7fELF":
+        return None
+    is64 = data[4] == 2
+    if is64:
+        shoff = struct.unpack_from("<Q", data, 0x28)[0]
+        shentsize, shnum, _shstrndx = struct.unpack_from("<HHH", data, 0x3A)
+        if shnum == 0:
+            return None
+        fmt = "<IIQQQQIIQQ"
+    else:
+        shoff = struct.unpack_from("<I", data, 0x20)[0]
+        shentsize, shnum, _shstrndx = struct.unpack_from("<HHH", data, 0x2E)
+        if shnum == 0:
+            return None
+        fmt = "<IIIIIIIIII"
+    if shoff + shentsize * shnum > len(data):
+        return None
+    stats = {"file": len(data), "text": 0, "bss": 0, "alloc": 0}
+    for i in range(shnum):
+        off = shoff + i * shentsize
+        (_name, typ, flags, _addr, _offset, size,
+         _link, _info, _align, _entsize) = struct.unpack_from(fmt, data, off)
+        if not (flags & 0x2):  # SHF_ALLOC
+            continue
+        stats["alloc"] += size
+        if typ == 8:  # SHT_NOBITS
+            stats["bss"] += size
+        elif flags & 0x4:  # SHF_EXECINSTR
+            stats["text"] += size
+    return stats
+
+
+def check_preload_budget(root: Path):
+    so = Path(root) / "prebuilt" / "libzvc_preload.so"
+    if not so.exists():
+        return [], None
+    stats = _elf_alloc_stats(so)
+    if not stats:
+        return ["prebuilt/libzvc_preload.so: unreadable ELF"], None
+    errors = []
+    if stats["file"] > PRELOAD_FILE_LIMIT:
+        errors.append(
+            f"prebuilt/libzvc_preload.so: file {stats['file']} B > "
+            f"budget {PRELOAD_FILE_LIMIT} B")
+    if stats["text"] > PRELOAD_TEXT_LIMIT:
+        errors.append(
+            f"prebuilt/libzvc_preload.so: .text {stats['text']} B > "
+            f"budget {PRELOAD_TEXT_LIMIT} B")
+    if stats["bss"] > PRELOAD_BSS_LIMIT:
+        errors.append(
+            f"prebuilt/libzvc_preload.so: .bss {stats['bss']} B > "
+            f"budget {PRELOAD_BSS_LIMIT} B")
+    return errors, stats
+
+
 def check(root: Path):
-    return analyze(collect_sources(Path(root)))
+    errors = analyze(collect_sources(Path(root)))
+    budget_errors, _stats = check_preload_budget(Path(root))
+    errors.extend(budget_errors)
+    return errors
 
 
 def main():
@@ -665,6 +741,12 @@ def main():
     mods = [m.group(1) for rel, text in sorted(sources.items())
             for m in re.finditer(r"\bA7C_UI_MODULE_REGISTER\s*\(\s*(zvc_mod_\w+)\s*\)",
                                  strip_comments(text))]
+    _be, stats = check_preload_budget(ROOT)
+    if stats:
+        print(f"check_ui_modules: preload file={stats['file']} B "
+              f"text={stats['text']} B bss={stats['bss']} B "
+              f"(budget {PRELOAD_FILE_LIMIT}/{PRELOAD_TEXT_LIMIT}/"
+              f"{PRELOAD_BSS_LIMIT} B)")
     print(f"check_ui_modules: OK ({len(mods)} modules: {', '.join(mods)})")
     return 0
 

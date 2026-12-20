@@ -9,7 +9,7 @@
 
 /* 模块视图 ABI 与通用服务依赖声明（docs/40-UI与菜单/41 §11.7 Phase 4 门禁核对）。 */
 #define A7C_UI_MOD_REQUIRED_ABI 7u
-#define A7C_UI_MOD_SERVICES {{A7C_UI_SVC_FS, 1u}, {A7C_UI_SVC_IPC, 1u}}
+#define A7C_UI_MOD_SERVICES {{A7C_UI_SVC_FS, 2u}, {A7C_UI_SVC_IPC, 1u}, {A7C_UI_SVC_MEM, 1u}, {A7C_UI_SVC_PROC, 1u}, {A7C_UI_SVC_WIDGET, 1u}, {A7C_UI_SVC_PM, 1u}}
 
 #define A7C_WIFI_SSID_MAX     33u
 #define A7C_WIFI_MAX_SCAN     32u
@@ -86,12 +86,17 @@ typedef struct A7cWifiConf {
     uint32_t shell;
     uint32_t save_psk;
     uint32_t auto_reconnect;
+    uint32_t allow_sleep; /* 1=连接后允许休眠（默认 1）；0=连接期间禁止自动关机 */
     uint32_t has_active;
 } A7cWifiConf;
 
 typedef struct WifiBackend {
     const A7cUiFsVt *fs;
+    const A7cUiFsV2Vt *fs2; /* FS v2（缺失=NULL，仅内嵌落盘需要） */
     const A7cUiIpcVt *ipc;
+    const A7cUiMemVt *mem;  /* MEM v1（缺失=NULL，仅内嵌落盘需要） */
+    const A7cUiProcVt *proc;/* PROC v1（缺失=NULL，仅内嵌拉起需要） */
+    const A7cUiPmVt *pm;    /* PM v1（缺失=NULL，自动关机抑制降级为不处理） */
 } WifiBackend;
 
 /* 解析服务注册表（缺失/低版本对应字段为 NULL）；返回 fs && ipc。 */

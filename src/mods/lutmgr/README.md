@@ -1,6 +1,8 @@
 # lutmgr 模块文档（`LUTMGR.7CM`）
 
-> 状态：2026-12-18 已按 Host ABI v7 落地并通过 L4 冷启动实机验收（包列表/待导入/删除三页签与切换生效）。
+> 状态：2026-12-18 已按 Host ABI v7 落地并通过 L4 冷启动实机验收（包列表/待导入/删除三页签与切换生效）；
+> 2026-12-19 SD 大小写/长包名活动识别/导入优先级与回滚修复（主机回归通过，见
+> [49-LUT选择与LUT管理功能审查与修复](../../../docs/40-UI与菜单/49-LUT选择与LUT管理功能审查与修复.md)）。
 > 上级说明见 [47-LUT选择与LUT管理说明](../../../docs/40-UI与菜单/47-LUT选择与LUT管理说明.md)。
 
 ## 基本信息
@@ -12,7 +14,7 @@
 | 加载策略 | **on_demand**（`flags=0`，无常驻 `a7c_mod_init`）；首次打开菜单 `ensure_loaded()` 时装载 |
 | page7 入口 | 「LUT管理」`PAGE`，`route=0`，order=20（同时进入 hub 的 PAGE 模块列表） |
 | Host ABI | 7（`required_abi=7`）；服务依赖 FS v2 / SD v1 / MEM v1 |
-| 资源 | `ram_budget=12288`，span 49152，重定位 9；当前容器 25964 B，md5 `fe2c0d6866f1f7d6c115a61bbb473332` |
+| 资源 | `ram_budget=12288`，span 57344，重定位 11；当前容器 27964 B，md5 `5c6dbca7c8fa6cc0c7783787f1efe527` |
 | 控件预算 | 16 Panel + 21 Label（四代新菜单风格） |
 
 ## 文件职责

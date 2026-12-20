@@ -66,8 +66,8 @@ typedef struct {
     A7cPage7Entry entries[A7C_PAGE7_MAX_ENTRIES];
 } A7cP7Slot;
 
+/* 固定槽位：模块卸载仅清空 owner，不移位其它槽位，保证其余模块 token 稳定。 */
 static A7cP7Slot g_p7_slots[A7C_UI_MAX_MODULES];
-static uint32_t g_p7_slot_n;
 static ZvcPage7Item g_p7_items[A7C_P7_MAX_ITEMS];
 
 static uint32_t p7_token_of(uint32_t slot, uint32_t idx)
@@ -91,10 +91,10 @@ static const A7cUiModule *p7_token_lookup(uint32_t token, A7cPage7Entry *out)
     uint32_t off = token - A7C_P7_TOKEN_BASE;
     uint32_t si = off / A7C_PAGE7_MAX_ENTRIES;
     uint32_t ei = off % A7C_PAGE7_MAX_ENTRIES;
-    if (si >= g_p7_slot_n)
+    if (si >= A7C_UI_MAX_MODULES)
         return 0;
     const A7cP7Slot *slot = &g_p7_slots[si];
-    if (ei >= slot->count)
+    if (!slot->owner || ei >= slot->count)
         return 0;
     if (out)
         p7_copy_entry(out, &slot->entries[ei]);
@@ -107,9 +107,9 @@ int a7c_ui_module_hub_visible(const A7cUiModule *m)
         return 0;
     int has_p7 = 0;
     int has_page = 0;
-    for (uint32_t i = 0; i < g_p7_slot_n; i++) {
+    for (uint32_t i = 0; i < A7C_UI_MAX_MODULES; i++) {
         const A7cP7Slot *s = &g_p7_slots[i];
-        if (s->owner != m)
+        if (!s->owner || s->owner != m)
             continue;
         for (uint32_t k = 0; k < s->count; k++) {
             has_p7 = 1;
@@ -131,9 +131,15 @@ void a7c_ui_page7_register(const A7cUiModule *m, const A7cPage7Def *def)
     a7c_ui_page7_remove(m);
     if (def->count == 0u || def->count > A7C_PAGE7_MAX_ENTRIES)
         return;
-    if (g_p7_slot_n >= A7C_UI_MAX_MODULES)
+    A7cP7Slot *slot = 0;
+    for (uint32_t i = 0; i < A7C_UI_MAX_MODULES; i++) {
+        if (!g_p7_slots[i].owner) {
+            slot = &g_p7_slots[i];
+            break;
+        }
+    }
+    if (!slot)
         return;
-    A7cP7Slot *slot = &g_p7_slots[g_p7_slot_n];
     slot->owner = m;
     slot->count = 0u;
     for (uint32_t i = 0; i < def->count; i++) {
@@ -143,9 +149,7 @@ void a7c_ui_page7_register(const A7cUiModule *m, const A7cPage7Def *def)
         p7_copy_entry(&slot->entries[slot->count], e);
         slot->count++;
     }
-    if (slot->count)
-        g_p7_slot_n++;
-    else
+    if (!slot->count)
         slot->owner = 0;
 }
 
@@ -153,21 +157,12 @@ void a7c_ui_page7_remove(const A7cUiModule *m)
 {
     if (!m)
         return;
-    for (uint32_t i = 0; i < g_p7_slot_n; i++) {
-        if (g_p7_slots[i].owner != m)
-            continue;
-        for (uint32_t j = i + 1u; j < g_p7_slot_n; j++) {
-            A7cP7Slot *d = &g_p7_slots[j - 1u];
-            const A7cP7Slot *s = &g_p7_slots[j];
-            d->owner = s->owner;
-            d->count = s->count;
-            for (uint32_t k = 0; k < s->count && k < A7C_PAGE7_MAX_ENTRIES; k++)
-                p7_copy_entry(&d->entries[k], &s->entries[k]);
+    for (uint32_t i = 0; i < A7C_UI_MAX_MODULES; i++) {
+        if (g_p7_slots[i].owner == m) {
+            g_p7_slots[i].owner = 0;
+            g_p7_slots[i].count = 0u;
+            return;
         }
-        g_p7_slot_n--;
-        g_p7_slots[g_p7_slot_n].owner = 0;
-        g_p7_slots[g_p7_slot_n].count = 0u;
-        return;
     }
 }
 
@@ -200,8 +195,10 @@ const ZvcPage7Item *zvc_ui_page7_entries(uint32_t *count)
     (void)a7c_ui_modules_ensure_loaded();
     static A7cP7Sort tmp[A7C_UI_MAX_MODULES * A7C_PAGE7_MAX_ENTRIES];
     uint32_t n = 0;
-    for (uint32_t i = 0; i < g_p7_slot_n; i++) {
+    for (uint32_t i = 0; i < A7C_UI_MAX_MODULES; i++) {
         const A7cP7Slot *slot = &g_p7_slots[i];
+        if (!slot->owner || !slot->count)
+            continue;
         for (uint32_t k = 0; k < slot->count; k++) {
             if (n >= (uint32_t)(sizeof(tmp) / sizeof(tmp[0])))
                 break;
@@ -387,12 +384,107 @@ int32_t a7c_ui_pump_hook_install(void)
     return 0;
 }
 
-/* 由 ui_evt_hook.S 泵跳板调用（UI 线程）：分发 FRAME_PUMP 钩子节点。 */
+/* 触摸屏按帧归一化：TOUCH 服务原始状态 -> DOWN/MOVE/UP/CANCEL 事件。
+ * 仅当有模块注册 A7C_HOOK_TOUCH 时轮询；其余情况完全不触碰触摸硬件，
+ * 保证原厂触摸对焦/快门/回放手势不受影响（docs/40-UI与菜单/51）。 */
+static struct {
+    uint8_t active;
+    int16_t sx, sy;
+    int16_t lx, ly;
+} g_touch;
+
+static int32_t touch_abs_diff(int16_t a, int16_t b)
+{
+    int32_t d = (int32_t)a - (int32_t)b;
+    return d < 0 ? -d : d;
+}
+
+static void touch_emit(uint32_t phase, int16_t x, int16_t y,
+                       int16_t sx, int16_t sy)
+{
+    ZvcUiTouchEvent ev;
+    ev.phase = phase;
+    ev.x = x;
+    ev.y = y;
+    ev.sx = sx;
+    ev.sy = sy;
+    ev.flags = (touch_abs_diff(x, sx) > A7C_UI_TOUCH_TAP_SLOP ||
+                touch_abs_diff(y, sy) > A7C_UI_TOUCH_TAP_SLOP)
+                   ? ZVC_UI_TOUCH_FLAG_MOVED : 0u;
+    (void)a7c_ui_hooks_touch_dispatch(&ev);
+}
+
+static void touch_cancel(void)
+{
+    if (!g_touch.active)
+        return;
+    int16_t lx = g_touch.lx, ly = g_touch.ly;
+    int16_t sx = g_touch.sx, sy = g_touch.sy;
+    g_touch.active = 0u;
+    touch_emit(ZVC_UI_TOUCH_CANCEL, lx, ly, sx, sy);
+}
+
+void a7c_ui_touch_pump(void)
+{
+    if (!a7c_ui_hooks_touch_active()) {
+        g_touch.active = 0u;
+        return;
+    }
+    const A7cUiService *svc = a7c_ui_service_get(A7C_UI_SVC_TOUCH, 1u);
+    if (!svc || svc->version < 1u || svc->size < A7C_UI_SVC_SIZE ||
+        svc->reserved != 0u || !svc->vt) {
+        touch_cancel();
+        return;
+    }
+    const A7cUiTouchVt *vt = (const A7cUiTouchVt *)svc->vt;
+    A7cUiTouchRaw raw;
+    raw.x = -1;
+    raw.y = -1;
+    raw.down = 0u;
+    raw.reserved = 0u;
+    int32_t rc = vt->poll ? vt->poll(&raw) : A7C_UI_TOUCH_ERR_UNAVAIL;
+    if (rc != A7C_UI_TOUCH_OK) {
+        touch_cancel();
+        return;
+    }
+    int valid = raw.x >= 0 && raw.x < (int16_t)A7C_UI_TOUCH_MAX_X &&
+                raw.y >= 0 && raw.y < (int16_t)A7C_UI_TOUCH_MAX_Y;
+    if (raw.down) {
+        if (!valid) {
+            touch_cancel();
+            return;
+        }
+        if (!g_touch.active) {
+            g_touch.active = 1u;
+            g_touch.sx = raw.x;
+            g_touch.sy = raw.y;
+            g_touch.lx = raw.x;
+            g_touch.ly = raw.y;
+            touch_emit(ZVC_UI_TOUCH_DOWN, raw.x, raw.y, raw.x, raw.y);
+        } else if (raw.x != g_touch.lx || raw.y != g_touch.ly) {
+            g_touch.lx = raw.x;
+            g_touch.ly = raw.y;
+            touch_emit(ZVC_UI_TOUCH_MOVE, raw.x, raw.y,
+                       g_touch.sx, g_touch.sy);
+        }
+    } else if (g_touch.active) {
+        int16_t ux = valid ? raw.x : g_touch.lx;
+        int16_t uy = valid ? raw.y : g_touch.ly;
+        int16_t sx = g_touch.sx, sy = g_touch.sy;
+        g_touch.active = 0u;
+        g_touch.lx = ux;
+        g_touch.ly = uy;
+        touch_emit(ZVC_UI_TOUCH_UP, ux, uy, sx, sy);
+    }
+}
+
+/* 由 ui_evt_hook.S 泵跳板调用（UI 线程）：分发 FRAME_PUMP 钩子节点并轮询触摸。 */
 void zvc_ui_pump_hook(void)
 {
     if (g_self_push)
         return;
     a7c_ui_hooks_pump_dispatch();
+    a7c_ui_touch_pump();
 }
 
 static int push_evt_key(uint32_t id)
@@ -794,6 +886,13 @@ void zvc_ui_on_exit(uint32_t view)
         int32_t out = 0;
         (void)a7c_ui_hooks_view_call(A7C_HOOK_VIEW_EXIT, view, 0u, 0u, &out);
         if (m1) {
+            if (m1->leave) {
+                a7c_ui_services_set_busy(1);
+                a7c_ui_owner_enter(m1);
+                (void)m1->leave(&g_ui);
+                a7c_ui_owner_leave();
+                a7c_ui_services_set_busy(0);
+            }
             a7c_ui_leave_scope(m1);
             a7c_ui_services_set_current(0);
             g_ui.mod = 0;

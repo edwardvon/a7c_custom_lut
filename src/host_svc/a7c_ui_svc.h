@@ -54,4 +54,24 @@ extern int32_t (*a7c_ui_svc_test_mem_write)(uint32_t va, const void *buf,
                                             uint32_t len);
 extern int32_t (*a7c_ui_svc_test_mem_protect)(uint32_t va, uint32_t len,
                                               uint32_t prot);
+extern int32_t (*a7c_ui_svc_test_proc_spawn)(const char *path,
+                                             const char *const *argv,
+                                             const char *const *envp,
+                                             int32_t *out_pid);
+extern int32_t (*a7c_ui_svc_test_proc_alive)(int32_t pid);
+extern int32_t (*a7c_ui_svc_test_proc_kill)(int32_t pid, int32_t sig);
+extern int32_t (*a7c_ui_svc_test_proc_chmod)(const char *path, uint32_t mode);
+extern int32_t (*a7c_ui_svc_test_touch_poll)(A7cUiTouchRaw *out);
+extern int32_t (*a7c_ui_svc_test_net_listen)(uint32_t port);
+extern int32_t (*a7c_ui_svc_test_net_accept)(int32_t lfd);
+extern int32_t (*a7c_ui_svc_test_net_recv)(int32_t cfd, void *buf,
+                                           uint32_t cap);
+extern int32_t (*a7c_ui_svc_test_net_send)(int32_t cfd, const void *buf,
+                                           uint32_t len);
+extern int32_t (*a7c_ui_svc_test_net_close)(int32_t fd);
+extern int32_t (*a7c_ui_svc_test_net_local_ip)(char *buf, uint32_t cap);
+extern int32_t (*a7c_ui_svc_test_net_status)(int32_t fd, uint32_t *flags);
+extern int32_t (*a7c_ui_svc_test_pm_install)(void);
+extern int32_t (*a7c_ui_svc_test_pm_inhibit)(void);
+extern int32_t (*a7c_ui_svc_test_pm_release)(void);
 #endif

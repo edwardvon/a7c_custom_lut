@@ -139,15 +139,20 @@ static inline uint32_t zvc_cfg_apply(const ZvcConfigState *c, const uint32_t *id
             sharp[i] = c->sharpness[j];
         matched++;
     }
-    /* 选中槽：优先按 look_id；id 缺失（冷启动裸 blob）时用保存的槽号。 */
+    /* 选中槽：优先按 look_id；仅当前槽表缺少 look_id（冷启动裸 blob，
+     * ids[sel_slot] == 0）时才允许按保存槽号回退，切到其它包（look_id 不同）
+     * 时回落到 0（关闭），避免把新包同槽位的无关 look 当作旧选中项。 */
     uint32_t sel = 0;
-    if (c->selected_id != 0u)
+    if (c->selected_id != 0u) {
         for (uint32_t i = 0; i < n; i++)
             if (ids[i] == c->selected_id) {
                 sel = i;
                 *out_sel = sel;
                 return matched;
             }
-    *out_sel = (c->sel_slot < n) ? c->sel_slot : 0u;
+    }
+    if (c->sel_slot < n && ids[c->sel_slot] == 0u)
+        sel = c->sel_slot;
+    *out_sel = sel;
     return matched;
 }

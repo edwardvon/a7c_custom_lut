@@ -25,6 +25,24 @@ typedef enum {
     ZVC_UI_KEY_REFRESH
 } ZvcUiKey;
 
+/* 触摸事件（可选输入，经 A7C_HOOK_TOUCH 注册回调；由核心在 UI 线程分发）。
+ * 坐标为逻辑屏幕坐标（640×480 左上原点），仅当前活跃模块收到其注册的回调。 */
+typedef enum {
+    ZVC_UI_TOUCH_DOWN = 1,
+    ZVC_UI_TOUCH_MOVE = 2,
+    ZVC_UI_TOUCH_UP = 3,
+    ZVC_UI_TOUCH_CANCEL = 4
+} ZvcUiTouchPhase;
+
+#define ZVC_UI_TOUCH_FLAG_MOVED 1u /* 距 DOWN 起点超过 tap 阈值（20px） */
+
+typedef struct ZvcUiTouchEvent {
+    uint32_t phase;   /* ZvcUiTouchPhase */
+    int16_t  x, y;    /* 当前坐标（0..639 / 0..479） */
+    int16_t  sx, sy;  /* DOWN 起点坐标 */
+    uint32_t flags;   /* ZVC_UI_TOUCH_FLAG_* */
+} ZvcUiTouchEvent;
+
 typedef enum {
     ZVC_UI_KIND_PAGE = 1, /* 占用 view 0x20 宿主，全屏自绘菜单页 */
     ZVC_UI_KIND_HUD = 2,  /* 跨 view 叠加层（自带 layer 与键 hook） */
@@ -60,10 +78,11 @@ _Static_assert(sizeof(A7cUiModule) == 44u, "A7cUiModule ABI size");
 #endif
 
 /* 控件预算上限（全局硬封顶，模块预算合计不得超过）。
- * 2026-12-18 为 wifi_shell PAGE 模块（14 Panel + 13 Label）上调：
- * 32/48（64 KB）→ 48/64（88 KB = 24 KB + 64 KB）。 */
+ * 2026-12-19 按当前模块实际预算确定：hub 5+9、lutsel 1+1、lutmgr 16+21、
+ * lcd_cal 10+16、wifi_shell 16+48（2026-12-19 密码键盘独立按键 +30 Label），
+ * 合计 48 Panel + 95 Label（上限取 96：24 KB + 96 KB = 120 KB）。 */
 #define ZVC_UI_MAX_PANELS 48u
-#define ZVC_UI_MAX_LABELS 65u
+#define ZVC_UI_MAX_LABELS 96u
 
 #define ZVC_UI_BYTES(panels, labels) \
     ((uint32_t)(panels) * 0x200u + (uint32_t)(labels) * 0x400u)

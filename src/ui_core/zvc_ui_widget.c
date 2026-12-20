@@ -2,10 +2,13 @@
  * 地址常量逐项取自 lut_view.c 的 MG_* 与 lcd_hud.c 的 FN_*（两者一致）。
  */
 #include "zvc_ui_widget.h"
+#include "ui_internal.h"
 #include "../zvc_platform.h"
 
 #define LIBOBJ         (zvc_ui_binding.libobj_base)
 #define FN_WS_INST     (LIBOBJ + 0x617025u)
+#define FN_WS_TOUCH_POS   (LIBOBJ + 0x61730Du) /* WidgetSystem::getMousePosInFramebuffer */
+#define FN_WS_TOUCH_STATE (LIBOBJ + 0x617339u) /* WidgetSystem::getMouseState */
 #define FN_ID_GEN      (LIBOBJ + 0x63CBFDu)
 #define FN_LAYER_NEW   (LIBOBJ + 0x61723Du)
 #define FN_LAYER_ACT   (LIBOBJ + 0x615423u)
@@ -37,6 +40,40 @@ uint32_t zvc_ui_libobj_addr(uint32_t off)
 {
     uint32_t base = LIBOBJ;
     return base ? (base + off) : 0u;
+}
+
+/* 触摸屏原始状态轮询（A7C 固件 39119_07.2025061901 / FW 2.02 libObj 导出）：
+ * getMousePosInFramebuffer(sys,0,&x,&y) 返回 640×480 逻辑坐标，32767 表示无效；
+ * getMouseState(sys,0,0) 返回 5 表示接触中。模块不直接调用，统一经 TOUCH 服务。 */
+int32_t zvc_ui_touch_raw_poll(int16_t *x, int16_t *y, uint32_t *down)
+{
+    if (!x || !y || !down)
+        return A7C_UI_TOUCH_ERR_ARG;
+    *x = -1;
+    *y = -1;
+    *down = 0u;
+#if defined(__arm__)
+    if (!LIBOBJ)
+        return A7C_UI_TOUCH_ERR_UNAVAIL;
+    uint32_t sys = ((uint32_t (*)(void))FN_WS_INST)();
+    if (!sys)
+        return A7C_UI_TOUCH_ERR_UNAVAIL;
+    int16_t px = 0, py = 0;
+    ((void (*)(uint32_t, uint32_t, int16_t *, int16_t *))FN_WS_TOUCH_POS)(
+        sys, 0u, &px, &py);
+    int32_t st = ((int32_t (*)(uint32_t, uint32_t, uint32_t))
+                      FN_WS_TOUCH_STATE)(sys, 0u, 0u);
+    if (px == 32767 || py == 32767 ||
+        px < 0 || px >= (int16_t)A7C_UI_TOUCH_MAX_X ||
+        py < 0 || py >= (int16_t)A7C_UI_TOUCH_MAX_Y)
+        return A7C_UI_TOUCH_OK; /* 无有效坐标：x/y=-1, down=0 */
+    *x = px;
+    *y = py;
+    *down = (st == 5) ? 1u : 0u;
+    return A7C_UI_TOUCH_OK;
+#else
+    return A7C_UI_TOUCH_ERR_UNAVAIL;
+#endif
 }
 
 uint32_t zvc_ui_fbits(uint32_t v)
@@ -212,6 +249,19 @@ int zvc_ui_label_init_i(const ZvcUiLayer *ly, void *p,
                              zvc_ui_f_from_bits(zvc_ui_fbits(w)),
                              zvc_ui_f_from_bits(zvc_ui_fbits(h)),
                              ha, text, attr);
+}
+
+void zvc_ui_label_rect_i(void *p, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+{
+    float pos[2] = {
+        zvc_ui_f_from_bits(zvc_ui_fbits(x)),
+        zvc_ui_f_from_bits(zvc_ui_fbits(y))
+    };
+    ((void (*)(void *, const float *))FN_W_POS)(p, pos);
+    ((void (*)(void *, float, float))FN_LABEL_SZ)(
+        p,
+        zvc_ui_f_from_bits(zvc_ui_fbits(w)),
+        zvc_ui_f_from_bits(zvc_ui_fbits(h)));
 }
 
 void zvc_ui_label_text(void *p, const char *text)

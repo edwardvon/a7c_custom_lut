@@ -260,9 +260,81 @@ static int path_join2(char *dst, u32 cap, const char *dir, const char *a,
     return 0;
 }
 
+static int sd_read_file(const char *path, u8 *buf, u32 cap, u32 *out_len);
+static int has_bin_ext(const char *nm);
+static int stem_of(const char *nm, char *out, u32 cap);
+
+static void path_copy(char *dst, u32 cap, const char *src)
+{
+    u32 i = 0u;
+    if (!dst || !cap)
+        return;
+    if (src) {
+        while (src[i] && i + 1u < cap) {
+            dst[i] = src[i];
+            i++;
+        }
+    }
+    dst[i] = 0;
+}
+
 static int sd_path(const char *name, char *out, u32 cap)
 {
     return path_join2(out, cap, MGR_SD_DIR, name, ".bin", 0);
+}
+
+static int sd_entry_path(const char *entry_name, char *out, u32 cap)
+{
+    return path_join2(out, cap, MGR_SD_DIR, entry_name, 0, 0);
+}
+
+/* 按目录实际项名解析 SD 包路径（Fsys 大小写敏感，8.3 名常为大写 .BIN）。 */
+static int sd_resolve_entry(const char *name, char *out, u32 cap)
+{
+    if (!g_sd->mounted || !g_sd->mounted() || !g_sd->list || !out || !cap)
+        return -1;
+    static A7cUiSdEnt ents[A7C_UI_SD_MAX_LIST];
+    u32 n = 0u;
+    if (g_sd->list(MGR_SD_DIR, ents, A7C_UI_SD_MAX_LIST, &n) != A7C_UI_SD_OK)
+        return -1;
+    if (n > A7C_UI_SD_MAX_LIST)
+        n = A7C_UI_SD_MAX_LIST;
+    for (u32 i = 0; i < n; i++) {
+        if (ents[i].is_dir || !has_bin_ext(ents[i].name))
+            continue;
+        char stem[96];
+        if (stem_of(ents[i].name, stem, sizeof(stem)) != 0)
+            continue;
+        if (!seq(stem, name))
+            continue;
+        if (sd_entry_path(ents[i].name, out, cap) == 0)
+            return 0;
+    }
+    return -1;
+}
+
+static int sd_read_by_name(const char *name, u8 *dst, u32 cap, u32 *out_len,
+                           char *out_path, u32 out_path_cap)
+{
+    char path[192];
+    if (out_path && out_path_cap)
+        out_path[0] = 0;
+    if (sd_resolve_entry(name, path, sizeof(path)) == 0 &&
+        sd_read_file(path, dst, cap, out_len) == 0 && *out_len > 0u) {
+        path_copy(out_path, out_path_cap, path);
+        return 0;
+    }
+    if (sd_path(name, path, sizeof(path)) == 0 &&
+        sd_read_file(path, dst, cap, out_len) == 0 && *out_len > 0u) {
+        path_copy(out_path, out_path_cap, path);
+        return 0;
+    }
+    if (path_join2(path, sizeof(path), MGR_SD_DIR, name, ".BIN", 0) == 0 &&
+        sd_read_file(path, dst, cap, out_len) == 0 && *out_len > 0u) {
+        path_copy(out_path, out_path_cap, path);
+        return 0;
+    }
+    return -1;
 }
 
 static int cache_path(const char *name, char *out, u32 cap)
@@ -346,29 +418,43 @@ static int sd_read_file(const char *path, u8 *buf, u32 cap, u32 *out_len)
     return g_sd->read(path, 0u, buf, cap, out_len);
 }
 
-/* 读取指定名称的包：SD 优先，其次缓存，再次收件箱。source: 1 SD / 2 缓存 / 3 收件箱 */
-static int read_pack(const char *name, u8 *dst, u32 cap, u32 *out_len, int *source)
+/* 读取指定名称的包：SD 优先，其次缓存，再次收件箱。source: 1 SD / 2 缓存 / 3 收件箱。
+ * 成功时 src_path 返回实际命中的设备路径（供 look.conf 写入真实大小写路径）。 */
+static int read_pack(const char *name, u8 *dst, u32 cap, u32 *out_len,
+                     int *source, char *src_path, u32 src_path_cap,
+                     int inbox_first)
 {
     char path[192];
     *out_len = 0u;
     if (source)
         *source = 0;
-    if (sd_path(name, path, sizeof(path)) == 0 &&
-        sd_read_file(path, dst, cap, out_len) == 0 && *out_len > 0u) {
+    if (src_path && src_path_cap)
+        src_path[0] = 0;
+    if (sd_read_by_name(name, dst, cap, out_len, path, sizeof(path)) == 0) {
         if (source)
             *source = 1;
+        path_copy(src_path, src_path_cap, path);
+        return 0;
+    }
+    if (inbox_first && inbox_path(name, path, sizeof(path)) == 0 &&
+        fs_read_file(path, dst, cap, out_len) == MGR_FS_OK && *out_len > 0u) {
+        if (source)
+            *source = 3;
+        path_copy(src_path, src_path_cap, path);
         return 0;
     }
     if (cache_path(name, path, sizeof(path)) == 0 &&
         fs_read_file(path, dst, cap, out_len) == MGR_FS_OK && *out_len > 0u) {
         if (source)
             *source = 2;
+        path_copy(src_path, src_path_cap, path);
         return 0;
     }
-    if (inbox_path(name, path, sizeof(path)) == 0 &&
+    if (!inbox_first && inbox_path(name, path, sizeof(path)) == 0 &&
         fs_read_file(path, dst, cap, out_len) == MGR_FS_OK && *out_len > 0u) {
         if (source)
             *source = 3;
+        path_copy(src_path, src_path_cap, path);
         return 0;
     }
     return -1;
@@ -431,7 +517,9 @@ static void basename_noext(const char *path, char *out, u32 cap)
         if (path[i] == '/')
             s = i + 1u;
     u32 e = n;
-    if (e >= s + 4u && path[e - 4u] == '.')
+    if (e >= s + 4u && path[e - 4u] == '.' &&
+        upc(path[e - 3u]) == 'B' && upc(path[e - 2u]) == 'I' &&
+        upc(path[e - 1u]) == 'N')
         e -= 4u;
     u32 l = e - s;
     if (l >= cap)
@@ -442,14 +530,16 @@ static void basename_noext(const char *path, char *out, u32 cap)
 }
 
 /* ---------------- 列表 ---------------- */
-static void info_insert(A7cPackInfo *out, u32 *count, u32 cap, const char *name,
-                        u32 size, u32 looks)
+static int info_insert(A7cPackInfo *out, u32 *count, u32 cap, const char *name,
+                       u32 size, u32 looks)
 {
-    if (*count >= cap || !name_ok(name))
-        return;
+    if (!name_ok(name))
+        return -1;
     for (u32 i = 0; i < *count; i++)
         if (seq(name, out[i].name))
-            return;
+            return 0;
+    if (*count >= cap)
+        return -1;
     u32 pos = *count;
     while (pos > 0u && name_cmp(name, out[pos - 1u].name) < 0)
         --pos;
@@ -467,6 +557,7 @@ static void info_insert(A7cPackInfo *out, u32 *count, u32 cap, const char *name,
     it->looks = looks;
     it->flags = 0u;
     (*count)++;
+    return 1;
 }
 
 static int parse_meta_name(const uint8_t *bytes, u32 len, uint32_t *looks_out)
@@ -489,7 +580,7 @@ int32_t mgr_list_packs(A7cPackInfo *out, uint32_t cap, char *active,
         cap = A7C_PACK_LIMIT;
     u32 count = 0u;
     char act_path[96];
-    char act_name[32];
+    char act_name[64]; /* name_ok 上限 56 字符，活动名不能被截断 */
     if (conf_read_path(act_path, sizeof(act_path)) == 0)
         basename_noext(act_path, act_name, sizeof(act_name));
     else
@@ -515,7 +606,7 @@ int32_t mgr_list_packs(A7cPackInfo *out, uint32_t cap, char *active,
                     continue;
                 char path[192];
                 u32 len = 0u, looks = 0u;
-                if (sd_path(stem, path, sizeof(path)) != 0)
+                if (sd_entry_path(ents[i].name, path, sizeof(path)) != 0)
                     continue;
                 if (sd_read_file(path, ws, BUNDLE_MAX, &len) != 0)
                     continue;
@@ -539,7 +630,8 @@ int32_t mgr_list_packs(A7cPackInfo *out, uint32_t cap, char *active,
                     continue;
                 char path[192];
                 u32 len = 0u, looks = 0u;
-                if (cache_path(stem, path, sizeof(path)) != 0)
+                if (path_join2(path, sizeof(path), MGR_DIR_PACKS,
+                               fents[i].name, 0, 0) != 0)
                     continue;
                 if (fs_read_file(path, ws, BUNDLE_MAX, &len) != MGR_FS_OK)
                     continue;
@@ -575,6 +667,7 @@ int32_t mgr_list_imports(A7cPackInfo *out, uint32_t cap, uint32_t *out_count)
     if (cap > A7C_PACK_LIMIT)
         cap = A7C_PACK_LIMIT;
     u32 count = 0u;
+    int full = 0;
     if (g_sd->mounted && g_sd->mounted() && g_sd->list) {
         static A7cUiSdEnt ents[A7C_UI_SD_MAX_LIST];
         u32 n = 0u;
@@ -586,7 +679,8 @@ int32_t mgr_list_imports(A7cPackInfo *out, uint32_t cap, uint32_t *out_count)
                 char stem[96];
                 if (stem_of(ents[i].name, stem, sizeof(stem)) != 0)
                     continue;
-                info_insert(out, &count, cap, stem, ents[i].size, 0u);
+                if (info_insert(out, &count, cap, stem, ents[i].size, 0u) < 0)
+                    full = 1;
             }
         }
     }
@@ -601,12 +695,13 @@ int32_t mgr_list_imports(A7cPackInfo *out, uint32_t cap, uint32_t *out_count)
                 char stem[96];
                 if (stem_of(fents[i].name, stem, sizeof(stem)) != 0)
                     continue;
-                info_insert(out, &count, cap, stem, fents[i].size, 0u);
+                if (info_insert(out, &count, cap, stem, fents[i].size, 0u) < 0)
+                    full = 1;
             }
         }
     }
     *out_count = count;
-    return (int32_t)count;
+    return full ? -28 : (int32_t)count;
 }
 
 /* ---------------- 切换/导入/删除 ---------------- */
@@ -623,19 +718,25 @@ int32_t mgr_activate(const char *name)
         return -12;
     u32 len = 0u;
     int source = 0;
-    int rc = read_pack(name, ws, BUNDLE_MAX, &len, &source);
+    char src_path[192];
+    int rc = read_pack(name, ws, BUNDLE_MAX, &len, &source,
+                       src_path, sizeof(src_path), 0);
     if (rc != 0 || parse_meta_name(ws, len, 0) != 0) {
         g_mem->workspace_free(ws, BUNDLE_MAX);
         return -1;
     }
     char path[192];
     if (source == 1) {
-        if (sd_path(name, path, sizeof(path)) != 0) {
+        if (src_path[0])
+            path_copy(path, (u32)sizeof(path), src_path);
+        else if (sd_path(name, path, sizeof(path)) != 0) {
             g_mem->workspace_free(ws, BUNDLE_MAX);
             return -1;
         }
     } else if (source == 2) {
-        if (cache_path(name, path, sizeof(path)) != 0) {
+        if (src_path[0])
+            path_copy(path, (u32)sizeof(path), src_path);
+        else if (cache_path(name, path, sizeof(path)) != 0) {
             g_mem->workspace_free(ws, BUNDLE_MAX);
             return -1;
         }
@@ -656,6 +757,11 @@ int32_t mgr_activate(const char *name)
     g_mem->workspace_free(ws, BUNDLE_MAX);
     if (conf_write_path(path) != MGR_FS_OK)
         return MGR_IMPORT_IO;
+    if (source == 3) {
+        char ipath[192];
+        if (inbox_path(name, ipath, sizeof(ipath)) == 0)
+            (void)g_fs->remove(ipath);
+    }
     return 0;
 }
 
@@ -675,7 +781,10 @@ int32_t mgr_import_one(const char *name)
     u8 *prior = ws + BUNDLE_MAX;
     u32 len = 0u;
     int source = 0;
-    if (read_pack(name, cur, BUNDLE_MAX, &len, &source) != 0 ||
+    char src_path[192];
+    /* 导入来源优先 SD，其次收件箱（即使缓存已有同名旧包），最后缓存。 */
+    if (read_pack(name, cur, BUNDLE_MAX, &len, &source,
+                  src_path, sizeof(src_path), 1) != 0 ||
         parse_meta_name(cur, len, 0) != 0) {
         g_mem->workspace_free(ws, 2u * BUNDLE_MAX);
         return -1;
@@ -689,8 +798,14 @@ int32_t mgr_import_one(const char *name)
     u32 psize = 0u;
     int had_cache = fs_exists(cpath, &psize);
     u32 prior_len = 0u;
-    if (had_cache)
-        (void)fs_read_file(cpath, prior, BUNDLE_MAX, &prior_len);
+    if (had_cache) {
+        if (fs_read_file(cpath, prior, BUNDLE_MAX, &prior_len) != MGR_FS_OK ||
+            prior_len != psize) {
+            /* 旧缓存无法完整备份：拒绝覆盖，避免失败回滚写坏旧文件。 */
+            g_mem->workspace_free(ws, 2u * BUNDLE_MAX);
+            return MGR_IMPORT_IO;
+        }
+    }
 
     char active[256];
     int32_t np = mgr_list_packs(g_scan, A7C_PACK_LIMIT, active, sizeof(active));
@@ -717,7 +832,9 @@ int32_t mgr_import_one(const char *name)
     /* 更新 look.conf：SD 来源指向 SD 路径，其余指向缓存路径 */
     char target[192];
     if (source == 1) {
-        if (sd_path(name, target, sizeof(target)) != 0)
+        if (src_path[0])
+            path_copy(target, (u32)sizeof(target), src_path);
+        else if (sd_path(name, target, sizeof(target)) != 0)
             target[0] = 0;
     } else if (cache_path(name, target, sizeof(target)) != 0) {
         target[0] = 0;
@@ -740,6 +857,41 @@ int32_t mgr_import_one(const char *name)
     return 0;
 }
 
+/* ---------------- Web 管理复用入口 ---------------- */
+const A7cUiFsV2Vt *mgr_fs_vt(void)
+{
+    return mgr_services() == 0 ? g_fs : 0;
+}
+
+const A7cUiSdVt *mgr_sd_vt(void)
+{
+    return mgr_services() == 0 ? g_sd : 0;
+}
+
+const A7cUiMemVt *mgr_mem_vt(void)
+{
+    return mgr_services() == 0 ? g_mem : 0;
+}
+
+int32_t mgr_name_check(const char *name)
+{
+    return name_ok(name) ? 0 : -22;
+}
+
+int32_t mgr_active_name(char *out, uint32_t cap)
+{
+    if (!out || !cap)
+        return -22;
+    out[0] = 0;
+    if (mgr_services() != 0)
+        return -1;
+    char path[96];
+    if (conf_read_path(path, sizeof(path)) != 0)
+        return 0;
+    basename_noext(path, out, cap);
+    return 0;
+}
+
 int32_t mgr_delete(const char *name, int32_t *out_fallback)
 {
     if (out_fallback)
@@ -749,7 +901,7 @@ int32_t mgr_delete(const char *name, int32_t *out_fallback)
     if (mgr_services() != 0)
         return -1;
     char act_path[96];
-    char act_name[32];
+    char act_name[64]; /* name_ok 上限 56 字符，活动名不能被截断 */
     if (conf_read_path(act_path, sizeof(act_path)) == 0)
         basename_noext(act_path, act_name, sizeof(act_name));
     else
@@ -757,11 +909,29 @@ int32_t mgr_delete(const char *name, int32_t *out_fallback)
     int was_active = seq(act_name, name);
 
     char path[192];
-    if (sd_path(name, path, sizeof(path)) == 0 &&
-        g_sd->mounted && g_sd->mounted() && g_sd->remove) {
-        i32 rc = g_sd->remove(path);
-        if (rc != A7C_UI_SD_OK && rc != A7C_UI_SD_ERR_NOTFOUND)
-            return MGR_IMPORT_IO;
+    int removed_sd = 0;
+    if (g_sd->mounted && g_sd->mounted() && g_sd->remove) {
+        if (sd_resolve_entry(name, path, sizeof(path)) == 0) {
+            i32 rc = g_sd->remove(path);
+            if (rc == A7C_UI_SD_OK) {
+                removed_sd = 1;
+            } else if (rc != A7C_UI_SD_ERR_NOTFOUND) {
+                return MGR_IMPORT_IO;
+            }
+        }
+        if (!removed_sd) {
+            const char *exts[2] = { ".bin", ".BIN" };
+            for (u32 k = 0; k < 2u && !removed_sd; k++) {
+                if (path_join2(path, sizeof(path), MGR_SD_DIR, name,
+                               exts[k], 0) != 0)
+                    continue;
+                i32 rc = g_sd->remove(path);
+                if (rc == A7C_UI_SD_OK)
+                    removed_sd = 1;
+                else if (rc != A7C_UI_SD_ERR_NOTFOUND)
+                    return MGR_IMPORT_IO;
+            }
+        }
     }
     if (cache_path(name, path, sizeof(path)) == 0 && g_fs->remove) {
         i32 rc = g_fs->remove(path);

@@ -10,6 +10,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "../zvc_look_adjust.h"
 
 #define ZVC_FD_SEL     0x7E57u
 #define ZVC_FD_MASK    0x7E58u
@@ -127,10 +128,7 @@ static inline int zvc_coef24_valid(const int16_t *coef24)
     return 1;
 }
 
-typedef struct {
-    int8_t contrast, saturation, highlights, shadows;
-    uint8_t fade, strength10;
-} ZvcLookAdjust;
+/* ZvcLookAdjust 定义已移至中性头 ../zvc_look_adjust.h（本头已包含）。 */
 
 static inline int zvc_adjust_valid(ZvcLookAdjust a)
 {

@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>相机 LUT 包管理</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <h1>相机 LUT 包管理</h1>
+  <div class="status">
+    <label for="camBase" id="baseWrap" class="hidden">相机地址
+      <input id="camBase" placeholder="http://192.168.1.100:7790" spellcheck="false">
+    </label>
+    <label for="token">口令
+      <input id="token" placeholder="相机屏显示的 6 位口令" maxlength="8" autocomplete="off" spellcheck="false">
+    </label>
+    <button id="saveBtn" type="button">保存并连接</button>
+    <button id="refreshBtn" type="button">刷新</button>
+  </div>
+  <div id="info" class="info">尚未连接</div>
+</header>
+
+<main>
+  <section id="connHint" class="card hidden"></section>
+
+  <section class="card">
+    <div class="row">
+      <h2>SD 包库 <span class="muted">B:/7CM/LUTS</span></h2>
+      <span id="activeName" class="badge active hidden"></span>
+    </div>
+    <div id="notice" class="notice hidden"></div>
+    <table class="packs">
+      <thead>
+        <tr>
+          <th>包名</th><th>大小</th><th>版本</th><th>Look 数</th><th>状态</th><th>操作</th>
+        </tr>
+      </thead>
+      <tbody id="packRows"></tbody>
+    </table>
+    <div id="emptyList" class="muted hidden">SD 上没有 LUT 包</div>
+  </section>
+
+  <section class="card">
+    <h2>上传 LUT 包</h2>
+    <div id="dropZone" class="drop" tabindex="0">
+      <p>把 <strong>.bin</strong> 包拖到这里，或点击选择文件</p>
+      <p class="muted">仅支持 ZVLOOK01（v1 / v2），最大 64 KB；同名默认需确认覆盖</p>
+      <input id="fileInput" type="file" accept=".bin,.BIN" hidden>
+    </div>
+    <div id="uploadBox" class="upload hidden">
+      <div id="uploadName" class="upload-name"></div>
+      <div class="bar"><div id="uploadBar" class="bar-fill"></div></div>
+      <div id="uploadMsg" class="muted"></div>
+    </div>
+  </section>
+
+  <section id="detailCard" class="card hidden">
+    <div class="row">
+      <h2 id="detailTitle">包详情</h2>
+      <button id="detailClose" type="button">关闭</button>
+    </div>
+    <div id="detailBody"></div>
+  </section>
+</main>
+
+<script src="app.js"></script>
+</body>
+</html>

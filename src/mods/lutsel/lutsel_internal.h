@@ -41,7 +41,8 @@ extern char g_sel_path[96];
 /* 通用服务后端（lutsel_backend.c）。 */
 int lutsel_services_ready(void);
 int lutsel_init_panel(void);
-int lutsel_init_fl4(const uint8_t *bundle, uint32_t len);
+int lutsel_init_fl4(const uint8_t *bundle, uint32_t len, uint32_t sel,
+                    const ZvcLookAdjust *sel_adj);
 int lutsel_reload_active(void);
 int lutsel_cfg_load(void);
 int lutsel_cfg_save(uint32_t sel);

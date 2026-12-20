@@ -17,7 +17,7 @@ page7 shim（原厂菜单适配，src/page7_menu/shim）
 lut_view.c 通用 VIEW 转发壳（preload 平台壳，五站点转调 zvc_ui_on_*）
         ▼
 ui_core（本目录：路由/生命周期/控件池/钩子/入口表/装载器）
-        ├──► host_svc（通用服务注册表：FS/TIME/LOG/IPC/SD/KMOD/MEM/HOOK）
+        ├──► host_svc（通用服务注册表：FS/TIME/LOG/IPC/SD/KMOD/MEM/HOOK/PROC/TOUCH/WIDGET）
         ▼
 SD `.7CM` 模块（LUTSEL / LUTMGR / LCDCAL / WIFI ...，经 A7cUiHost v7 访问宿主）
 ```
@@ -26,8 +26,8 @@ SD `.7CM` 模块（LUTSEL / LUTMGR / LCDCAL / WIFI ...，经 A7cUiHost v7 访问
 
 | 头文件 | 内容 |
 |---|---|
-| `zvc_ui.h` | 模块可见核心接口：`ZvcUiKey`、`ZvcUiKind`（`PAGE=1` / `HUD=2` / `CMD=3`）、`ZvcUiLeave`、44 B `A7cUiModule` 描述符、全局预算上限（48 Panel / 65 Label、最多 16 模块）、链接段自注册 `A7C_UI_MODULE_REGISTER`、`zvc_ui_on_*` 五站点入口 |
-| `zvc_ui_widget.h` / `zvc_ui_theme.h` | 控件原语（Panel/Label/列表/文本）与 libObj 地址、图层、控件池、颜色 token 的唯一出处；模块不得直接写 `LIBOBJ + 0x...` |
+| `zvc_ui.h` | 模块可见核心接口：`ZvcUiKey`、`ZvcUiKind`（`PAGE=1` / `HUD=2` / `CMD=3`）、`ZvcUiLeave`、44 B `A7cUiModule` 描述符、全局预算上限（48 Panel / 96 Label、最多 16 模块）、链接段自注册 `A7C_UI_MODULE_REGISTER`、`zvc_ui_on_*` 五站点入口 |
+| `zvc_ui_widget.h` / `zvc_ui_theme.h` | 控件原语（Panel/Label/列表/文本，含几何热更新 `zvc_ui_label_rect_i`）与 libObj 地址、图层、控件池、颜色 token 的唯一出处；模块不得直接写 `LIBOBJ + 0x...` |
 | `a7c_ui_mod.h` | 动态模块 ABI：Host ABI v7（188 B = v1-v4 184 B + `service_get`；保留 v5=184 B / v6=200 B 只读兼容视图）、服务 ID 宏与 `A7cUiHost` 函数表、`A7C_UI_MOD_POLICY`（boot/on_demand）、`A7C_UI_MOD_SERVICES` 服务依赖声明、`a7c_mod_page7`（68 B，最多 4 入口）、`title_register`、`a7c_ui_hook_add/del`、内存配额接口；以及可选的声明式原生钩子（`a7c_mod_hooks`，332 B，最多 8 条）与命令型模块（`a7c_mod_cmds`，260 B，最多 8 项）契约 |
 | `zvc_ui_route.h` | 基座通用路由状态 `ZvcUiRouteState`（36 B：`armed` 在偏移 0 + `diag[8]`）；只承载通用路由/直达回页签标记，不含 LUT 业务状态 |
 
@@ -45,15 +45,15 @@ SD `.7CM` 模块（LUTSEL / LUTMGR / LCDCAL / WIFI ...，经 A7cUiHost v7 访问
 | `ui_core.c` | 核心状态机：page7 token 分派、生命周期（enter/action/draw/leave）、原生 VIEW 五站点钩子分发、退出/回第 7 页签、HUD 宿主切换 |
 | `ui_internal.h` | 核心内部类型、全局状态与函数声明（不向模块暴露） |
 | `ui_registry.c` | 运行时模块注册表：遍历 `a7c_ui_modules` 段、校验/去重、动态模块注册/移除、全局控件预算统计 |
-| `ui_hub.c` | 核心内置 hub（`kind=PAGE`、`route=2`，5 Panel + 9 Label）：入口 >3 条时列出有 PAGE 入口的模块；VIEW-only 入口不显示 |
-| `a7c_ui_services.c` | 设备侧 Host 函数表接线、兼容视图、动态标题表、按 owner 分槽的 UI 控件池、钩子节点表与统一分发、设备版装载器/配额内存 ops |
+| `ui_hub.c` | 核心内置 hub（`kind=PAGE`、`route=2`，5 Panel + 9 Label）：入口 >3 条时列出有 PAGE 入口的模块；VIEW-only 入口不显示；支持触屏点击进入与上下滑动切换 |
+| `a7c_ui_services.c` | 设备侧 Host 函数表接线、兼容视图、动态标题表（`A7C_TITLE_MAX=48`）、按 owner 分槽的 UI 控件池、钩子节点表（含 `A7C_HOOK_TOUCH`）与统一分发、设备版装载器/配额内存 ops |
 | `a7c_mod_loader.c/.h` | SD `B:/7CM/MODS/*.7CM` 扫描与目录指纹热插拔、`boot`/`on_demand` 两阶段装载、校验/映射/重定位/注册/`a7c_mod_init` 调用/卸载回收 |
 | `a7c_mod_parse.c/.h` | `.7CM` 容器解析（48 B 头、ABI 版本/策略 flags/服务依赖、段与重定位校验） |
 | `a7c_ui_arena.c/.h` | 模块工作区/控件池配额内存分配与 Arena 管理 |
 | `a7c_ui_mod_shim.c` | 动态模块侧的 `zvc_ui_*`/`a7c_ui_*` 转发实现（`-DA7C_UI_DYNAMIC` 时把调用转给入口保存的 `g_host`） |
 | `a7c_native_hooks.c/.h` | 声明式原生代码钩子管理器：模块注册后统一安装/回滚；原字节门禁、区间冲突检查、回放桩生成、`HOOK` 服务运行期控制 |
-| `ui_cmd_page.c` | `ZVC_UI_KIND_CMD` 通用命令页：渲染/按键/返回第 7 页签由核心统一实现，模块只提供 `a7c_mod_cmds` 条目与 get/set 回调 |
-| `zvc_ui_widget.c` | 控件原语实现（Panel/Label/列表/滚动/绘制） |
+| `ui_cmd_page.c` | `ZVC_UI_KIND_CMD` 通用命令页：渲染/按键/触屏点击与滑动/返回第 7 页签由核心统一实现，模块只提供 `a7c_mod_cmds` 条目与 get/set 回调 |
+| `zvc_ui_widget.c` | 控件原语实现（Panel/Label/列表/滚动/绘制；`zvc_ui_label_rect_i` 几何热更新供 WIDGET 服务转发） |
 
 ## 模块装载与运行规则
 
@@ -66,17 +66,18 @@ SD `.7CM` 模块（LUTSEL / LUTMGR / LCDCAL / WIFI ...，经 A7cUiHost v7 访问
 - **`a7c_mod_cmds`（`A7cCmdDef`，260 B，最多 8 项、每项 CYCLE 最多 16 选项）**：`kind=ZVC_UI_KIND_CMD` 模块只提供命令条目与 get/set 回调，`enter/action/draw/leave` 与 `panel_budget/label_budget` 可省略/为 0；核心通用命令页（`ui_cmd_page.c`）用核心自有控件池绘制标题与值两列、最多 6 行，不占模块 UI 池预算。条目类型支持 `TOGGLE` / `ACTION` / `CYCLE`；`a7c_mod_init` 之后注册，失败计 `A7C_MOD_FAIL_CMD=15` 并回滚弃载。未显式导出 `a7c_mod_page7` 时核心按模块 `title/order` 自动合成 page7 入口（显式表覆盖合成项）；无命令项的纯钩子 CMD 模块不进入 page7/hub。
 - **热插拔**：`set_root` 每次重查 SD 目录指纹；插入新 `.7CM` 后重开菜单即可出现入口；已装载模块驻留至重启。
 - **page7 入口策略**：入口 ≤3 条全部直列；>3 条显示前 2 条 +「更多功能」hub；当前 4 个模块（`LUT选择`10 / `LUT管理`20 / `LCD校准`30 / `Wi-Fi`40）走 2+hub；无模块仍保留第 7 页签并输出一行 `armed=0` 提示。
-- **生命周期**：自绘模块 `enter → action/draw → leave`；`VIEW` 入口在 `raw==0` 时进入原生 view 并只向当前活跃模块分发五个 `VIEW_*` 钩子；退出统一按 `ZvcUiLeave` 或 `armed=3` 回第 7 页签。
+- **生命周期**：自绘模块 `enter → action/draw → leave`；`VIEW` 入口在 `raw==0` 时进入原生 view 并只向当前活跃模块分发五个 `VIEW_*` 钩子，退出依次派发 `VIEW_EXIT`、调用模块 `leave`、清 token 并统一 `armed=3` 回第 7 页签。page7 入口 token 与动态文案 ID 均按固定槽位管理，模块卸载只清空自身槽位、不重排其它模块。
 - **deferred preload**：`libzvc_preload.so` 与 UI 核心在 `im.elf` 首次五站点调用时才映射；冷开机不进菜单时不装载 `.7CM`/FL4（已知行为）。
 - **ABI 兼容**：容器头 `0x0C` 声明模块编译所用 Host 视图 ABI（5/6/7）；v7 宿主提供 v5/v6 只读兼容视图，旧模块无需重编。新增通用能力走 `service_get` 注册表（见 [src/host_svc/README.md](../host_svc/README.md)），不改 Host 表、不升 ABI；v2–v4 业务字段（`lv_*`/`pack_*`）已置 NULL 废弃。
 
 ## 模块开发红线
 
-1. 模块只 include `zvc_ui.h`、`zvc_ui_widget.h`、`a7c_ui_mod.h` 与本模块头文件，不互相调用/共享内部状态；跨模块只经通用服务或磁盘契约（如 `/setting/a7c/look.conf`）。
+1. 模块只 include `zvc_ui.h`、`zvc_ui_widget.h`、`zvc_ui_theme.h`、`a7c_ui_mod.h`、`check_ui_modules.py` 白名单共享头（`zvc_lang.h`/`zvc_look_adjust.h`/`zvc_cfg.h`；LUT/FL4 模块按需 `fl4_kmod/dyn_look.h`）与本模块头文件，不互相调用/共享内部状态；跨模块只经通用服务或磁盘契约（如 `/setting/a7c/look.conf`）。
 2. 模块不出现 `LIBOBJ + 0x...` UI 地址、原生 view action 号或直接写原生内存；需要改原生代码时导出 `a7c_mod_hooks`，由核心统一门禁、安装与回滚；命令型界面导出 `a7c_mod_cmds`，由核心通用命令页渲染。
 3. 不使用 libc/浮点/`__aeabi_*`/线程/阻塞 I/O/VLA/大静态数组；动态内存仅在 `enter` 作用域通过 `a7c_ui_mem_alloc` 申请且不超过 `ram_budget`；控件数不超过描述符预算。
 4. 文案必须三语（静态 `ZVC_TXT_*` 或 `title_register`）；不要在 `/tmp` 热路径写同步日志。
 5. 只允许 `R_ARM_RELATIVE` 重定位、ET_REL/EM_ARM/EABI5；`draw` 仅在 `enter`/`action` 上下文调用。
+6. 触摸交互经 `a7c_ui_hook_add(A7C_HOOK_TOUCH, fn, arg)` 注册（回调运行于 UI 线程，可重绘）；禁止模块直连 libObj 触摸偏移或在未做区域仲裁的 HUD/VIEW 中抢占原厂触摸（docs/40-UI与菜单/51）。
 
 ## 构建与校验
 

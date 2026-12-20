@@ -50,10 +50,12 @@ enum {
 
 static struct {
     ZvcUiLayer ly;
+    ZvcUi *ui;
     void *pool;
     u8 built;
     u32 sel;
     u32 count;
+    int32_t touch_row;
     const A7cUiModule *list[A7C_UI_MAX_MODULES];
 } g_hub;
 
@@ -165,6 +167,18 @@ static char *hub_putu(char *p, u32 v)
     return p;
 }
 
+static u32 hub_top_for(u32 n, u32 sel)
+{
+    u32 top = 0u;
+    if (n > HUB_ROWS) {
+        if (sel >= HUB_ROWS)
+            top = sel - (HUB_ROWS - 1u);
+        if (top > n - HUB_ROWS)
+            top = n - HUB_ROWS;
+    }
+    return top;
+}
+
 static void hub_draw(ZvcUi *ui)
 {
     (void)ui;
@@ -175,13 +189,7 @@ static void hub_draw(ZvcUi *ui)
     if (g_hub.sel >= n)
         g_hub.sel = n ? n - 1u : 0u;
 
-    u32 top = 0u;
-    if (n > HUB_ROWS) {
-        if (g_hub.sel >= HUB_ROWS)
-            top = g_hub.sel - (HUB_ROWS - 1u);
-        if (top > n - HUB_ROWS)
-            top = n - HUB_ROWS;
-    }
+    u32 top = hub_top_for(n, g_hub.sel);
 
     if (n) {
         u32 sy = HUB_LIST_Y + (g_hub.sel - top) * HUB_ROW_STEP;
@@ -213,6 +221,91 @@ static void hub_draw(ZvcUi *ui)
     zvc_ui_label_text(hub_label(HL_COUNT), buf);
 }
 
+static int32_t hub_touch(const ZvcUiTouchEvent *ev, uint32_t arg);
+
+static int32_t hub_activate(ZvcUi *ui)
+{
+    hub_collect();
+    if (g_hub.sel >= g_hub.count)
+        return 0;
+    const A7cUiModule *m = g_hub.list[g_hub.sel];
+    if (!m || m == &zvc_mod_hub)
+        return 0;
+    (void)a7c_ui_hook_del(A7C_HOOK_TOUCH, (void *)hub_touch);
+    zvc_ui_layer_hide(g_hub.ly.layer);
+    if (!zvc_ui_launch(ui, m)) {
+        zvc_ui_layer_show(g_hub.ly.layer);
+        (void)a7c_ui_hook_add(A7C_HOOK_TOUCH, (void *)hub_touch, 0u);
+        return 0;
+    }
+    return 1;
+}
+
+static int32_t hub_touch(const ZvcUiTouchEvent *ev, uint32_t arg)
+{
+    (void)arg;
+    if (!ev || !g_hub.built || !g_hub.ui)
+        return 0;
+    hub_collect();
+    u32 n = g_hub.count;
+    if (!n)
+        return 0;
+    if (g_hub.sel >= n)
+        g_hub.sel = n - 1u;
+    u32 top = hub_top_for(n, g_hub.sel);
+
+    if (ev->phase == ZVC_UI_TOUCH_DOWN) {
+        if (ev->x >= (int16_t)HUB_LIST_X &&
+            ev->x < (int16_t)(HUB_LIST_X + HUB_LIST_W) &&
+            ev->y >= (int16_t)HUB_LIST_Y &&
+            ev->y < (int16_t)(HUB_LIST_Y + HUB_ROWS * HUB_ROW_STEP)) {
+            u32 row = (u32)(ev->y - (int16_t)HUB_LIST_Y) / HUB_ROW_STEP;
+            if (row < HUB_ROWS && top + row < n) {
+                g_hub.sel = top + row;
+                g_hub.touch_row = (int32_t)g_hub.sel;
+                hub_draw(g_hub.ui);
+                return 1;
+            }
+        }
+        g_hub.touch_row = -1;
+        return 0;
+    }
+    if (ev->phase == ZVC_UI_TOUCH_MOVE)
+        return g_hub.touch_row >= 0 ? 1 : 0;
+    if (ev->phase == ZVC_UI_TOUCH_CANCEL) {
+        g_hub.touch_row = -1;
+        return 0;
+    }
+    if (ev->phase != ZVC_UI_TOUCH_UP)
+        return 0;
+
+    int32_t dx = (int32_t)ev->x - (int32_t)ev->sx;
+    int32_t dy = (int32_t)ev->y - (int32_t)ev->sy;
+    int32_t adx = dx < 0 ? -dx : dx;
+    int32_t ady = dy < 0 ? -dy : dy;
+    if (ev->flags & ZVC_UI_TOUCH_FLAG_MOVED) {
+        g_hub.touch_row = -1;
+        if (ady >= 36 && ady > adx) {
+            if (dy < 0) {
+                if (g_hub.sel + 1u < n)
+                    g_hub.sel++;
+            } else {
+                if (g_hub.sel > 0u)
+                    g_hub.sel--;
+            }
+            hub_draw(g_hub.ui);
+        }
+        return 1;
+    }
+    int32_t tr = g_hub.touch_row;
+    g_hub.touch_row = -1;
+    if (tr >= 0 && (u32)tr == g_hub.sel) {
+        (void)hub_activate(g_hub.ui);
+        return 1;
+    }
+    return 0;
+}
+
 static int32_t hub_enter(ZvcUi *ui, uint32_t route)
 {
     (void)route;
@@ -230,7 +323,10 @@ static int32_t hub_enter(ZvcUi *ui, uint32_t route)
         g_hub.built = 1u;
     }
     g_hub.sel = 0u;
+    g_hub.ui = ui;
+    g_hub.touch_row = -1;
     zvc_ui_layer_show(g_hub.ly.layer);
+    (void)a7c_ui_hook_add(A7C_HOOK_TOUCH, (void *)hub_touch, 0u);
     return 1;
 }
 
@@ -250,20 +346,9 @@ static int32_t hub_action(ZvcUi *ui, ZvcUiKey key)
             hub_draw(ui);
         }
         return 1;
-    case ZVC_UI_KEY_OK: {
-        hub_collect();
-        if (g_hub.sel >= g_hub.count)
-            return 1;
-        const A7cUiModule *m = g_hub.list[g_hub.sel];
-        if (!m || m == &zvc_mod_hub)
-            return 1;
-        zvc_ui_layer_hide(g_hub.ly.layer);
-        if (!zvc_ui_launch(ui, m)) {
-            zvc_ui_layer_show(g_hub.ly.layer);
-            return 1;
-        }
+    case ZVC_UI_KEY_OK:
+        (void)hub_activate(ui);
         return 1;
-    }
     case ZVC_UI_KEY_LEFT:
     case ZVC_UI_KEY_RIGHT:
     case ZVC_UI_KEY_DIAL:
@@ -279,6 +364,8 @@ static int32_t hub_action(ZvcUi *ui, ZvcUiKey key)
 static int32_t hub_leave(ZvcUi *ui)
 {
     (void)ui;
+    (void)a7c_ui_hook_del(A7C_HOOK_TOUCH, (void *)hub_touch);
+    g_hub.touch_row = -1;
     if (g_hub.built)
         zvc_ui_layer_hide(g_hub.ly.layer);
     return (int32_t)ZVC_UI_LEAVE_CLOSE_TO_TAB7;

@@ -48,7 +48,7 @@ LAYOUT = [
 # 动机：DCP 自带相机适配矩阵与色调曲线，不必猜 cube 的输入编码域——cube 挂在
 # Edit 显示渲染上会被"二次上色"，彩度整体放大 ~1.9×（见 docs/30-色彩与训练/29 §4）。
 # ZV-E10 的 FL/IN/SH 三款 DCP 未采用：机型 CFA 不同，raw+color-only 实测
-# 偏暗偏灰（Y 0.396 / C 0.075，见 tmp/zv_vs_a7c/dcp_probe.py）。
+# 偏暗偏灰（Y 0.396 / C 0.075，见 new_training_v11/analysis/dcp_probe.py）。
 DCP_ROOT = WORKSPACE / "tools" / "luts" / "a7c2-dcp-profiles"
 MT_DCP = DCP_ROOT / "Fuji-MTriton"
 
@@ -71,7 +71,7 @@ LAYOUT_DCP = [
 
 # Adobe 相机匹配 look：LrC 自带的 ILCE-7CM2 套（ST/PT/NT/FL/IN/SH，Sony 官方 look 的
 # Adobe 实测实现）+ RX1RM3 FL2/FL3 的 look 三标签嫁接件（Adobe 尚未给 A7 系做 FL2/FL3，
-# 见 tmp/zv_vs_a7c/dcp_splice_fl23.py）。DCP 文件在仓库外（Adobe 数据，仅本地使用）：
+# 见 new_training_v11/analysis/dcp_splice_fl23.py）。DCP 文件在仓库外（Adobe 数据，仅本地使用）：
 #   e:\coding\sony\tools\luts\adobe-cameramatching-local\
 # 目标口径：dcp_base=raw + dcp_tone=full（各 look 自带色调曲线；probe 全部彩度自然
 # 落 [V3.2, v4] 带内，无需 ×0.7）。9-16 沿用 MTriton（raw+color-only），17/18 Ricoh。
@@ -216,7 +216,8 @@ LAYOUTS = {"cube": LAYOUT, "dcp": LAYOUT_DCP, "adobe": LAYOUT_ADOBE,
 #   15 PNS  Stuart Sowerby X-Trans III pro_neg_std cube（Edit 渲染 + display 域 cube）
 #   16 Provia lichtzeichner A7C provia DCP（Edit 渲染 + color-only look）
 # 1-8 与 17/18 源与 v14 相同（Sony cube_pp 线性 / GR4 cube 线性）。
-# 逐槽 target-sat / exposure-ev 由驱动脚本 tmp/train_v17.py 传入（单槽调用 fit_18）。
+# 逐槽 target-sat / exposure-ev / cube_base / white_point 已落盘在
+# new_training_v11/variants/v17.json，由 B_fit/run_v17.py 读取后单槽调用 fit_18。
 _LICHT_DCP = WORKSPACE / "tools" / "luts" / "lichtzeichner_Fuji_DCP"
 _SEIM_CUBE = WORKSPACE / "tools" / "luts" / "Seim_Fuji_ClassicNeg_free"
 _STUART_CUBES = WORKSPACE / "tools" / "luts" / "Stuart_Sowerby_Fuji_XTransIII_cubes"

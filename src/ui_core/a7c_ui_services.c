@@ -16,24 +16,26 @@ typedef uint8_t u8;
 typedef uint32_t u32;
 
 /* ================= 动态标题表 ================= */
-#define A7C_TITLE_MAX 32u
+#define A7C_TITLE_MAX 48u
 
 typedef struct {
     const char *cn;
     const char *tw;
     const char *en;
     const void *owner;
+    u8 used;
 } A7cTitleEnt;
 
+/* 固定槽位表：回收只清 used 标记，ID 下标不复位/不移动，保证其它模块动态文案 ID 稳定。 */
 static A7cTitleEnt g_titles[A7C_TITLE_MAX];
-static u32 g_title_count;
+static u32 g_title_count; /* 已使用过的最大槽位高水位 */
 
 /* ================= 钩子节点表 ================= */
 #define A7C_HOOK_MAX 8u
 
 typedef struct {
     u32 kind;
-    A7cUiHookFn fn;
+    void *fn;
     u32 arg;
     const void *owner;
 } A7cHookNode;
@@ -81,7 +83,12 @@ static void owner_pop(void)
 
 static const void *cur_owner(void)
 {
-    return g_load_owner ? g_load_owner : g_active_owner;
+    /* 装载期：a7c_mod_entry 阶段归属镜像 token（供 mod_add 后 retarget）；
+     * mod_add 成功后归属已注册模块 m，保证 a7c_mod_init 内注册的文案/钩子
+     * 在卸载/回滚时能按模块回收。 */
+    if (g_load_owner)
+        return g_load_owner_mod ? (const void *)g_load_owner_mod : g_load_owner;
+    return g_active_owner;
 }
 
 static int str_eq(const char *a, const char *b)
@@ -100,17 +107,29 @@ uint32_t a7c_ui_title_register(const char *cn, const char *tw, const char *en)
         return A7C_UI_TITLE_FAIL;
     for (u32 i = 0; i < g_title_count; i++) {
         const A7cTitleEnt *e = &g_titles[i];
-        if (str_eq(e->cn, cn) && str_eq(e->tw, tw) && str_eq(e->en, en))
+        if (e->used && str_eq(e->cn, cn) && str_eq(e->tw, tw) &&
+            str_eq(e->en, en))
             return (u32)ZVC_TXT_COUNT + i;
     }
-    if (g_title_count >= A7C_TITLE_MAX)
-        return A7C_UI_TITLE_FAIL;
-    A7cTitleEnt *e = &g_titles[g_title_count];
+    u32 slot = g_title_count;
+    for (u32 i = 0; i < g_title_count; i++) {
+        if (!g_titles[i].used) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == g_title_count) {
+        if (g_title_count >= A7C_TITLE_MAX)
+            return A7C_UI_TITLE_FAIL;
+        g_title_count++;
+    }
+    A7cTitleEnt *e = &g_titles[slot];
     e->cn = cn;
     e->tw = tw;
     e->en = en;
     e->owner = cur_owner();
-    return (u32)ZVC_TXT_COUNT + g_title_count++;
+    e->used = 1u;
+    return (u32)ZVC_TXT_COUNT + slot;
 }
 
 int a7c_ui_title_valid(uint32_t id)
@@ -118,7 +137,7 @@ int a7c_ui_title_valid(uint32_t id)
     if (id < (u32)ZVC_TXT_COUNT)
         return 1;
     u32 idx = id - (u32)ZVC_TXT_COUNT;
-    return idx < g_title_count;
+    return idx < g_title_count && g_titles[idx].used;
 }
 
 const char *a7c_ui_text(uint32_t id)
@@ -126,7 +145,7 @@ const char *a7c_ui_text(uint32_t id)
     if (id < (u32)ZVC_TXT_COUNT)
         return zvc_sd_lang_text(id);
     u32 idx = id - (u32)ZVC_TXT_COUNT;
-    if (idx >= g_title_count)
+    if (idx >= g_title_count || !g_titles[idx].used)
         return "";
     const A7cTitleEnt *e = &g_titles[idx];
     int mode = zvc_lang_mode();
@@ -139,21 +158,22 @@ const char *a7c_ui_text(uint32_t id)
 
 static void titles_remove_owner(const void *owner)
 {
-    u32 w = 0;
     for (u32 i = 0; i < g_title_count; i++) {
-        if (g_titles[i].owner == owner)
+        A7cTitleEnt *e = &g_titles[i];
+        if (!e->used || e->owner != owner)
             continue;
-        if (w != i)
-            g_titles[w] = g_titles[i];
-        w++;
+        e->cn = 0;
+        e->tw = 0;
+        e->en = 0;
+        e->owner = 0;
+        e->used = 0u;
     }
-    g_title_count = w;
 }
 
 static void titles_retarget(const void *from, const void *to)
 {
     for (u32 i = 0; i < g_title_count; i++) {
-        if (g_titles[i].owner == from)
+        if (g_titles[i].used && g_titles[i].owner == from)
             g_titles[i].owner = to;
     }
 }
@@ -161,28 +181,28 @@ static void titles_retarget(const void *from, const void *to)
 /* ---------------- 钩子 ---------------- */
 int32_t a7c_ui_hook_add(uint32_t kind, void *fn, uint32_t arg)
 {
-    if (!fn || kind < A7C_HOOK_EVT_PUSH || kind > A7C_HOOK_VIEW_EXIT)
+    if (!fn || kind < A7C_HOOK_EVT_PUSH || kind > A7C_HOOK_TOUCH)
         return -1;
-    A7cUiHookFn cb = (A7cUiHookFn)fn;
     for (u32 i = 0; i < g_hook_count; i++) {
-        if (g_hooks[i].kind == kind && g_hooks[i].fn == cb) {
+        if (g_hooks[i].kind == kind && g_hooks[i].fn == fn) {
             g_hooks[i].arg = arg;
             return 0;
         }
     }
     if (g_hook_count >= A7C_HOOK_MAX)
         return -1;
-    /* 首个同类钩子到达时安装核心唯一跳板；安装失败则拒绝本次注册。 */
+    /* 首个同类钩子到达时安装核心唯一跳板；安装失败则拒绝本次注册。
+     * TOUCH 复用 UI 帧泵站点做按帧轮询（与 FRAME_PUMP 共用唯一跳板）。 */
     if (kind == A7C_HOOK_EVT_PUSH) {
         if (a7c_ui_evt_hook_install() != 0)
             return -1;
-    } else if (kind == A7C_HOOK_FRAME_PUMP) {
+    } else if (kind == A7C_HOOK_FRAME_PUMP || kind == A7C_HOOK_TOUCH) {
         if (a7c_ui_pump_hook_install() != 0)
             return -1;
     }
     A7cHookNode *n = &g_hooks[g_hook_count++];
     n->kind = kind;
-    n->fn = cb;
+    n->fn = fn;
     n->arg = arg;
     n->owner = cur_owner();
     return 0;
@@ -192,11 +212,10 @@ int32_t a7c_ui_hook_del(uint32_t kind, void *fn)
 {
     if (!fn)
         return -1;
-    A7cUiHookFn cb = (A7cUiHookFn)fn;
     const void *me = cur_owner();
     for (u32 i = 0; i < g_hook_count; i++) {
         A7cHookNode *n = &g_hooks[i];
-        if (n->kind != kind || n->fn != cb)
+        if (n->kind != kind || n->fn != fn)
             continue;
         if (me && n->owner && n->owner != me)
             return -1;
@@ -238,7 +257,7 @@ int32_t a7c_ui_hooks_evt_dispatch(uint32_t mgr, uint32_t ev, uint32_t flag)
     for (u32 i = 0; i < g_hook_count && n < A7C_HOOK_MAX; i++) {
         if (g_hooks[i].kind != A7C_HOOK_EVT_PUSH)
             continue;
-        fns[n] = g_hooks[i].fn;
+        fns[n] = (A7cUiHookFn)g_hooks[i].fn;
         args[n] = g_hooks[i].arg;
         owners[n] = g_hooks[i].owner;
         n++;
@@ -262,7 +281,7 @@ void a7c_ui_hooks_pump_dispatch(void)
     for (u32 i = 0; i < g_hook_count && n < A7C_HOOK_MAX; i++) {
         if (g_hooks[i].kind != A7C_HOOK_FRAME_PUMP)
             continue;
-        fns[n] = g_hooks[i].fn;
+        fns[n] = (A7cUiHookFn)g_hooks[i].fn;
         args[n] = g_hooks[i].arg;
         owners[n] = g_hooks[i].owner;
         n++;
@@ -272,6 +291,45 @@ void a7c_ui_hooks_pump_dispatch(void)
         (void)fns[i](0u, 0u, 0u, args[i]);
         owner_pop();
     }
+}
+
+/* 触摸钩子：是否注册、向当前活跃模块分发（返回 1=消费/停止）。 */
+int a7c_ui_hooks_touch_active(void)
+{
+    for (u32 i = 0; i < g_hook_count; i++) {
+        if (g_hooks[i].kind == A7C_HOOK_TOUCH)
+            return 1;
+    }
+    return 0;
+}
+
+int32_t a7c_ui_hooks_touch_dispatch(const ZvcUiTouchEvent *ev)
+{
+    if (!ev)
+        return 0;
+    A7cUiTouchFn fns[A7C_HOOK_MAX];
+    u32 args[A7C_HOOK_MAX];
+    const void *owners[A7C_HOOK_MAX];
+    u32 n = 0;
+    for (u32 i = 0; i < g_hook_count && n < A7C_HOOK_MAX; i++) {
+        if (g_hooks[i].kind != A7C_HOOK_TOUCH)
+            continue;
+        if (g_current_mod && g_hooks[i].owner &&
+            g_hooks[i].owner != (const void *)g_current_mod)
+            continue;
+        fns[n] = (A7cUiTouchFn)g_hooks[i].fn;
+        args[n] = g_hooks[i].arg;
+        owners[n] = g_hooks[i].owner;
+        n++;
+    }
+    for (u32 i = 0; i < n; i++) {
+        owner_push(owners[i]);
+        int32_t rc = fns[i](ev, args[i]);
+        owner_pop();
+        if (rc)
+            return rc;
+    }
+    return 0;
 }
 
 /* 原生 view 五站点同步回调（v4）：首个匹配钩子执行并返回其值。
@@ -288,7 +346,7 @@ int32_t a7c_ui_hooks_view_call(uint32_t kind, uint32_t a, uint32_t b,
             g_hooks[i].owner != (const void *)g_current_mod)
             continue;
         owner_push(g_hooks[i].owner);
-        int32_t rc = g_hooks[i].fn(a, b, c, g_hooks[i].arg);
+        int32_t rc = ((A7cUiHookFn)g_hooks[i].fn)(a, b, c, g_hooks[i].arg);
         owner_pop();
         if (out)
             *out = rc;
@@ -491,75 +549,77 @@ static int id_less(const char *a, const char *b)
     return (unsigned char)*a < (unsigned char)*b;
 }
 
-static int name_eq_ci(const char *a, const char *lit)
-{
-    if (!a || !lit)
-        return 0;
-    while (*lit) {
-        char c = *a++;
-        if (c >= 'a' && c <= 'z')
-            c = (char)(c - 'a' + 'A');
-        char l = *lit++;
-        if (l >= 'a' && l <= 'z')
-            l = (char)(l - 'a' + 'A');
-        if (c != l)
-            return 0;
-    }
-    return *a == 0;
-}
+/* 共享 SD 目录扫描缓冲：本文件模块扫描与 host_svc SD.list 共用一份，
+ * 避免 ui_core / host_svc 各存一份 find_info + ents（约 5.8 KB BSS）。 */
+static uint8_t g_sd_find_info[ZVC_FSYS_FIND_INFO_BYTES]
+    __attribute__((aligned(8)));
+static ZvcFsysListEntry g_sd_ents[A7C_UI_SD_MAX_LIST] __attribute__((aligned(8)));
 
-/* 仅在父目录里确认目标子目录存在，避免对不存在的目录调用 FindFirst
- * （2026-12-17 实机：扫描缺失的 B:/7CM/MODS 导致 im.elf 在 zvc_fsys_list 崩溃）。 */
-static int sd_subdir_exists(const ZvcFsysApi *api, const char *dir,
-                            const char *want, uint8_t *find_info,
-                            ZvcFsysListEntry *ents, uint32_t cap)
+int32_t a7c_ui_sd_scan_shared(const char *dir, uint32_t want, uint32_t *count,
+                              const ZvcFsysListEntry **ents)
 {
-    int n = zvc_fsys_list_dir(api, dir, "*", find_info, ents, (int)cap);
+    const ZvcFsysApi *api = zvc_a7c_fsys_api();
+    if (!api || !zvc_fsys_mounted(api))
+        return -2; /* 未挂载/无 Fsys */
+    if (!dir || !count || !ents || want == 0u)
+        return -1;
+    int n = zvc_fsys_list_dir(api, dir, "*", g_sd_find_info, g_sd_ents,
+                              (int)A7C_UI_SD_MAX_LIST);
     if (n < 0)
         return -1;
-    int lim = n < (int)cap ? n : (int)cap;
-    for (int i = 0; i < lim; i++) {
-        const ZvcFsysListEntry *e = &ents[i];
-        if (!(e->attr & ZVC_FSYS_ATTR_DIR))
-            continue;
-        if (name_eq_ci(e->short_name, want) || name_eq_ci(e->name, want))
-            return 1;
-    }
+    uint32_t cnt = (uint32_t)n;
+    if (cnt > A7C_UI_SD_MAX_LIST)
+        cnt = A7C_UI_SD_MAX_LIST;
+    if (cnt > want)
+        cnt = want;
+    *count = cnt;
+    *ents = g_sd_ents;
     return 0;
 }
 
+int32_t a7c_ui_sd_subdir_exists(const char *parent, const char *want)
+{
+    const ZvcFsysApi *api = zvc_a7c_fsys_api();
+    if (!api || !zvc_fsys_mounted(api))
+        return -1;
+    if (!parent || !want)
+        return -1;
+    return zvc_fsys_find_entry(api, parent, want, 1, g_sd_find_info);
+}
+
+/* 仅在父目录里确认目标子目录存在，避免对不存在的目录调用 FindFirst
+ * （2026-12-17 实机：扫描缺失的 B:/7CM/MODS 导致 im.elf 在 zvc_fsys_list 崩溃）。
+ * 使用无输出容量上限的目录项扫描，父目录条目超过扫描上限也不会漏检。
+ * 扫描缓冲与 SD 服务 list 共享（a7c_ui_sd_*，省去本文件一份 5.8 KB 静态 BSS）。 */
 static int32_t dev_list_mods(void *ctx, A7cModFileEnt *out, uint32_t max)
 {
     (void)ctx;
     const ZvcFsysApi *api = zvc_a7c_fsys_api();
     if (!api || !zvc_fsys_mounted(api))
         return -1;
-    static uint8_t find_info[ZVC_FSYS_FIND_INFO_BYTES]
-        __attribute__((aligned(8)));
-    static ZvcFsysListEntry ents[A7C_MOD_SCAN_LIMIT]
-        __attribute__((aligned(8)));
-    int pr = sd_subdir_exists(api, "B:/", "7CM", find_info, ents,
-                              A7C_MOD_SCAN_LIMIT);
+    int pr = a7c_ui_sd_subdir_exists("B:/", "7CM");
     if (pr < 0)
         return -2;
     if (!pr)
         return 0;
-    pr = sd_subdir_exists(api, "B:/7CM", "MODS", find_info, ents,
-                          A7C_MOD_SCAN_LIMIT);
+    pr = a7c_ui_sd_subdir_exists("B:/7CM", "MODS");
     if (pr < 0)
         return -2;
     if (!pr)
         return 0;
     /* 目录已确认存在；通配保持 "*"（复用已在实机验证的 SD 导入路径），
      * 扩展名由本函数按后缀自行过滤。 */
-    int n = zvc_fsys_list_dir(api, A7C_MOD_DIR, "*", find_info, ents,
-                              (int)A7C_MOD_SCAN_LIMIT);
-    if (n < 0)
+    uint32_t n = 0u;
+    const ZvcFsysListEntry *ents = 0;
+    if (a7c_ui_sd_scan_shared(A7C_MOD_DIR, (uint32_t)A7C_MOD_SCAN_LIMIT,
+                              &n, &ents) != 0)
         return -2;
-    int lim = n < (int)A7C_MOD_SCAN_LIMIT ? n : (int)A7C_MOD_SCAN_LIMIT;
-    static A7cModFileEnt sorted[A7C_MOD_SCAN_LIMIT];
-    u32 cnt = 0;
-    for (int i = 0; i < lim; i++) {
+    uint32_t lim = max < A7C_MOD_SCAN_LIMIT ? max : (uint32_t)A7C_MOD_SCAN_LIMIT;
+    if (lim == 0u)
+        return 0;
+    /* 直接按 id 升序插入调用方 out[]，只保留最小的 lim 个。 */
+    uint32_t cnt = 0u;
+    for (uint32_t i = 0; i < n; i++) {
         const ZvcFsysListEntry *e = &ents[i];
         if (e->attr & ZVC_FSYS_ATTR_DIR)
             continue;
@@ -574,19 +634,18 @@ static int32_t dev_list_mods(void *ctx, A7cModFileEnt *out, uint32_t max)
             ent.size = 0xFFFFFFFFu;
         else
             ent.size = (u32)e->size;
-        /* 按 id 升序插入；截断到 max 个最小的 id。 */
-        u32 j = cnt;
-        while (j > 0u && id_less(ent.id, sorted[j - 1u].id)) {
-            sorted[j] = sorted[j - 1u];
+        if (cnt >= lim && !id_less(ent.id, out[lim - 1u].id))
+            continue;
+        u32 j = cnt < lim ? cnt : (lim - 1u);
+        while (j > 0u && id_less(ent.id, out[j - 1u].id)) {
+            out[j] = out[j - 1u];
             j--;
         }
-        sorted[j] = ent;
-        cnt++;
+        out[j] = ent;
+        if (cnt < lim)
+            cnt++;
     }
-    u32 ret = cnt < max ? cnt : max;
-    for (u32 i = 0; i < ret; i++)
-        out[i] = sorted[i];
-    return (int32_t)ret;
+    return (int32_t)cnt;
 }
 
 static int32_t dev_read_mod(void *ctx, const char *id, uint8_t *buf, uint32_t cap)
@@ -604,14 +663,20 @@ static int32_t dev_read_mod(void *ctx, const char *id, uint8_t *buf, uint32_t ca
     }
     for (u32 i = 0; id[i] && p < ZVC_FSYS_PATH_MAX - 6u; i++)
         path[p++] = id[i];
-    const char *suf = ".7CM";
-    for (u32 i = 0; suf[i]; i++)
-        path[p++] = suf[i];
-    path[p] = 0;
-    uint32_t len = 0;
-    if (zvc_fsys_read_file(api, path, buf, cap, &len) != ZVC_FSYS_OK)
-        return -1;
-    return (int32_t)len;
+    u32 base = p;
+    /* 扩展名大小写不敏感过滤；读取优先 .7CM，失败回退 .7cm（docs/40-UI与菜单/42 §5）。 */
+    static const char *const suffixes[2] = {".7CM", ".7cm"};
+    for (u32 k = 0; k < 2u; k++) {
+        p = base;
+        const char *suf = suffixes[k];
+        for (u32 i = 0; suf[i] && p < ZVC_FSYS_PATH_MAX - 1u; i++)
+            path[p++] = suf[i];
+        path[p] = 0;
+        uint32_t len = 0;
+        if (zvc_fsys_read_file(api, path, buf, cap, &len) == ZVC_FSYS_OK)
+            return (int32_t)len;
+    }
+    return -1;
 }
 
 static uint8_t *dev_map_tmp(void *ctx, uint32_t size)

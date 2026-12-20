@@ -1,10 +1,25 @@
 # A7C 训练管线架构笔记（对照 M4）
 
-本文是 `new_training/` 的架构说明与差距清单，不是使用手册。使用方式见 `README.md`。
+本文是 `new_training_v11/` 的架构说明与差距清单，不是使用手册。使用方式见 `README.md`。
 
 目标：最终从 DCP 或 `.cube` 训练出机内可承载的参数包
 （`matrix_q10` + `gamma96` + `coef8` + 405 网格），Imaging Edge Edit 只作为模型常量来源，
 不再作为验收中心。
+
+## 0. 现行主线（2026-12-19）
+
+- **`new_training_v11/` 是 v11–v17 的现行训练主线**；`new_training/` 停在 v10 之前（无
+  `snap-v12`/`src18-fuji`/`newsrc-v17` 布局与后续审计/门禁模块），仅作历史目录并持有
+  `vendor/` 二进制（v11 本地经 junction 复用，公开快照不含）。
+- 布局：`cube`、`dcp`、`adobe`、`adobe-gr4`（v1–v10）；`snap-v12`（v12–v14）；`src18-fuji`（v15/v16）；
+  `newsrc-v17`（v17，富士 9–16 换 lichtzeichner/Seim/MTriton/Stuart 新源）。
+- 预设与参数：`B_fit/run_18.py` 的 `VARIANTS` 固化 v4–v16；**v17 参数落盘在
+  `variants/v17.json`**，由 `B_fit/run_v17.py` 驱动。当前发布包是 v17 混合基线
+  （槽 1–8 取 v14、槽 9–18 取 v17），见 `looks/README.md` 与 `docs/30-色彩与训练/31` §8.6。
+- v11 起新增的主要能力：`--cube-base auto` 按作者域逐槽选基座、`--base-matrix` 基座标定、
+  DCP raw 物理约束与 `--base-dcp`、`--scene-map auto`、`--holdout auto`、`target_audit`、
+  `meta_gate`、`grid_refine`（ΔE00 网格精修）与端点指标 `quality_gate`；网格默认
+  `grid_model=nonlinear`。
 
 ## 1. 分层
 
@@ -12,8 +27,8 @@
 |---|---|---|---|
 | 数据 | 场景组级 train/dev/test，像素不跨组 | `pipeline/split.py` | 已完成 |
 | 前向模型（冻结） | camera-linear → 四段模型 → display sRGB | `pipeline/forward.py`、`edit_truth.py` | 已完成 |
-| 目标 | `.cube` / DCP look → 目标 display sRGB | `pipeline/targets.py` | 已完成（`--white-point` 曝光锚点已接） |
-| 拟合 | coef8 + 405 网格整数解 + 联合 ΔE00 polish | `pipeline/fit.py`、`pipeline/basefit.py`、`pipeline/jointfit.py`、`pipeline/intsearch.py` | 已完成（基座重训仅 P1 诊断） |
+| 目标 | `.cube` / DCP look → 目标 display sRGB；支持 `cube_base edit/linear`、`dcp_base edit/raw`、`base-matrix`、目标自检 | `pipeline/targets.py`、`pipeline/target_audit.py` | 已完成（`--white-point` 曝光锚点；`--holdout` 留出集） |
+| 拟合 | coef8 + 405 网格整数解 + 联合 ΔE00 polish + `grid_refine` 网格精修 | `pipeline/fit.py`、`pipeline/basefit.py`、`pipeline/jointfit.py`、`pipeline/intsearch.py`、`pipeline/grid_refine.py` | 已完成（基座重训仅 P1 诊断；`grid_model` 默认 `nonlinear`） |
 | 正式重放 | 导出 → 重读 → encode → 129³ → 复测 | `pipeline/replay.py`（2156B v1 / 2204B v2 条目） | 已完成 |
 | 指标 | ΔE00 为主 + 子集 + 资格判定 | `pipeline/metrics.py` | 已完成 |
 | 记录 | 包哈希、git 状态、输入/目标 SHA256、数据划分、逐组指标 | `pipeline/manifest.py` | 已完成 |
@@ -83,6 +98,12 @@
 v8 旧包训练域是 0.513957，比值 2.055705×；换算推导与实机数据见 `docs/30-色彩与训练/14` §6.11。
 不同 white point 训出的包不能直接横向比较，重训/打包前先确认域一致。
 
+**v11 起的基座与门禁**：`--cube-base auto` 按 `look_layout.SLOT_DOMAIN` / `LAYOUT_CUBE_BASE`
+逐槽决定 cube 挂 camera-linear（`linear`）还是 Edit 渲染（`edit`）；`--base-matrix` 可加载
+`calibration/a7c_base_matrix.json` 标定相机基色（默认 identity）；`target_audit` 在目标入口检查
+灰阶/Log 曲线，`meta_gate` 在 fit_18 读取元数据阶段拦截滑块/DRO 等异常帧，`--holdout auto`
+解析 `baseline/holdout_2026` 作为只报告不训练的留出集。
+
 `full` 语义已修正：新基座没有前置 tone，ProfileToneCurve 只在 DCP 渲染里作用一次。
 `display/linear` 两种 cube 输入仍隐含「白平衡 camera-linear ≈ 线性 sRGB」的近似（非 DCP
 路径），这是显式假设，不是遗漏：target 构建时会发 warning。DCP 路径把 ColorMatrix 归一化
@@ -96,10 +117,10 @@ v8 旧包训练域是 0.513957，比值 2.055705×；换算推导与实机数据
 3. 无正则连续解取整作为备选；只有它在 dev 上领先超过 1e-4 ΔE 才替换。
 4. 网格按节点限幅硬投影。
 
-**与旧管线的差距**：v8 的 `training/retrain_18.py` 在 IRLS 之后还有 `refine_grid_de00`，
-用 L-BFGS-B 直接对 405×3 整数网格做 ΔE00 精修；`pipeline/fit.py` 目前没有这一层，
-只有加权最小二乘 + 平滑 + 整数搜索。实测这是重训版在高饱和场景落后 v8 的主要原因
-（pilot：非线性格点高 C* ΔE76 3.74 vs v8 1.41），见 `TODO.md` P1。
+**网格 ΔE00 精修**：`pipeline/grid_refine.py` 已移植旧管线 `refine_grid_de00` 的 L-BFGS-B
+直接 ΔE00 精修，经 `--refine-grid`（`fit_target`/`fit_18`，默认 0 关闭）启用；
+v11–v17 的基线命令均未启用精修，仍以加权最小二乘 + 平滑 + 整数搜索为主。
+是否对 v17 的弱项槽开启精修需作为独立 A/B，见 `TODO.md`。
 
 整数搜索（`pipeline/intsearch.py`）已实现，替代逐节点取整：
 
@@ -186,7 +207,7 @@ coef8 在 `pipeline.fit.fit_coef8` 内已裁剪到容器范围 `[-256,255]/[0,25
     2. 重跑 `fit_coef8_wb.py`：轴 = `y_tung - y_day` 重新投影，t 端点恒为 0/1；
     3. 用 `--extra` 看真实帧的 t 与 off-axis：t 越出 [0,1] 或 off 偏大即新增端点。
   - E4（已完成）：`fit_target --scene-map` 按场景并组；`fit_coef8_wb --groups` 把 WB 组
-    端点外置为 JSON；`requirements.txt` 补 numpy/scipy；`new_training/tests` 加 pytest
+    端点外置为 JSON；`requirements.txt` 补 numpy/scipy；`new_training_v11/tests` 加 pytest
     快速回路（网格置换 round-trip、split 整组规则、design 形状）。
   - E5（已完成）：cube/DCP 曝光假设显式校验——见第 4 节与第 10 节。
   - E6（已完成）：manifest 增加 `provenance`：git commit + dirty、每个输入 ARW 的
@@ -218,9 +239,9 @@ coef8 在 `pipeline.fit.fit_coef8` 内已裁剪到容器范围 `[-256,255]/[0,25
   test 已不是单组，但 2 组仍只够发现大方向错误，probe 级小差异不要当真。
   想判断 C 阶段收益，应继续补场景帧而不是反复切分。
 - 网格限幅非均匀，触顶时应先测原生方向余量，再决定调基座还是接受瓶颈。
-- **网格缺少 ΔE00 精修**：`pipeline/fit.py` 只做加权最小二乘 + 平滑 + 整数搜索，
-  v8 旧管线还有 `refine_grid_de00`（L-BFGS-B 直接以 ΔE00 修 405×3）。这是新管线
-  在高饱和场景落后 v8 的结构性短板，不是数据域问题（见 §5、`TODO.md` P1）。
+- **网格 ΔE00 精修默认关闭**：`pipeline/grid_refine.py` 已提供 `--refine-grid`，但
+  v11–v17 基线均未启用，主干仍是加权最小二乘 + 平滑 + 整数搜索；高饱和场景是否因此
+  仍有短板需单独 A/B（见 §5、`TODO.md`）。
 - **训练域与设备域必须显式对齐**：v8 训练域白点 0.513957、设备域 0.250015（2.055705×）。
   换域但不换算 stage1 矩阵会造成整包偏亮/偏暗（`v8_rot` 偏暗即此原因）；打包前核对
   manifest / 配方里的 `white_point`，跨包比较前先确认域一致。

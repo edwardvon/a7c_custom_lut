@@ -10,7 +10,7 @@
 #include <stdint.h>
 #include "zvc_ui.h"
 #include "zvc_ui_widget.h"
-#include "../fl4_kmod/dyn_look.h"
+#include "../zvc_look_adjust.h"
 
 /* 宿主 ABI 版本：v7（2026-12-18）起容器声明的是「模块编译所用 Host 视图 ABI」，
  * 装载器按该 ABI 提供只读兼容视图（v5=184 B / v6=200 B 遗留 / v7=188 B），
@@ -64,6 +64,9 @@
 #define A7C_HOOK_VIEW_RENDER 5u /* fn(view, 0, 0, arg) -> 1=跳过原绘制 */
 #define A7C_HOOK_VIEW_SETVIS 6u /* fn(view, row, on, arg) -> 返回值 */
 #define A7C_HOOK_VIEW_EXIT   7u /* fn(view, 0, 0, arg) -> 忽略 */
+/* v7：触摸事件钩子（仅当前活跃模块的节点参与分发；UI 线程回调）。
+ * 回调类型为 A7cUiTouchFn（与 A7cUiHookFn 不同），返回 1 消费、0 继续。 */
+#define A7C_HOOK_TOUCH       8u
 
 /* 模块声明 page7 入口（可选导出对象 a7c_mod_page7，GLOBAL DEFAULT OBJECT，v5）。
  * title：zvc_lang 文本 ID（静态 ZVC_TXT_* 或模块 title_register 返回值）；
@@ -190,6 +193,10 @@ _Static_assert(sizeof(A7cCmdDef) == 260u, "A7cCmdDef ABI size");
 /* 钩子回调（输入线程）：evt_push 返回非 0 表示吞掉本次事件；frame_pump 返回值忽略。 */
 typedef int32_t (*A7cUiHookFn)(uint32_t mgr, uint32_t ev, uint32_t flag, uint32_t arg);
 
+/* 触摸钩子回调（UI 线程，经 A7C_HOOK_TOUCH 注册）：返回 1 消费、0 继续。
+ * 回调内可更新模块状态并重绘控件（属于 UI 线程合法上下文）。 */
+typedef int32_t (*A7cUiTouchFn)(const ZvcUiTouchEvent *ev, uint32_t arg);
+
 /* ---------------- 业务服务组 v2（docs/40-UI与菜单/42 §7.1）：共享 LUT 状态与包存储 ----------------
  * 宿主是 pack_store/pack_import/g_lv 的唯一状态所有者；模块不得持有这些服务的
  * 内部指针，只做即时调用（大缓冲/缓存由宿主在调用内临时映射并回收）。 */
@@ -251,6 +258,11 @@ enum {
 #define A7C_UI_SVC_KMOD 0x0006u /* 通用内核模块加载/控制通道（A7cUiKmodVt） */
 #define A7C_UI_SVC_MEM  0x0007u /* 进程内存/临时工作区原语（A7cUiMemVt） */
 #define A7C_UI_SVC_HOOK 0x0008u /* 声明式原生钩子运行期控制（A7cUiHookSvcVt） */
+#define A7C_UI_SVC_PROC 0x0009u /* 通用进程启动/存活/信号（A7cUiProcVt） */
+#define A7C_UI_SVC_TOUCH 0x000Au /* 触摸屏原始状态（A7cUiTouchVt，v1） */
+#define A7C_UI_SVC_WIDGET 0x000Bu /* 控件几何热更新（A7cUiWidgetVt，v1） */
+#define A7C_UI_SVC_NET  0x000Cu /* 通用 TCP socket 原语（A7cUiNetVt，v1） */
+#define A7C_UI_SVC_PM   0x000Du /* 电源管理原语（A7cUiPmVt，v1） */
 
 typedef struct A7cUiService {
     uint32_t id;
@@ -372,6 +384,100 @@ typedef struct A7cUiHookSvcVt {
     int32_t (*enable)(uint32_t index, uint32_t on);
     int32_t (*state)(uint32_t index);
 } A7cUiHookSvcVt;
+
+/* --- PROC v1（通用进程原语，宿主内部用裸 syscall 实现） ---
+ * spawn：按绝对路径拉起常驻子进程（宿主 double-fork + setsid + 关闭继承 fd +
+ *   stdin/stdout/stderr -> /dev/null），argv/envp 以 NULL 结尾，可传 NULL 使用默认环境；
+ *   成功返回 A7C_UI_PROC_OK 并写 *out_pid（detached daemon pid）。模块不得阻塞等待子进程。
+ * alive：pid>0 且进程存在（可发信号）返回 1，否则 0。
+ * kill：发送信号（sig=15/9 等），成功 0。
+ * chmod：修改文件权限位（如 FS v2 在 vfat/posix_attr 上写出的可执行文件需补 0755）。 */
+#define A7C_UI_PROC_OK        0
+#define A7C_UI_PROC_ERR_ARG  (-1)
+#define A7C_UI_PROC_ERR_FAIL (-2)
+typedef struct A7cUiProcVt {
+    int32_t (*spawn)(const char *path, const char *const *argv,
+                     const char *const *envp, int32_t *out_pid);
+    int32_t (*alive)(int32_t pid);
+    int32_t (*kill)(int32_t pid, int32_t sig);
+    int32_t (*chmod)(const char *path, uint32_t mode);
+} A7cUiProcVt;
+
+/* --- TOUCH v1（触摸屏原始状态；核心轮询后归一化为 ZvcUiTouchEvent 分发） ---
+ * poll 返回 A7C_UI_TOUCH_OK 时 out 有效：x/y 为屏幕像素坐标（0..639/0..479，
+ * 无有效坐标时 -1/-1），down=1 表示手指接触中（固件 state==5）。
+ * 不提供阻塞等待/中断回调；核心在 UI 帧泵中按帧轮询并自行做按下/移动/抬起归一化。 */
+#define A7C_UI_TOUCH_MAX_X 640u
+#define A7C_UI_TOUCH_MAX_Y 480u
+#define A7C_UI_TOUCH_OK          0
+#define A7C_UI_TOUCH_ERR_ARG    (-1)
+#define A7C_UI_TOUCH_ERR_UNAVAIL (-2)
+#define A7C_UI_TOUCH_TAP_SLOP   20 /* 判定 tap 的最大位移（px） */
+
+typedef struct A7cUiTouchRaw {
+    int16_t x;
+    int16_t y;
+    uint32_t down;     /* 1=接触中，0=抬起/无触摸 */
+    uint32_t reserved;
+} A7cUiTouchRaw;
+
+typedef struct A7cUiTouchVt {
+    int32_t (*poll)(A7cUiTouchRaw *out);
+} A7cUiTouchVt;
+
+/* --- WIDGET v1（控件几何热更新；不改 A7cUiHost 布局/ABI） ---
+ * label_rect_i 与 zvc_ui_panel_rect_i 对称：在 enter/action/draw 上下文内
+ * 重设已有 Label 的位置与尺寸（用于密码键盘等动态布局）；不改对齐/字体/文本。*/
+typedef struct A7cUiWidgetVt {
+    void (*label_rect_i)(void *p, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+} A7cUiWidgetVt;
+
+/* --- NET v1（通用非阻塞 TCP socket 原语；宿主内部用裸 syscall 实现） ---
+ * 全部非阻塞、无内部线程/无等待，模块在 FRAME_PUMP 状态机中循环推进：
+ *   listen_tcp(port)：绑定 0.0.0.0:port 并 listen；返回 listener fd（>=0）或负错误码；
+ *   accept(lfd)：有连接返回 conn fd（>=0），无连接返回 A7C_UI_NET_AGAIN；
+ *   recv(cfd,buf,cap)：>0 字节数；0=对端关闭；负为错误码（无数据 A7C_UI_NET_AGAIN）；
+ *   send(cfd,buf,len)：>0 已发送字节数；负为错误码（不触发 SIGPIPE）；
+ *   close_fd(fd)：关闭 listener 或 conn；成功 0；
+ *   local_ip(buf,cap)：写本机 wlan0 IPv4 文本；1=已写，0=无地址（空串），负=错误；
+ *   status(fd,*flags)：0 成功并写 A7C_UI_NET_FLAG_*；负=错误。 */
+#define A7C_UI_NET_FLAG_READABLE    1u
+#define A7C_UI_NET_FLAG_WRITABLE    2u
+#define A7C_UI_NET_FLAG_PEER_CLOSED 4u
+#define A7C_UI_NET_AGAIN          (-2)
+#define A7C_UI_NET_ERR_ARG        (-1)
+#define A7C_UI_NET_ERR_INUSE      (-3)
+#define A7C_UI_NET_ERR_DENIED     (-4)
+#define A7C_UI_NET_ERR_IO         (-5)
+
+typedef struct A7cUiNetVt {
+    int32_t (*listen_tcp)(uint32_t port);
+    int32_t (*accept)(int32_t lfd);
+    int32_t (*recv)(int32_t cfd, void *buf, uint32_t cap);
+    int32_t (*send)(int32_t cfd, const void *buf, uint32_t len);
+    int32_t (*close_fd)(int32_t fd);
+    int32_t (*local_ip)(char *buf, uint32_t cap);
+    int32_t (*status)(int32_t fd, uint32_t *flags);
+} A7cUiNetVt;
+
+/* --- PM v1（休眠协调与自动关机抑制原语） ---
+ * suspend_guard_install：宿主在固件 WLAN 资源挂起/恢复回调入口安装保护钩子
+ * （A7C 2.02 libWlanResource.so 的 wlanResource_sus/res）：休眠前通知外部
+ * daemon 停掉自建 supplicant 再让 WLAN 收尾，恢复后通知 daemon 重新联网，
+ * 使相机保持正常自动休眠/唤醒能力。幂等；0=已安装，负=错误。
+ * auto_poweroff_inhibit/release：连接期间禁止/恢复相机自动关机（会调用
+ * 固件 libNetService 的 NsMiscMssDisable/EnableAutoPowerOff，对齐原生电脑
+ * 遥控行为）；仅当模块配置明确关闭“连接后允许休眠”时使用。服务缺失时
+ * 模块判空降级。 */
+#define A7C_UI_PM_OK           0
+#define A7C_UI_PM_ERR_UNAVAIL (-1)
+#define A7C_UI_PM_ERR_FAIL    (-2)
+
+typedef struct A7cUiPmVt {
+    int32_t (*suspend_guard_install)(void);
+    int32_t (*auto_poweroff_inhibit)(void);
+    int32_t (*auto_poweroff_release)(void);
+} A7cUiPmVt;
 
 /* --- TIME v1 --- */
 typedef struct A7cUiTimeVt {

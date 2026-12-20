@@ -76,25 +76,39 @@ static long zvc_uptime_seconds(void) {
     return i ? v : -1;
 }
 
-/* tmpfs storage exists only if /proc/mounts shows /tmp_network with type tmpfs. */
+/* tmpfs storage exists only if /proc/mounts shows /tmp_network with type tmpfs.
+ * 流式按行扫描（栈上 384 B 读块 + 192 B 行缓冲），不再占 4 KB 常驻 .bss。 */
 static int zvc_tmpfs_network_ready(void) {
-    static char buf[4096];
+    char buf[384];
+    char line[192];
+    long ll = 0;
     long fd = sc(SYS_OPEN, (long)ZVC_MOUNTS_PATH, O_RDONLY, 0, 0);
     if (fd < 0) return 0;
-    long n = sc(SYS_READ, fd, (long)buf, sizeof(buf) - 1, 0);
-    sc(SYS_CLOSE, fd, 0, 0, 0);
-    if (n <= 0) return 0;
-    long i = 0;
-    while (i < n) {
-        long start = i;
-        while (i < n && buf[i] != '\n') i++;
-        long len = i - start;
-        if (zvc_has(buf + start, len, "/tmp_network ") &&
-            zvc_has(buf + start, len, "tmpfs"))
-            return 1;
-        i++;
+    int hit = 0;
+    for (;;) {
+        long n = sc(SYS_READ, fd, (long)buf, (long)sizeof(buf), 0);
+        if (n <= 0) break;
+        for (long i = 0; i < n; i++) {
+            char ch = buf[i];
+            if (ch != '\n') {
+                if (ll < (long)sizeof(line) - 1)
+                    line[ll++] = ch;
+                continue;
+            }
+            if (zvc_has(line, ll, "/tmp_network ") &&
+                zvc_has(line, ll, "tmpfs")) {
+                hit = 1;
+                break;
+            }
+            ll = 0;
+        }
+        if (hit) break;
     }
-    return 0;
+    if (!hit && ll > 0 &&
+        zvc_has(line, ll, "/tmp_network ") && zvc_has(line, ll, "tmpfs"))
+        hit = 1;
+    sc(SYS_CLOSE, fd, 0, 0, 0);
+    return hit;
 }
 
 static int zvc_path_opens(const char *path) {

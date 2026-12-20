@@ -8,8 +8,8 @@
 
 | 模块 id | SD 文件 | 源码 | 策略 | 形态 / page7 入口 | 资源预算 | 当前容器 / md5 | 说明文档 |
 |---|---|---|---|---|---:|---|---|
-| `lutsel` | `LUTSEL.7CM` | `src/mods/lutsel/` | **boot**（`flags=1`，导出 `a7c_mod_init`） | `VIEW`「LUT选择」route=1 order=10 | 4096 | 30732 B / `f8e203ca96167c1f9031d7b80162f7c2` | [lutsel/README.md](lutsel/README.md) |
-| `lutmgr` | `LUTMGR.7CM` | `src/mods/lutmgr/` | on_demand | `PAGE`「LUT管理」route=0 order=20 | 12288 | 25964 B / `fe2c0d6866f1f7d6c115a61bbb473332` | [lutmgr/README.md](lutmgr/README.md) |
+| `lutsel` | `LUTSEL.7CM` | `src/mods/lutsel/` | **boot**（`flags=1`，导出 `a7c_mod_init`） | `VIEW`「LUT选择」route=1 order=10 | 4096 | 32172 B / `b03e7e2a4580a3c5e627ff22e0e8734b` | [lutsel/README.md](lutsel/README.md) |
+| `lutmgr` | `LUTMGR.7CM` | `src/mods/lutmgr/` | on_demand | `PAGE`「LUT管理」route=0 order=20 | 12288 | 27964 B / `5c6dbca7c8fa6cc0c7783787f1efe527` | [lutmgr/README.md](lutmgr/README.md) |
 | `lcd_cal` | `LCDCAL.7CM` | `src/mods/lcd_cal/` | on_demand | `HUD` / page7「LCD校准」PAGE order=30 | 0 | 21464 B / `0194186155ae3b466c3b8b846d332529` | [lcd_cal/README.md](lcd_cal/README.md) |
 | `wifi_shell` | `WIFI.7CM` | `src/mods/wifi_shell/` | on_demand | `PAGE` / page7「Wi-Fi」route=0 order=40 | 12288 | 33340 B / `3765e9d9aba37cae59ebff94139af33f` | [wifi_shell/README.md](wifi_shell/README.md) |
 
@@ -26,10 +26,14 @@
 1. **接入形态**：先按 [42 §8](../../docs/40-UI与菜单/42-自绘模块动态加载与解耦方案.md) 选型
    （A 自带后端 PAGE / B 共享服务 / C 取景 HUD / D 原生 VIEW 接管 / E 命令型 CMD）；描述符为 44 B
    `A7cUiModule`，可选导出 `a7c_mod_page7`、`a7c_mod_init`、`a7c_mod_hooks`、`a7c_mod_cmds`。
+   触屏交互可选：在 `enter` 注册 `a7c_ui_hook_add(A7C_HOOK_TOUCH, fn, arg)`、`leave` 摘除，核心帧泵轮询
+   `TOUCH(0x000A,v1)` 后只向当前活跃模块分发 `ZvcUiTouchEvent`；`PAGE`/`CMD` 自绘整页默认可安全使用，
+   `HUD`/`VIEW` 须先做区域白名单/原生触摸仲裁，详见 [51](../../docs/40-UI与菜单/51-触屏事件接入与自绘触摸交互方案.md)。
 2. **依赖声明**：用 v7 通用服务时在模块内声明 `#define A7C_UI_MOD_SERVICES {{服务ID, 最低版本}, ...}`；
    运行期通过 `a7c_ui_service_get()` 判空调用，不直接做文件/网络 I/O。
-3. **红线**：只 include `ui_core` 公共头（`zvc_ui.h`/`zvc_ui_widget.h`/`a7c_ui_mod.h`），不互相 include/调用；
-   不用 libc/浮点/线程/阻塞 I/O/VLA；动态内存仅 `a7c_ui_mem_alloc` 且不超 `ram_budget`；
+3. **红线**：只 include `ui_core` 公共头（`zvc_ui.h`/`zvc_ui_widget.h`/`zvc_ui_theme.h`/`a7c_ui_mod.h`）及
+   checker 白名单内的共享头（`src/zvc_lang.h` 等，见 [docs/41 §1](../../docs/40-UI与菜单/41-自绘菜单模块接口说明.md)），
+   不互相 include/调用；不用 libc/浮点/线程/阻塞 I/O/VLA；动态内存仅 `a7c_ui_mem_alloc` 且不超 `ram_budget`；
    文案三语（`ZVC_TXT_*` 或 `title_register`）；控件数不超描述符预算。
 4. **构建**：
    ```powershell

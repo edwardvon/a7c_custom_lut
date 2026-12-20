@@ -26,6 +26,17 @@ char g_sel_code[NUM_SLOTS][5];
 ZvcBundleMeta g_sel_meta;
 char g_sel_path[96];
 
+/* FL4 初始目录提交后封存，后续切包必须走 HOT 协议；LUTSEL 记录上次成功提交的
+ * 摘要作为 HOT_BEGIN 的旧摘要（KMOD 控制通道无法回读摘要）。 */
+static uint32_t g_fl4_digest;
+static uint8_t g_fl4_sealed;
+/* 重载失败回滚用：更新 FL4 catalog 前暂存原模块状态，保证 UI 元数据与内核一致。 */
+static LvState s_sel_bak;
+static ZvcBundleMeta s_meta_bak;
+static char s_code_bak[NUM_SLOTS][5];
+static char s_path_bak[96];
+static ZvcBundleMeta s_cand_meta;
+
 static void zb(void *p, u32 n)
 {
     u8 *d = (u8 *)p;
@@ -39,6 +50,36 @@ static void zc(void *d, const void *s, u32 n)
     const u8 *b = (const u8 *)s;
     for (u32 i = 0; i < n; i++)
         a[i] = b[i];
+}
+
+static void copy_str_bounded(char *dst, u32 cap, const char *src)
+{
+    u32 i = 0u;
+    if (!dst || !cap)
+        return;
+    if (src) {
+        while (src[i] && i + 1u < cap) {
+            dst[i] = src[i];
+            i++;
+        }
+    }
+    dst[i] = 0;
+}
+
+static void backup_state(void)
+{
+    zc(&s_sel_bak, &g_sel, (u32)sizeof(g_sel));
+    zc(&s_meta_bak, &g_sel_meta, (u32)sizeof(g_sel_meta));
+    zc(s_code_bak, g_sel_code, (u32)sizeof(g_sel_code));
+    zc(s_path_bak, g_sel_path, (u32)sizeof(g_sel_path));
+}
+
+static void restore_state(void)
+{
+    zc(&g_sel, &s_sel_bak, (u32)sizeof(g_sel));
+    zc(&g_sel_meta, &s_meta_bak, (u32)sizeof(g_sel_meta));
+    zc(g_sel_code, s_code_bak, (u32)sizeof(g_sel_code));
+    zc(g_sel_path, s_path_bak, (u32)sizeof(g_sel_path));
 }
 
 static u32 zlen(const char *s)
@@ -321,21 +362,60 @@ static u32 looks_digest(const u8 *looks, u32 cnt, u32 esz)
     return zvc_crc32(buf, 12u + 4u * cnt);
 }
 
+static u32 packed_adjust_for(u32 sel, const ZvcLookAdjust *adj)
+{
+    ZvcLookAdjust t = { 0, 0, 0, 0, 0u, 10u };
+    if (sel != 0u && adj && zvc_adjust_valid(*adj))
+        t = *adj;
+    return zvc_pack_adjust(t);
+}
+
 static void apply_mask(int v2)
 {
-    if (!v2)
-        return;
-    u32 mask = LUTSEL_MASK_ROUTES | ZVC_MASK_TRIGROUP;
-    /* /setting/a7c/a7c.notri 存在则关闭三组修正 */
-    A7cUiFsStat st;
-    if (g_fs->stat && g_fs->stat("/setting/a7c/a7c.notri", &st) == A7C_UI_FS_OK)
-        mask = LUTSEL_MASK_ROUTES;
+    u32 mask = LUTSEL_MASK_ROUTES;
+    if (v2) {
+        mask |= ZVC_MASK_TRIGROUP;
+        /* /setting/a7c/a7c.notri 存在则关闭三组修正 */
+        A7cUiFsStat st;
+        if (g_fs && g_fs->stat &&
+            g_fs->stat("/setting/a7c/a7c.notri", &st) == A7C_UI_FS_OK)
+            mask = LUTSEL_MASK_ROUTES;
+    }
     (void)lutsel_kmod_ctrl(ZVC_FD_MASK, 0u, mask);
 }
 
-static int feed_catalog(const u8 *looks, u32 n)
+static int catalog_send_loads(const u8 *looks, u32 cnt, u32 esz, int v2)
 {
     static u8 pkt[sizeof(ZvcLookSlotPacket24)];
+    u32 plen = v2 ? (u32)sizeof(ZvcLookSlotPacket24)
+                  : (u32)sizeof(ZvcLookSlotPacket);
+    for (u32 i = 0; i < cnt; i++) {
+        const u8 *e = looks + 20u + i * esz;
+        u32 ecrc = zvc_crc32(e, esz - 4u);
+        u32 etail = e[esz - 4u] | e[esz - 3u] << 8 |
+                    e[esz - 2u] << 16 | e[esz - 1u] << 24;
+        if (ecrc != etail)
+            return -5;
+        zb(pkt, plen);
+        pkt[0] = (u8)i;
+        pkt[4] = (u8)((e[100] & 1u) ? 1u : 0u);
+        zc(pkt + 8, e + 112u, 18u);
+        zc(pkt + 26, e + 132u, 16u);
+        zc(pkt + 44, e + 148u, 384u);
+        zc(pkt + 428, e + 532u, 1620u);
+        if (v2)
+            zc(pkt + 2048u, e + 2152u, 48u);
+        if (lutsel_kmod_ctrl(ZVC_FD_LOAD, (u32)(uintptr_t)pkt, plen) != 0)
+            return -5;
+    }
+    return 0;
+}
+
+/* 灌入 catalog 并按恢复后的选中槽/微调原子发布。
+ * 初始目录未封存走初始协议；已封存走 HOT 协议（旧摘要 = 上次成功提交摘要）。 */
+static int feed_catalog(const u8 *looks, u32 n, u32 sel,
+                        const ZvcLookAdjust *sel_adj)
+{
     if (n < 24u)
         return -1;
     for (int i = 0; i < 8; i++)
@@ -356,54 +436,62 @@ static int feed_catalog(const u8 *looks, u32 n)
         return -2;
     u32 digest = looks_digest(looks, cnt, esz);
     if (lutsel_kmod_ctrl(ZVC_FD_CATALOG, digest, ZVC_CATALOG_MATCH) == 0) {
+        g_fl4_sealed = 1u;
+        g_fl4_digest = digest;
         apply_mask(v2);
         return 0;
+    }
+    if (sel > cnt)
+        sel = 0u;
+    if (g_fl4_sealed) {
+        if (lutsel_kmod_ctrl(ZVC_FD_CATALOG, g_fl4_digest,
+                             ZVC_CATALOG_HOT_BEGIN + cnt) != 0)
+            return -5;
+        if (catalog_send_loads(looks, cnt, esz, v2) != 0)
+            goto abort_hot;
+        if (lutsel_kmod_ctrl(ZVC_FD_CATALOG,
+                             packed_adjust_for(sel, sel_adj),
+                             ZVC_CATALOG_HOT_SELECT + sel) != 0)
+            goto abort_hot;
+        if (lutsel_kmod_ctrl(ZVC_FD_CATALOG, digest,
+                             ZVC_CATALOG_HOT_COMMIT) != 0)
+            goto abort_hot;
+        g_fl4_digest = digest;
+        apply_mask(v2);
+        return 0;
+    abort_hot:
+        (void)lutsel_kmod_ctrl(ZVC_FD_CATALOG, 0u, ZVC_CATALOG_HOT_ABORT);
+        return -5;
     }
     if (lutsel_kmod_ctrl(ZVC_FD_CATALOG, 0u, cnt) != 0)
         return -5;
-    u32 plen = v2 ? (u32)sizeof(ZvcLookSlotPacket24)
-                  : (u32)sizeof(ZvcLookSlotPacket);
-    u32 loaded = 0u;
-    for (u32 i = 0; i < cnt; i++) {
-        const u8 *e = looks + 20u + i * esz;
-        u32 ecrc = zvc_crc32(e, esz - 4u);
-        u32 etail = e[esz - 4u] | e[esz - 3u] << 8 |
-                    e[esz - 2u] << 16 | e[esz - 1u] << 24;
-        if (ecrc != etail)
-            continue;
-        zb(pkt, plen);
-        pkt[0] = (u8)i;
-        pkt[4] = (u8)((e[100] & 1u) ? 1u : 0u);
-        zc(pkt + 8, e + 112u, 18u);
-        zc(pkt + 26, e + 132u, 16u);
-        zc(pkt + 44, e + 148u, 384u);
-        zc(pkt + 428, e + 532u, 1620u);
-        if (v2)
-            zc(pkt + 2048u, e + 2152u, 48u);
-        if (lutsel_kmod_ctrl(ZVC_FD_LOAD, (u32)(uintptr_t)pkt, plen) != 0)
-            break;
-        loaded++;
-    }
-    if (loaded == cnt &&
-        lutsel_kmod_ctrl(ZVC_FD_CATALOG, digest, ZVC_CATALOG_COMMIT) == 0) {
-        apply_mask(v2);
-        return 0;
-    }
+    if (catalog_send_loads(looks, cnt, esz, v2) != 0)
+        goto abort_init;
+    if (lutsel_kmod_ctrl(ZVC_FD_CATALOG, digest, ZVC_CATALOG_COMMIT) != 0)
+        goto abort_init;
+    g_fl4_sealed = 1u;
+    g_fl4_digest = digest;
+    apply_mask(v2);
+    return 0;
+abort_init:
     (void)lutsel_kmod_ctrl(ZVC_FD_CATALOG, 0u, ZVC_CATALOG_ABORT);
     return -5;
 }
 
-int lutsel_init_fl4(const uint8_t *bundle, uint32_t len)
+int lutsel_init_fl4(const uint8_t *bundle, uint32_t len, uint32_t sel,
+                    const ZvcLookAdjust *sel_adj)
 {
     if (lutsel_services_ready() != 0)
         return -1;
     if (g_kmod->loaded && !g_kmod->loaded("zvc_fl4")) {
         if (!g_kmod->load_file || g_kmod->load_file(LUTSEL_KO_SD) != 0)
             return -1;
+        g_fl4_sealed = 0u;
+        g_fl4_digest = 0u;
     }
     if (!bundle || !len)
         return 0;
-    return feed_catalog(bundle, len);
+    return feed_catalog(bundle, len, sel, sel_adj);
 }
 
 /* ---------------- viewUnified2 面板站点注入（原 boot 职责，迁入 LUTSEL） ---------------- */
@@ -628,26 +716,46 @@ int lutsel_reload_active(void)
         path[0] = 0;
     }
     if (!path[0]) {
-        if (read_bundle_path(LUTSEL_LEGACY_LOOKS, buf, BUNDLE_MAX, &len) != 0)
+        if (read_bundle_path(LUTSEL_LEGACY_LOOKS, buf, BUNDLE_MAX, &len) == 0)
+            copy_str_bounded(path, (u32)sizeof(path), LUTSEL_LEGACY_LOOKS);
+        else
             len = 0u;
     }
-    if ((len < 24u || zvc_parse_bundle_meta(buf, (int)len, &g_sel_meta) != 0) &&
-        path[0]) {
+    int parsed = (len >= 24u &&
+                  zvc_parse_bundle_meta(buf, (int)len, &s_cand_meta) == 0);
+    if (!parsed && path[0]) {
         /* look.conf 指向的包损坏/非法：回退 SD 单包 a7c_looks.bin */
         path[0] = 0;
-        if (read_bundle_path(LUTSEL_LEGACY_LOOKS, buf, BUNDLE_MAX, &len) != 0)
+        if (read_bundle_path(LUTSEL_LEGACY_LOOKS, buf, BUNDLE_MAX, &len) == 0)
+            copy_str_bounded(path, (u32)sizeof(path), LUTSEL_LEGACY_LOOKS);
+        else
             len = 0u;
+        parsed = (len >= 24u &&
+                  zvc_parse_bundle_meta(buf, (int)len, &s_cand_meta) == 0);
     }
-    if (len >= 24u && zvc_parse_bundle_meta(buf, (int)len, &g_sel_meta) == 0) {
-        for (u32 i = 0; i < sizeof(g_sel_path); i++)
-            g_sel_path[i] = path[i];
-        g_sel_path[sizeof(g_sel_path) - 1u] = 0;
+    if (parsed) {
+        backup_state();
+        zc(&g_sel_meta, &s_cand_meta, (u32)sizeof(g_sel_meta));
+        copy_str_bounded(g_sel_path, (u32)sizeof(g_sel_path), path);
         state_from_meta(&g_sel, &g_sel_meta);
-        rc = lutsel_init_fl4(buf, len);
-        if (lutsel_cfg_load() != 0 && legacy_migrate_cfg(buf, len) == 0)
+        int migrated = 0;
+        if (lutsel_cfg_load() != 0)
+            migrated = (legacy_migrate_cfg(buf, len) == 0);
+        u32 sel = g_sel.saved_sel;
+        if (sel >= g_sel.num_slots || sel >= NUM_SLOTS)
+            sel = 0u;
+        rc = lutsel_init_fl4(buf, len, sel,
+                             sel ? &g_sel.adjust[sel] : 0);
+        if (rc != 0) {
+            /* catalog 未成功切换：恢复旧状态，避免 UI 与 FL4 不一致。 */
+            restore_state();
+            g_mem->workspace_free(buf, BUNDLE_MAX);
+            return rc;
+        }
+        if (migrated)
             (void)lutsel_cfg_save(g_sel.saved_sel);
         g_mem->workspace_free(buf, BUNDLE_MAX);
-        return rc;
+        return 0;
     }
     clear_active_state();
     g_mem->workspace_free(buf, BUNDLE_MAX);

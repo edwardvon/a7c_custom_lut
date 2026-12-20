@@ -21,6 +21,18 @@ class WifiUiHostTest(unittest.TestCase):
     def setUpClass(cls):
         cls.work = ROOT / "build" / "wifi_ui_test"
         cls.work.mkdir(parents=True, exist_ok=True)
+        embed_dir = cls.work / "embed"
+        embed_dir.mkdir(parents=True, exist_ok=True)
+        r = subprocess.run(
+            [sys.executable,
+             str(SRC / "mods" / "wifi_shell" / "embed.py"),
+             "--out-dir", str(embed_dir)],
+            capture_output=True, text=True, timeout=300,
+        )
+        if r.returncode != 0:
+            raise RuntimeError(
+                f"wifi backend embed failed:\n{r.stdout}\n{r.stderr}"
+            )
         zig = build_ui_mod._zig_path()
         cls.exe = cls.work / "wifi_ui_host_test.exe"
         cmd = [
@@ -32,11 +44,14 @@ class WifiUiHostTest(unittest.TestCase):
             "-DZVC_PACK_HOST",
             f"-I{SRC / 'ui_core'}",
             f"-I{SRC}",
+            f"-I{embed_dir}",
             "-o",
             str(cls.exe),
             str(HERE / "wifi_ui_host_test.c"),
             str(SRC / "mods" / "wifi_shell" / "ui_wifi.c"),
             str(SRC / "mods" / "wifi_shell" / "wifi_snap.c"),
+            str(SRC / "mods" / "wifi_shell" / "wifi_embed.c"),
+            str(embed_dir / "embedded_backend.c"),
         ]
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
         if r.returncode != 0:
@@ -60,6 +75,12 @@ class WifiUiHostTest(unittest.TestCase):
 
     def test_normal(self):
         self.run_case("normal")
+
+    def test_pages(self):
+        self.run_case("pages")
+
+    def test_embed(self):
+        self.run_case("embed")
 
     def test_fail_pool(self):
         self.run_case("fail_pool")
@@ -87,6 +108,18 @@ class WifiUiHostTest(unittest.TestCase):
 
     def test_invalid_port(self):
         self.run_case("invalid_port")
+
+    def test_pwd_edge(self):
+        self.run_case("pwd_edge")
+
+    def test_touch(self):
+        self.run_case("touch")
+
+    def test_pm(self):
+        self.run_case("pm")
+
+    def test_actions_sw(self):
+        self.run_case("actions_sw")
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@
 #include "a7c_ui_svc.h"
 #include "../ui_core/a7c_native_hooks.h"
 #if defined(__arm__)
+#include "../ui_core/ui_internal.h"
 #include "a7c_ui_wifi.h"
 #include "../sd_import/zvc_fsys.h"
 #endif
@@ -91,6 +92,10 @@ static int32_t os_fs_read(const char *path, uint32_t off, void *buf,
                           uint32_t cap, uint32_t *out_len);
 static uint32_t os_uptime_ms(void);
 static uint32_t os_wall_s(void);
+static int32_t os_touch_poll(A7cUiTouchRaw *out);
+static int32_t os_pm_guard_install(void);
+static int32_t os_pm_inhibit(void);
+static int32_t os_pm_release(void);
 static void os_log_write(uint32_t level, const char *msg);
 static int32_t os_ipc_send(uint32_t chan, const void *req, uint32_t len);
 static int32_t os_ipc_poll(uint32_t chan, void *reply, uint32_t cap,
@@ -118,6 +123,18 @@ static void os_mem_free(void *p, uint32_t bytes);
 static int32_t os_mem_read(uint32_t va, void *buf, uint32_t len);
 static int32_t os_mem_write(uint32_t va, const void *buf, uint32_t len);
 static int32_t os_mem_protect(uint32_t va, uint32_t len, uint32_t prot);
+static int32_t os_proc_spawn(const char *path, const char *const *argv,
+                             const char *const *envp, int32_t *out_pid);
+static int32_t os_proc_alive(int32_t pid);
+static int32_t os_proc_kill(int32_t pid, int32_t sig);
+static int32_t os_proc_chmod(const char *path, uint32_t mode);
+static int32_t os_net_listen(uint32_t port);
+static int32_t os_net_accept(int32_t lfd);
+static int32_t os_net_recv(int32_t cfd, void *buf, uint32_t cap);
+static int32_t os_net_send(int32_t cfd, const void *buf, uint32_t len);
+static int32_t os_net_close(int32_t fd);
+static int32_t os_net_local_ip(char *buf, uint32_t cap);
+static int32_t os_net_status(int32_t fd, uint32_t *flags);
 
 /* ---------------- 服务实现 ---------------- */
 static int32_t svc_fs_stat(const char *path, A7cUiFsStat *out)
@@ -178,6 +195,17 @@ static uint32_t svc_uptime_ms(void)
 static uint32_t svc_wall_epoch_s(void)
 {
     return os_wall_s();
+}
+
+static int32_t svc_touch_poll(A7cUiTouchRaw *out)
+{
+    if (!out)
+        return A7C_UI_TOUCH_ERR_ARG;
+    out->x = -1;
+    out->y = -1;
+    out->down = 0u;
+    out->reserved = 0u;
+    return os_touch_poll(out);
 }
 
 static void svc_log_write(uint32_t level, const char *msg)
@@ -491,6 +519,10 @@ static const A7cUiTimeVt g_time_vt = {
     .wall_epoch_s = svc_wall_epoch_s,
 };
 
+static const A7cUiTouchVt g_touch_vt = {
+    .poll = svc_touch_poll,
+};
+
 static const A7cUiLogVt g_log_vt = {
     .write = svc_log_write,
 };
@@ -505,6 +537,106 @@ static const A7cUiHookSvcVt g_hook_vt = {
     .replay = a7c_ui_hook_svc_replay,
     .enable = a7c_ui_hook_svc_enable,
     .state = a7c_ui_hook_svc_state,
+};
+
+static const A7cUiProcVt g_proc_vt = {
+    .spawn = os_proc_spawn,
+    .alive = os_proc_alive,
+    .kill = os_proc_kill,
+    .chmod = os_proc_chmod,
+};
+
+/* ---------------- NET v1（参数校验 + 转发 os_net_*） ---------------- */
+static int32_t svc_net_listen(uint32_t port)
+{
+    if (port == 0u || port > 65535u)
+        return A7C_UI_NET_ERR_ARG;
+    return os_net_listen(port);
+}
+
+static int32_t svc_net_accept(int32_t lfd)
+{
+    if (lfd < 0)
+        return A7C_UI_NET_ERR_ARG;
+    return os_net_accept(lfd);
+}
+
+static int32_t svc_net_recv(int32_t cfd, void *buf, uint32_t cap)
+{
+    if (cfd < 0 || !buf || cap == 0u)
+        return A7C_UI_NET_ERR_ARG;
+    return os_net_recv(cfd, buf, cap);
+}
+
+static int32_t svc_net_send(int32_t cfd, const void *buf, uint32_t len)
+{
+    if (cfd < 0 || (!buf && len) || len == 0u)
+        return A7C_UI_NET_ERR_ARG;
+    return os_net_send(cfd, buf, len);
+}
+
+static int32_t svc_net_close(int32_t fd)
+{
+    if (fd < 0)
+        return A7C_UI_NET_ERR_ARG;
+    return os_net_close(fd);
+}
+
+static int32_t svc_net_local_ip(char *buf, uint32_t cap)
+{
+    if (!buf || cap < 16u)
+        return A7C_UI_NET_ERR_ARG;
+    buf[0] = 0;
+    return os_net_local_ip(buf, cap);
+}
+
+static int32_t svc_net_status(int32_t fd, uint32_t *flags)
+{
+    if (fd < 0 || !flags)
+        return A7C_UI_NET_ERR_ARG;
+    *flags = 0u;
+    return os_net_status(fd, flags);
+}
+
+static const A7cUiNetVt g_net_vt = {
+    .listen_tcp = svc_net_listen,
+    .accept = svc_net_accept,
+    .recv = svc_net_recv,
+    .send = svc_net_send,
+    .close_fd = svc_net_close,
+    .local_ip = svc_net_local_ip,
+    .status = svc_net_status,
+};
+
+/* WIDGET v1：转发到 ui_core 的 Label 几何原语（设备/静态核心链接 zvc_ui_widget.c）。 */
+extern void zvc_ui_label_rect_i(void *p, uint32_t x, uint32_t y,
+                                uint32_t w, uint32_t h);
+static void svc_widget_label_rect(void *p, uint32_t x, uint32_t y,
+                                  uint32_t w, uint32_t h)
+{
+    zvc_ui_label_rect_i(p, x, y, w, h);
+}
+static const A7cUiWidgetVt g_widget_vt = {
+    .label_rect_i = svc_widget_label_rect,
+};
+
+/* PM v1：休眠保护钩子安装 + 自动关机抑制/解除（设备侧转调固件接口；主机注入测试）。 */
+static int32_t svc_pm_guard_install(void)
+{
+    return os_pm_guard_install();
+}
+static int32_t svc_pm_inhibit(void)
+{
+    return os_pm_inhibit();
+}
+static int32_t svc_pm_release(void)
+{
+    return os_pm_release();
+}
+static const A7cUiPmVt g_pm_vt = {
+    .suspend_guard_install = svc_pm_guard_install,
+    .auto_poweroff_inhibit = svc_pm_inhibit,
+    .auto_poweroff_release = svc_pm_release,
 };
 
 static const A7cUiService g_svc_fs = {
@@ -531,10 +663,26 @@ static const A7cUiService g_svc_mem = {
 static const A7cUiService g_svc_hook = {
     A7C_UI_SVC_HOOK, 1u, (uint32_t)sizeof(A7cUiService), 0u, &g_hook_vt,
 };
+static const A7cUiService g_svc_proc = {
+    A7C_UI_SVC_PROC, 1u, (uint32_t)sizeof(A7cUiService), 0u, &g_proc_vt,
+};
+static const A7cUiService g_svc_touch = {
+    A7C_UI_SVC_TOUCH, 1u, (uint32_t)sizeof(A7cUiService), 0u, &g_touch_vt,
+};
+static const A7cUiService g_svc_widget = {
+    A7C_UI_SVC_WIDGET, 1u, (uint32_t)sizeof(A7cUiService), 0u, &g_widget_vt,
+};
+static const A7cUiService g_svc_net = {
+    A7C_UI_SVC_NET, 1u, (uint32_t)sizeof(A7cUiService), 0u, &g_net_vt,
+};
+static const A7cUiService g_svc_pm = {
+    A7C_UI_SVC_PM, 1u, (uint32_t)sizeof(A7cUiService), 0u, &g_pm_vt,
+};
 
 static const A7cUiService *const g_services[] = {
     &g_svc_fs, &g_svc_time, &g_svc_ipc, &g_svc_log,
-    &g_svc_sd, &g_svc_kmod, &g_svc_mem, &g_svc_hook,
+    &g_svc_sd, &g_svc_kmod, &g_svc_mem, &g_svc_hook, &g_svc_proc,
+    &g_svc_touch, &g_svc_widget, &g_svc_net, &g_svc_pm,
 };
 
 const A7cUiService *a7c_ui_service_get(uint32_t id, uint32_t min_version)
@@ -557,10 +705,27 @@ const A7cUiService *a7c_ui_service_get(uint32_t id, uint32_t min_version)
 #define S_NR_close       6
 #define S_NR_lseek       19
 #define S_NR_kill        37
+#define S_NR_chmod       15
+#define S_NR_ioctl       54
+#define S_NR_fork        2
+#define S_NR_execve      11
+#define S_NR_exit        1
+#define S_NR_getpid      20
+#define S_NR_dup2        63
+#define S_NR_setsid      66
+#define S_NR_waitpid     114
+#define S_NR_socketpair  288
 #define S_NR_fcntl       55
 #define S_NR_poll        168
+#define S_NR_nanosleep   162
 #define S_NR_socket      281
+#define S_NR_bind        282
 #define S_NR_connect     283
+#define S_NR_listen      284
+#define S_NR_accept      285
+#define S_NR_send        289
+#define S_NR_recv        291
+#define S_NR_setsockopt  294
 #define S_NR_getsockopt  295
 #define S_NR_lstat64     196
 #define S_NR_getdents64  217
@@ -1030,12 +1195,45 @@ static int32_t ipc_drive(void)
     return 0;
 }
 
+/* A7C 开机时 lo 默认为 down，连接 127.0.0.1 会得到 ENETUNREACH。
+ * IPC 首次发送前用 SIOCGIFFLAGS/SIOCSIFFLAGS 把 lo 拉起（运行时状态，不写 flash）。 */
+static int32_t ipc_ensure_loopback(void)
+{
+    static int s_lo_ready;
+    if (s_lo_ready)
+        return 0;
+    long fd = svc_sys(S_NR_socket, 2L, 2L, 0L, 0L, 0L, 0L);
+    if (fd < 0)
+        return -1;
+    uint8_t ifr[40];
+    svc_zero(ifr, (uint32_t)sizeof(ifr));
+    ifr[0] = 'l';
+    ifr[1] = 'o';
+    long rc = svc_sys(S_NR_ioctl, fd, 0x8913L, (long)ifr, 0L, 0L, 0L);
+    if (rc == 0L) {
+        uint32_t fl = (uint32_t)ifr[16] | ((uint32_t)ifr[17] << 8);
+        if (!(fl & 0x1u)) {
+            fl |= 0x1u;
+            ifr[16] = (uint8_t)(fl & 0xFFu);
+            ifr[17] = (uint8_t)((fl >> 8) & 0xFFu);
+            rc = svc_sys(S_NR_ioctl, fd, 0x8914L, (long)ifr, 0L, 0L, 0L);
+        }
+    }
+    (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+    if (rc == 0L) {
+        s_lo_ready = 1;
+        return 0;
+    }
+    return -1;
+}
+
 static int32_t os_ipc_send(uint32_t chan, const void *req, uint32_t len)
 {
     if (chan != A7C_UI_IPC_CH_WIFI)
         return A7C_UI_IPC_ERR_ARG;
     if (g_ipc.state != IPC_ST_IDLE)
         return A7C_UI_IPC_ERR_BUSY;
+    (void)ipc_ensure_loopback();
     /* 帧：WIFI <len+8>\n<cmd> --async */
     static const char pre[] = "WIFI ";
     static const char suf[] = " --async";
@@ -1244,17 +1442,14 @@ static int32_t os_sd_mounted(void)
 static int32_t os_sd_list(const char *dir, A7cUiSdEnt *out, uint32_t cap,
                           uint32_t *count)
 {
-    const ZvcFsysApi *api = zvc_a7c_fsys_api();
-    if (!api || !zvc_fsys_mounted(api))
+    uint32_t n = 0u;
+    const ZvcFsysListEntry *ents = 0;
+    int32_t rc = a7c_ui_sd_scan_shared(dir, A7C_UI_SD_MAX_LIST, &n, &ents);
+    if (rc == -2)
         return A7C_UI_SD_ERR_NOTMOUNT;
-    static uint8_t find_info[ZVC_FSYS_FIND_INFO_BYTES]
-        __attribute__((aligned(8)));
-    static ZvcFsysListEntry ents[A7C_UI_SD_MAX_LIST] __attribute__((aligned(8)));
-    int n = zvc_fsys_list_dir(api, dir, "*", find_info, ents,
-                              (int)A7C_UI_SD_MAX_LIST);
-    if (n < 0)
+    if (rc != 0)
         return A7C_UI_SD_ERR_IO;
-    uint32_t cnt = (uint32_t)n;
+    uint32_t cnt = n;
     if (cnt > cap)
         cnt = cap;
     if (cnt > A7C_UI_SD_MAX_LIST)
@@ -1503,6 +1698,555 @@ static int32_t os_mem_protect(uint32_t va, uint32_t len, uint32_t prot)
     return rc < 0 ? (int32_t)rc : 0;
 }
 
+/* ---------------- PROC 设备实现（裸 syscall，启动后脱离并关闭继承 fd） ---------------- */
+static int32_t os_proc_spawn(const char *path, const char *const *argv,
+                             const char *const *envp, int32_t *out_pid)
+{
+    int sv[2];
+    long p, p2;
+    if (!path || !path[0] || path[0] != '/' || !out_pid)
+        return A7C_UI_PROC_ERR_ARG;
+    *out_pid = 0;
+    if (svc_sys(S_NR_socketpair, 1L, 2L, 0L, (long)sv, 0L, 0L) < 0)
+        return A7C_UI_PROC_ERR_FAIL;
+    p = svc_sys(S_NR_fork, 0L, 0L, 0L, 0L, 0L, 0L);
+    if (p < 0) {
+        (void)svc_sys(S_NR_close, (long)sv[0], 0L, 0L, 0L, 0L, 0L);
+        (void)svc_sys(S_NR_close, (long)sv[1], 0L, 0L, 0L, 0L, 0L);
+        return A7C_UI_PROC_ERR_FAIL;
+    }
+    if (p == 0) {
+        (void)svc_sys(S_NR_close, (long)sv[0], 0L, 0L, 0L, 0L, 0L);
+        (void)svc_sys(S_NR_setsid, 0L, 0L, 0L, 0L, 0L, 0L);
+        p2 = svc_sys(S_NR_fork, 0L, 0L, 0L, 0L, 0L, 0L);
+        if (p2 != 0) {
+            if (p2 < 0)
+                (void)svc_sys(S_NR_exit, 127L, 0L, 0L, 0L, 0L, 0L);
+            (void)svc_sys(S_NR_exit, 0L, 0L, 0L, 0L, 0L, 0L);
+        }
+        {
+            long dn = svc_sys(S_NR_open, (long)"/dev/null", 2L, 0L, 0L, 0L, 0L);
+            if (dn >= 0) {
+                (void)svc_sys(S_NR_dup2, dn, 0L, 0L, 0L, 0L, 0L);
+                (void)svc_sys(S_NR_dup2, dn, 1L, 0L, 0L, 0L, 0L);
+                (void)svc_sys(S_NR_dup2, dn, 2L, 0L, 0L, 0L, 0L);
+                if (dn > 2)
+                    (void)svc_sys(S_NR_close, dn, 0L, 0L, 0L, 0L, 0L);
+            }
+        }
+        for (long fd = 3; fd < 256; fd++) {
+            if ((int)fd != sv[1])
+                (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+        }
+        {
+            char pb[16];
+            int n = 0;
+            long pid = svc_sys(S_NR_getpid, 0L, 0L, 0L, 0L, 0L, 0L);
+            if (pid <= 0)
+                pid = 1;
+            {
+                char t[12];
+                int k = 0;
+                unsigned long v = (unsigned long)pid;
+                while (v && k < 11) {
+                    t[k++] = (char)('0' + (v % 10UL));
+                    v /= 10UL;
+                }
+                while (k > 0)
+                    pb[n++] = t[--k];
+            }
+            if (n > 0)
+                (void)svc_sys(S_NR_write, (long)sv[1], (long)pb, (long)n,
+                              0L, 0L, 0L);
+            (void)svc_sys(S_NR_close, (long)sv[1], 0L, 0L, 0L, 0L, 0L);
+        }
+        {
+            const char *def_argv[2];
+            const char *const *av = argv;
+            static const char *const def_env[] = {
+                "PATH=/bin:/sbin:/usr/bin:/usr/sbin",
+                "HOME=/",
+                "TERM=dumb",
+                "LD_LIBRARY_PATH=/lib:/usr/lib",
+                0
+            };
+            const char *const *ev = envp ? envp : def_env;
+            if (!av) {
+                def_argv[0] = path;
+                def_argv[1] = 0;
+                av = def_argv;
+            }
+            (void)svc_sys(S_NR_execve, (long)path, (long)av, (long)ev,
+                          0L, 0L, 0L);
+        }
+        (void)svc_sys(S_NR_exit, 127L, 0L, 0L, 0L, 0L, 0L);
+        return A7C_UI_PROC_ERR_FAIL;
+    }
+    (void)svc_sys(S_NR_close, (long)sv[1], 0L, 0L, 0L, 0L, 0L);
+    {
+        long st = 0;
+        while (svc_sys(S_NR_waitpid, p, (long)&st, 0L, 0L, 0L, 0L) == -4L)
+            ;
+    }
+    {
+        char rb[16];
+        long n;
+        do {
+            n = svc_sys(S_NR_read, (long)sv[0], (long)rb, 15L, 0L, 0L, 0L);
+        } while (n == -4L);
+        if (n > 0) {
+            long pid = 0;
+            for (long i = 0; i < n; i++) {
+                if (rb[i] < '0' || rb[i] > '9')
+                    break;
+                pid = pid * 10L + (long)(rb[i] - '0');
+            }
+            if (pid > 0 && pid <= 0x7FFFFFFFL) {
+                *out_pid = (int32_t)pid;
+                (void)svc_sys(S_NR_close, (long)sv[0], 0L, 0L, 0L, 0L, 0L);
+                return A7C_UI_PROC_OK;
+            }
+        }
+    }
+    (void)svc_sys(S_NR_close, (long)sv[0], 0L, 0L, 0L, 0L, 0L);
+    return A7C_UI_PROC_ERR_FAIL;
+}
+
+static int32_t os_proc_alive(int32_t pid)
+{
+    if (pid <= 0)
+        return 0;
+    return svc_sys(S_NR_kill, (long)pid, 0L, 0L, 0L, 0L, 0L) == 0 ? 1 : 0;
+}
+
+static int32_t os_proc_kill(int32_t pid, int32_t sig)
+{
+    if (pid <= 0 || sig <= 0)
+        return A7C_UI_PROC_ERR_ARG;
+    return svc_sys(S_NR_kill, (long)pid, (long)sig, 0L, 0L, 0L, 0L) == 0
+               ? A7C_UI_PROC_OK : A7C_UI_PROC_ERR_FAIL;
+}
+
+static int32_t os_proc_chmod(const char *path, uint32_t mode)
+{
+    if (!path || !path[0] || path[0] != '/')
+        return A7C_UI_PROC_ERR_ARG;
+    return svc_sys(S_NR_chmod, (long)path, (long)mode, 0L, 0L, 0L, 0L) == 0
+               ? A7C_UI_PROC_OK : A7C_UI_PROC_ERR_FAIL;
+}
+
+/* ---------------- NET 设备实现（裸 syscall，非阻塞 IPv4 TCP） ---------------- */
+static int32_t s_net_map(long rc)
+{
+    if (rc == -11L || rc == -115L) /* EAGAIN / EINPROGRESS */
+        return A7C_UI_NET_AGAIN;
+    if (rc == -98L) /* EADDRINUSE */
+        return A7C_UI_NET_ERR_INUSE;
+    if (rc == -1L || rc == -13L) /* EPERM / EACCES */
+        return A7C_UI_NET_ERR_DENIED;
+    if (rc == -9L) /* EBADF */
+        return A7C_UI_NET_ERR_ARG;
+    return A7C_UI_NET_ERR_IO;
+}
+
+static int s_net_nonblock(long fd)
+{
+    long fl = svc_sys(S_NR_fcntl, fd, 3L /* F_GETFL */, 0L, 0L, 0L, 0L);
+    if (fl < 0)
+        return -1;
+    long rc = svc_sys(S_NR_fcntl, fd, 4L /* F_SETFL */,
+                      fl | 0x800L /* O_NONBLOCK */, 0L, 0L, 0L);
+    return rc < 0 ? -1 : 0;
+}
+
+static int32_t os_net_listen(uint32_t port)
+{
+    long fd = svc_sys(S_NR_socket, 2L /* AF_INET */, 1L /* SOCK_STREAM */,
+                      0L, 0L, 0L, 0L);
+    if (fd < 0)
+        return s_net_map(fd);
+    int32_t one = 1;
+    (void)svc_sys(S_NR_setsockopt, fd, 1L /* SOL_SOCKET */,
+                  2L /* SO_REUSEADDR */, (long)&one, 4L, 0L);
+    uint8_t sa[16];
+    svc_zero(sa, 16u);
+    sa[0] = 2u; /* AF_INET */
+    sa[2] = (uint8_t)((port >> 8) & 0xFFu);
+    sa[3] = (uint8_t)(port & 0xFFu);
+    long rc = svc_sys(S_NR_bind, fd, (long)sa, 16L, 0L, 0L, 0L);
+    if (rc == 0L)
+        rc = svc_sys(S_NR_listen, fd, 4L, 0L, 0L, 0L, 0L);
+    if (rc == 0L && s_net_nonblock(fd) != 0)
+        rc = -5L;
+    if (rc < 0) {
+        (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+        return s_net_map(rc);
+    }
+    return (int32_t)fd;
+}
+
+static int32_t os_net_accept(int32_t lfd)
+{
+    long rc = svc_sys(S_NR_accept, (long)lfd, 0L, 0L, 0L, 0L, 0L);
+    if (rc < 0)
+        return s_net_map(rc);
+    if (s_net_nonblock(rc) != 0) {
+        (void)svc_sys(S_NR_close, rc, 0L, 0L, 0L, 0L, 0L);
+        return A7C_UI_NET_ERR_IO;
+    }
+    return (int32_t)rc;
+}
+
+static int32_t os_net_recv(int32_t cfd, void *buf, uint32_t cap)
+{
+    long rc = svc_sys(S_NR_recv, (long)cfd, (long)buf, (long)cap,
+                      0x40L /* MSG_DONTWAIT */, 0L, 0L);
+    if (rc < 0)
+        return s_net_map(rc);
+    return (int32_t)rc;
+}
+
+static int32_t os_net_send(int32_t cfd, const void *buf, uint32_t len)
+{
+    long rc = svc_sys(S_NR_send, (long)cfd, (long)buf, (long)len,
+                      0x4040L /* MSG_DONTWAIT|MSG_NOSIGNAL */, 0L, 0L);
+    if (rc < 0)
+        return s_net_map(rc);
+    if (rc == 0L)
+        return A7C_UI_NET_AGAIN;
+    return (int32_t)rc;
+}
+
+static int32_t os_net_close(int32_t fd)
+{
+    long rc = svc_sys(S_NR_close, (long)fd, 0L, 0L, 0L, 0L, 0L);
+    return rc < 0 ? s_net_map(rc) : 0;
+}
+
+static int32_t os_net_local_ip(char *buf, uint32_t cap)
+{
+    long fd = svc_sys(S_NR_socket, 2L, 2L /* SOCK_DGRAM */, 0L, 0L, 0L, 0L);
+    if (fd < 0)
+        return A7C_UI_NET_ERR_IO;
+    uint8_t ifr[40];
+    svc_zero(ifr, 40u);
+    static const char ifn[] = "wlan0";
+    for (uint32_t i = 0; i < 5u; i++)
+        ifr[i] = (uint8_t)ifn[i];
+    long rc = svc_sys(S_NR_ioctl, fd, 0x8915L /* SIOCGIFADDR */, (long)ifr,
+                      0L, 0L, 0L);
+    (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+    if (rc < 0 || s_rd16(ifr + 16u) != 2u)
+        return 0;
+    uint8_t oct[4];
+    oct[0] = ifr[20];
+    oct[1] = ifr[21];
+    oct[2] = ifr[22];
+    oct[3] = ifr[23];
+    if (!(oct[0] | oct[1] | oct[2] | oct[3]))
+        return 0;
+    uint32_t pos = 0u;
+    for (uint32_t i = 0; i < 4u; i++) {
+        char t[4];
+        uint32_t n = 0u;
+        uint32_t v = oct[i];
+        if (!v)
+            t[n++] = '0';
+        while (v) {
+            t[n++] = (char)('0' + (v % 10u));
+            v /= 10u;
+        }
+        while (n)
+            buf[pos++] = t[--n];
+        if (i < 3u)
+            buf[pos++] = '.';
+    }
+    buf[pos] = 0;
+    return 1;
+}
+
+static int32_t os_net_status(int32_t fd, uint32_t *flags)
+{
+    uint8_t pf[8];
+    svc_zero(pf, 8u);
+    uint32_t ufd = (uint32_t)fd;
+    pf[0] = (uint8_t)(ufd & 0xFFu);
+    pf[1] = (uint8_t)((ufd >> 8) & 0xFFu);
+    pf[2] = (uint8_t)((ufd >> 16) & 0xFFu);
+    pf[3] = (uint8_t)((ufd >> 24) & 0xFFu);
+    pf[4] = 1u | 4u; /* POLLIN|POLLOUT */
+    long rc = svc_sys(S_NR_poll, (long)pf, 1L, 0L, 0L, 0L, 0L);
+    if (rc < 0)
+        return s_net_map(rc);
+    uint32_t rev = (uint32_t)pf[6] | ((uint32_t)pf[7] << 8);
+    uint32_t f = 0u;
+    if (rev & (0x001u | 0x008u | 0x010u)) /* POLLIN|POLLERR|POLLHUP */
+        f |= A7C_UI_NET_FLAG_READABLE;
+    if (rev & 0x004u) /* POLLOUT */
+        f |= A7C_UI_NET_FLAG_WRITABLE;
+    if (rev & (0x008u | 0x010u | 0x020u)) /* POLLERR|POLLHUP|POLLNVAL */
+        f |= A7C_UI_NET_FLAG_PEER_CLOSED;
+    *flags = f;
+    return 0;
+}
+
+/* 触摸屏原始状态（仅 ARM；经 zvc_ui_widget.c 的 libObj 封装读取）。 */
+static int32_t os_touch_poll(A7cUiTouchRaw *out)
+{
+    int16_t x = -1, y = -1;
+    uint32_t down = 0u;
+    int32_t rc = zvc_ui_touch_raw_poll(&x, &y, &down);
+    if (rc != A7C_UI_TOUCH_OK)
+        return rc;
+    out->x = x;
+    out->y = y;
+    out->down = down ? 1u : 0u;
+    out->reserved = 0u;
+    return A7C_UI_TOUCH_OK;
+}
+
+/* PM v1：WLAN 资源挂起/恢复保护钩子（A7C 2.02 libWlanResource.so 固定映射）。
+ * 相机休眠（自动关机或手动待机）时 im.elf 会依次调用 libIMDB 中的 *_sus
+ * 回调；其中 wlanResource_sus 会同步投递消息让 WlanResource 线程收尾 WLAN。
+ * wifi_shell 自建的 supplicant 仍持有 nl80211/wlan0 时该收尾会卡死导致黑屏
+ * 无法唤醒。为此在 wlanResource_sus/res 入口安装跳板：
+ *   挂起入口：写 state/pm_suspend 请 daemon 停掉自有 supplicant/pump 并等 ack；
+ *   恢复出口：清除请求/应答（post 跳板），daemon 检测到后自动重连上次网络。
+ * 只读侦察已确认 libWlanResource.so 在本固件固定映射于 0x099c1000。 */
+#define PM_WLANRES_SUS_VA     (0x099c1000u + 0x31acu)
+#define PM_WLANRES_RES_VA     (0x099c1000u + 0x33f8u)
+#define PM_REQ_PATH           "/tmp/wifi_shell/state/pm_suspend"
+#define PM_ACK_PATH           "/tmp/wifi_shell/state/pm_suspend_ack"
+#define PM_DAEMON_PID_PATH    "/tmp/wifi_shell/wifi_shell.pid"
+
+static const uint8_t k_pm_sus_orig[8] = {
+    0xb0u, 0xb5u, 0x82u, 0xb0u, 0x59u, 0x4cu, 0x00u, 0xafu
+};
+static const uint8_t k_pm_res_orig[8] = {
+    0x08u, 0x28u, 0xb0u, 0xb5u, 0x04u, 0x46u, 0x00u, 0xafu
+};
+
+extern uint32_t zvc_pm_sus_tramp_va(void);
+extern uint32_t zvc_pm_res_tramp_va(void);
+
+static int pm_file_exists(const char *path)
+{
+    long fd = svc_sys(S_NR_open, (long)path, 0L, 0L, 0L, 0L, 0L);
+    if (fd < 0)
+        return 0;
+    (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+    return 1;
+}
+
+static void pm_write_flag(const char *path, const char *s)
+{
+    long fd = svc_sys(S_NR_open, (long)path, 0x241L, 0644L, 0L, 0L, 0L);
+    if (fd < 0)
+        return;
+    (void)svc_sys(S_NR_write, fd, (long)s, (long)svc_len(s), 0L, 0L, 0L);
+    (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+}
+
+static long pm_read_int(const char *path)
+{
+    char b[24];
+    long n, i = 0, v = 0;
+    long fd = svc_sys(S_NR_open, (long)path, 0L, 0L, 0L, 0L, 0L);
+    if (fd < 0)
+        return -1;
+    n = svc_sys(S_NR_read, fd, (long)b, (long)sizeof(b) - 1L, 0L, 0L, 0L);
+    (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+    if (n <= 0)
+        return -1;
+    while (i < n && (b[i] < '0' || b[i] > '9'))
+        i++;
+    if (i >= n)
+        return -1;
+    while (i < n && b[i] >= '0' && b[i] <= '9') {
+        v = v * 10 + (b[i] - '0');
+        i++;
+    }
+    return v;
+}
+
+static void pm_sleep_5ms(void)
+{
+    struct {
+        uint32_t sec;
+        uint32_t nsec;
+    } ts;
+    ts.sec = 0u;
+    ts.nsec = 5000000u;
+    (void)svc_sys(S_NR_nanosleep, (long)&ts, 0L, 0L, 0L, 0L, 0L);
+}
+
+/* 在 /proc/self/maps 中查找子串（带跨块重叠），用于确认固件库已映射。 */
+static int pm_maps_has(const char *needle)
+{
+    char buf[1024];
+    int nl = (int)svc_len(needle);
+    int carry = 0;
+    long fd;
+    if (nl <= 0 || nl >= (int)sizeof(buf))
+        return 0;
+    fd = svc_sys(S_NR_open, (long)"/proc/self/maps", 0L, 0L, 0L, 0L, 0L);
+    if (fd < 0)
+        return 0;
+    for (;;) {
+        long k = svc_sys(S_NR_read, fd, (long)(buf + carry),
+                         (long)(sizeof(buf) - 1 - carry), 0L, 0L, 0L);
+        int total, i;
+        if (k <= 0)
+            break;
+        total = carry + (int)k;
+        buf[total] = 0;
+        for (i = 0; i + nl <= total; i++) {
+            int j = 0;
+            while (j < nl && buf[i + j] == needle[j])
+                j++;
+            if (j == nl) {
+                (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+                return 1;
+            }
+        }
+        carry = nl - 1;
+        if (carry > total)
+            carry = total;
+        for (i = 0; i < carry; i++)
+            buf[i] = buf[total - carry + i];
+    }
+    (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+    return 0;
+}
+
+/* 由挂起跳板在 im.elf 挂起线程调用：请 daemon 停自有 supplicant 并等待应答。 */
+void zvc_pm_sus_pre_hook(void)
+{
+    long pid = pm_read_int(PM_DAEMON_PID_PATH);
+    int i;
+    if (pid <= 0)
+        return;
+    if (svc_sys(S_NR_kill, pid, 0L, 0L, 0L, 0L, 0L) != 0)
+        return; /* daemon 不在：不写请求文件，避免残留 */
+    (void)svc_sys(S_NR_unlink, (long)PM_ACK_PATH, 0L, 0L, 0L, 0L, 0L);
+    pm_write_flag(PM_REQ_PATH, "1");
+    for (i = 0; i < 500; i++) { /* 最多等 2.5 s（daemon 轮询 200 ms + 停进程） */
+        if (pm_file_exists(PM_ACK_PATH))
+            return;
+        pm_sleep_5ms();
+    }
+}
+
+/* 由恢复返回跳板在 im.elf 恢复线程调用：清除请求/应答，daemon 之后自动重连。 */
+void zvc_pm_res_post_hook(void)
+{
+    (void)svc_sys(S_NR_unlink, (long)PM_REQ_PATH, 0L, 0L, 0L, 0L, 0L);
+    (void)svc_sys(S_NR_unlink, (long)PM_ACK_PATH, 0L, 0L, 0L, 0L, 0L);
+}
+
+static int pm_patch(uint32_t va, const uint8_t *orig, uint32_t handler,
+                    int restore)
+{
+    volatile uint8_t *q = (volatile uint8_t *)(uintptr_t)va;
+    uint32_t page = va & ~0xFFFu;
+    uint8_t want[8];
+    uint32_t i;
+    if (!restore) {
+        for (i = 0; i < 8u; i++)
+            if (q[i] != orig[i])
+                return A7C_NHOOK_ERR_ORIG;
+        want[0] = 0xDFu;
+        want[1] = 0xF8u;
+        want[2] = 0x00u;
+        want[3] = 0xF0u;
+        want[4] = (uint8_t)(handler & 0xFFu);
+        want[5] = (uint8_t)((handler >> 8) & 0xFFu);
+        want[6] = (uint8_t)((handler >> 16) & 0xFFu);
+        want[7] = (uint8_t)((handler >> 24) & 0xFFu);
+    } else {
+        for (i = 0; i < 8u; i++)
+            want[i] = orig[i];
+    }
+    if (svc_sys(S_NR_mprotect, (long)page, 0x1000L, 7L, 0L, 0L, 0L) != 0)
+        return A7C_NHOOK_ERR_PROTECT;
+    for (i = 0; i < 8u; i++)
+        q[i] = want[i];
+    __sync_synchronize();
+    (void)svc_sys(S_NR_cacheflush, (long)page, (long)(page + 0x1000u),
+                  0L, 0L, 0L, 0L);
+    (void)svc_sys(S_NR_mprotect, (long)page, 0x1000L, 5L, 0L, 0L, 0L);
+    for (i = 0; i < 8u; i++)
+        if (q[i] != want[i])
+            return A7C_NHOOK_ERR_WRITE;
+    return A7C_NHOOK_OK;
+}
+
+static int32_t os_pm_guard_install(void)
+{
+    static int state = 0; /* 0 未安装 1 已安装 */
+    uint32_t sus_tramp, res_tramp;
+    if (state == 1)
+        return A7C_UI_PM_OK;
+    if (!pm_maps_has("/usr/lib/libWlanResource.so"))
+        return A7C_UI_PM_ERR_UNAVAIL;
+    {
+        volatile uint8_t *p = (volatile uint8_t *)(uintptr_t)PM_WLANRES_SUS_VA;
+        volatile uint8_t *e = (volatile uint8_t *)(uintptr_t)PM_WLANRES_RES_VA;
+        uint32_t i;
+        for (i = 0; i < 8u; i++)
+            if (p[i] != k_pm_sus_orig[i] || e[i] != k_pm_res_orig[i])
+                return A7C_UI_PM_ERR_FAIL;
+    }
+    if (a7c_native_hooks_reserve(A7C_NHOOK_BASE_ABS, PM_WLANRES_SUS_VA, 8u) !=
+            A7C_NHOOK_OK ||
+        a7c_native_hooks_reserve(A7C_NHOOK_BASE_ABS, PM_WLANRES_RES_VA, 8u) !=
+            A7C_NHOOK_OK)
+        return A7C_UI_PM_ERR_FAIL;
+    sus_tramp = zvc_pm_sus_tramp_va();
+    res_tramp = zvc_pm_res_tramp_va();
+    if (!sus_tramp || !res_tramp)
+        return A7C_UI_PM_ERR_FAIL;
+    if (pm_patch(PM_WLANRES_SUS_VA, k_pm_sus_orig, sus_tramp, 0) !=
+        A7C_NHOOK_OK)
+        return A7C_UI_PM_ERR_FAIL;
+    if (pm_patch(PM_WLANRES_RES_VA, k_pm_res_orig, res_tramp, 0) !=
+        A7C_NHOOK_OK) {
+        (void)pm_patch(PM_WLANRES_SUS_VA, k_pm_sus_orig, 0u, 1);
+        return A7C_UI_PM_ERR_FAIL;
+    }
+    state = 1;
+    return A7C_UI_PM_OK;
+}
+
+/* 自动关机抑制：调用 libNetService 官方接口（A7C 2.02 固定映射 0x0c900000；
+ * 两个导出 Thumb 无参函数 0x63301/0x632d1，内部经 OSAL 同步消息通知 Upm）。
+ * 仅在模块配置“连接后不允许休眠”时由 UI 模块按连接状态调用。 */
+#define PM_LIBNETSERVICE_BASE 0x0c900000u
+#define PM_FN_AUTOPOWEROFF_DISABLE (PM_LIBNETSERVICE_BASE + 0x63301u)
+#define PM_FN_AUTOPOWEROFF_ENABLE  (PM_LIBNETSERVICE_BASE + 0x632d1u)
+
+static int32_t os_pm_inhibit(void)
+{
+    typedef void (*pm_fn_t)(void);
+    pm_fn_t fn;
+    if (!pm_maps_has("/usr/lib/libNetService.so"))
+        return A7C_UI_PM_ERR_UNAVAIL;
+    fn = (pm_fn_t)PM_FN_AUTOPOWEROFF_DISABLE;
+    fn();
+    return A7C_UI_PM_OK;
+}
+
+static int32_t os_pm_release(void)
+{
+    typedef void (*pm_fn_t)(void);
+    pm_fn_t fn;
+    if (!pm_maps_has("/usr/lib/libNetService.so"))
+        return A7C_UI_PM_ERR_UNAVAIL;
+    fn = (pm_fn_t)PM_FN_AUTOPOWEROFF_ENABLE;
+    fn();
+    return A7C_UI_PM_OK;
+}
+
 /* ========================================================================
  * 主机测试注入后端
  * ======================================================================== */
@@ -1546,6 +2290,31 @@ void (*a7c_ui_svc_test_mem_free)(void *p, uint32_t bytes);
 int32_t (*a7c_ui_svc_test_mem_read)(uint32_t va, void *buf, uint32_t len);
 int32_t (*a7c_ui_svc_test_mem_write)(uint32_t va, const void *buf, uint32_t len);
 int32_t (*a7c_ui_svc_test_mem_protect)(uint32_t va, uint32_t len, uint32_t prot);
+int32_t (*a7c_ui_svc_test_proc_spawn)(const char *path,
+                                      const char *const *argv,
+                                      const char *const *envp,
+                                      int32_t *out_pid);
+int32_t (*a7c_ui_svc_test_proc_alive)(int32_t pid);
+int32_t (*a7c_ui_svc_test_proc_kill)(int32_t pid, int32_t sig);
+int32_t (*a7c_ui_svc_test_proc_chmod)(const char *path, uint32_t mode);
+int32_t (*a7c_ui_svc_test_touch_poll)(A7cUiTouchRaw *out);
+int32_t (*a7c_ui_svc_test_net_listen)(uint32_t port);
+int32_t (*a7c_ui_svc_test_net_accept)(int32_t lfd);
+int32_t (*a7c_ui_svc_test_net_recv)(int32_t cfd, void *buf, uint32_t cap);
+int32_t (*a7c_ui_svc_test_net_send)(int32_t cfd, const void *buf, uint32_t len);
+int32_t (*a7c_ui_svc_test_net_close)(int32_t fd);
+int32_t (*a7c_ui_svc_test_net_local_ip)(char *buf, uint32_t cap);
+int32_t (*a7c_ui_svc_test_net_status)(int32_t fd, uint32_t *flags);
+int32_t (*a7c_ui_svc_test_pm_install)(void);
+int32_t (*a7c_ui_svc_test_pm_inhibit)(void);
+int32_t (*a7c_ui_svc_test_pm_release)(void);
+
+static int32_t os_touch_poll(A7cUiTouchRaw *out)
+{
+    if (!a7c_ui_svc_test_touch_poll)
+        return A7C_UI_TOUCH_ERR_UNAVAIL;
+    return a7c_ui_svc_test_touch_poll(out);
+}
 
 static int32_t os_fs_stat(const char *path, A7cUiFsStat *out)
 {
@@ -1726,5 +2495,93 @@ static int32_t os_mem_protect(uint32_t va, uint32_t len, uint32_t prot)
 {
     return a7c_ui_svc_test_mem_protect
                ? a7c_ui_svc_test_mem_protect(va, len, prot) : -1;
+}
+
+static int32_t os_proc_spawn(const char *path, const char *const *argv,
+                             const char *const *envp, int32_t *out_pid)
+{
+    return a7c_ui_svc_test_proc_spawn
+               ? a7c_ui_svc_test_proc_spawn(path, argv, envp, out_pid)
+               : A7C_UI_PROC_ERR_FAIL;
+}
+
+static int32_t os_proc_alive(int32_t pid)
+{
+    return a7c_ui_svc_test_proc_alive
+               ? a7c_ui_svc_test_proc_alive(pid) : 0;
+}
+
+static int32_t os_proc_kill(int32_t pid, int32_t sig)
+{
+    return a7c_ui_svc_test_proc_kill
+               ? a7c_ui_svc_test_proc_kill(pid, sig)
+               : A7C_UI_PROC_ERR_FAIL;
+}
+
+static int32_t os_proc_chmod(const char *path, uint32_t mode)
+{
+    return a7c_ui_svc_test_proc_chmod
+               ? a7c_ui_svc_test_proc_chmod(path, mode)
+               : A7C_UI_PROC_ERR_FAIL;
+}
+
+static int32_t os_net_listen(uint32_t port)
+{
+    return a7c_ui_svc_test_net_listen
+               ? a7c_ui_svc_test_net_listen(port) : A7C_UI_NET_ERR_IO;
+}
+
+static int32_t os_net_accept(int32_t lfd)
+{
+    return a7c_ui_svc_test_net_accept
+               ? a7c_ui_svc_test_net_accept(lfd) : A7C_UI_NET_ERR_IO;
+}
+
+static int32_t os_net_recv(int32_t cfd, void *buf, uint32_t cap)
+{
+    return a7c_ui_svc_test_net_recv
+               ? a7c_ui_svc_test_net_recv(cfd, buf, cap) : A7C_UI_NET_ERR_IO;
+}
+
+static int32_t os_net_send(int32_t cfd, const void *buf, uint32_t len)
+{
+    return a7c_ui_svc_test_net_send
+               ? a7c_ui_svc_test_net_send(cfd, buf, len) : A7C_UI_NET_ERR_IO;
+}
+
+static int32_t os_net_close(int32_t fd)
+{
+    return a7c_ui_svc_test_net_close
+               ? a7c_ui_svc_test_net_close(fd) : A7C_UI_NET_ERR_IO;
+}
+
+static int32_t os_net_local_ip(char *buf, uint32_t cap)
+{
+    return a7c_ui_svc_test_net_local_ip
+               ? a7c_ui_svc_test_net_local_ip(buf, cap) : 0;
+}
+
+static int32_t os_net_status(int32_t fd, uint32_t *flags)
+{
+    return a7c_ui_svc_test_net_status
+               ? a7c_ui_svc_test_net_status(fd, flags) : A7C_UI_NET_ERR_IO;
+}
+
+static int32_t os_pm_guard_install(void)
+{
+    return a7c_ui_svc_test_pm_install
+               ? a7c_ui_svc_test_pm_install() : A7C_UI_PM_ERR_UNAVAIL;
+}
+
+static int32_t os_pm_inhibit(void)
+{
+    return a7c_ui_svc_test_pm_inhibit
+               ? a7c_ui_svc_test_pm_inhibit() : A7C_UI_PM_ERR_UNAVAIL;
+}
+
+static int32_t os_pm_release(void)
+{
+    return a7c_ui_svc_test_pm_release
+               ? a7c_ui_svc_test_pm_release() : A7C_UI_PM_ERR_UNAVAIL;
 }
 #endif

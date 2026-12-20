@@ -151,6 +151,7 @@ static uint32_t ensure_scan(uint32_t boot_only)
         return A7C_MOD_FAIL_NOTMOUNT;
     }
     g_ml.scan_state = 1u;
+    uint32_t scan_rc = 0u;
 
     A7cModFileEnt ents[A7C_MOD_SCAN_LIMIT];
     int32_t n = ops->list_mods(ops->ctx, ents, A7C_MOD_SCAN_LIMIT);
@@ -182,6 +183,7 @@ static uint32_t ensure_scan(uint32_t boot_only)
             tmp = ops->map_tmp(ops->ctx, tmp_size);
             if (!tmp) {
                 fail_record(A7C_MOD_FAIL_NOMEM, id);
+                scan_rc = A7C_MOD_FAIL_NOMEM;
                 break;
             }
         }
@@ -311,11 +313,16 @@ static uint32_t ensure_scan(uint32_t boot_only)
     }
     if (tmp && ops->unmap_tmp)
         ops->unmap_tmp(ops->ctx, tmp, tmp_size);
-    g_ml.list_sig[slot] = sig;
-    g_ml.list_ready[slot] = 1u;
-    g_ml.scan_state = 2u;
+    if (scan_rc == 0u) {
+        g_ml.list_sig[slot] = sig;
+        g_ml.list_ready[slot] = 1u;
+        g_ml.scan_state = 2u;
+    } else {
+        /* 暂存映射失败属本次扫描中止：不缓存指纹，下次查询重试。 */
+        g_ml.scan_state = 0u;
+    }
     sync_diag();
-    return 0;
+    return scan_rc;
 }
 
 uint32_t a7c_ui_modules_ensure_boot(void)

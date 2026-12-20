@@ -21,7 +21,8 @@ typedef uint8_t u8;
 #define MG_PAGE_PACKS   0u
 #define MG_PAGE_IMPORT  1u
 #define MG_PAGE_DELETE  2u
-#define MG_PAGE_COUNT   3u
+#define MG_PAGE_WEB     3u
+#define MG_PAGE_COUNT   4u
 
 #define MG_N_NONE       0u
 #define MG_OK_SWITCH    1u
@@ -37,6 +38,8 @@ typedef uint8_t u8;
 #define MG_N_EMPTY      11u
 #define MG_N_MANY       12u
 #define MG_N_NOFALL     13u
+#define MG_N_WEBFAIL    14u
+#define MG_N_WEBPORT    15u
 
 /* 与 pack_import.h 错误码一致（模块不 include 内部头）。 */
 #define MG_IMPORT_FULL (-122)
@@ -52,7 +55,7 @@ typedef uint8_t u8;
 #define MG_TOP_Y        56u
 #define MG_TAB_Y        68u
 #define MG_TAB_H        42u
-#define MG_TAB_W        196u
+#define MG_TAB_W        145u
 #define MG_TAB_GAP      6u
 #define MG_LIST_Y       122u
 #define MG_ROW_H        38u
@@ -64,28 +67,26 @@ typedef uint8_t u8;
 #define MG_FOOT_DIV_Y   412u
 #define MG_FOOT_Y       420u
 
-/* 控件索引：16 Panel。 */
+/* 控件索引：16 Panel（3 固定 + 4 页签 + 6 行 + 标记/滚动条/提示/底线）。 */
 enum {
     MG_P_BG = 0,
     MG_P_ACCENT,
-    MG_P_HDIV,
     MG_P_TAB0,
-    MG_P_ROW0 = MG_P_TAB0 + 3u,
+    MG_P_ROW0 = MG_P_TAB0 + MG_PAGE_COUNT,
     MG_P_MARK = MG_P_ROW0 + MG_UI_ROWS,
     MG_P_THUMB,
     MG_P_NOTICE,
     MG_P_FDIV
 };
 
-/* 控件索引：21 Label。 */
+/* 控件索引：21 Label（标题/活动包 + 4 页签 + 6 行名称/状态 + 提示/键位/位置）。 */
 enum {
     MG_L_TITLE = 0,
     MG_L_META,
     MG_L_TAB0,
-    MG_L_NAME0 = MG_L_TAB0 + 3u,
+    MG_L_NAME0 = MG_L_TAB0 + MG_PAGE_COUNT,
     MG_L_STATUS0 = MG_L_NAME0 + MG_UI_ROWS,
-    MG_L_EMPTY = MG_L_STATUS0 + MG_UI_ROWS,
-    MG_L_NOTICE,
+    MG_L_NOTICE = MG_L_STATUS0 + MG_UI_ROWS,
     MG_L_FOOT,
     MG_L_POS
 };
@@ -100,6 +101,9 @@ typedef struct {
     uint32_t pending;
     uint32_t notice;
     uint32_t sel[MG_PAGE_COUNT];
+    uint32_t web_on;
+    uint32_t web_state;
+    char web_ip[16];
 } MgState;
 typedef char mg_size_check[(sizeof(MgState) <= 12288u) ? 1 : -1];
 
@@ -264,8 +268,7 @@ static int mg_ui_ensure(ZvcUi *ui)
     mg_ui_panel_new(MG_P_BG, 0u, 0u, ZVC_UI_SCREEN_W, ZVC_UI_SCREEN_H,
                     ZVC_UI_COLOR_BG);
     mg_ui_panel_new(MG_P_ACCENT, MG_X, 14u, 6u, 28u, ZVC_UI_COLOR_ACCENT);
-    mg_ui_panel_new(MG_P_HDIV, MG_X, MG_TOP_Y, MG_W, 1u, ZVC_UI_COLOR_DIVIDER);
-    for (u32 i = 0; i < 3u; i++)
+    for (u32 i = 0; i < MG_PAGE_COUNT; i++)
         mg_ui_panel_new(MG_P_TAB0 + i, MG_X + i * (MG_TAB_W + MG_TAB_GAP),
                         MG_TAB_Y, MG_TAB_W, MG_TAB_H, ZVC_UI_COLOR_ROW_BG);
     for (u32 i = 0; i < MG_UI_ROWS; i++)
@@ -286,7 +289,7 @@ static int mg_ui_ensure(ZvcUi *ui)
                           ZVC_UI_HA_LEFT, "");
     ok &= mg_ui_label_new(MG_L_META, 280u, 10u, 340u, 34u,
                           ZVC_UI_HA_RIGHT, "");
-    for (u32 i = 0; i < 3u; i++)
+    for (u32 i = 0; i < MG_PAGE_COUNT; i++)
         ok &= mg_ui_label_new(MG_L_TAB0 + i,
                               MG_X + i * (MG_TAB_W + MG_TAB_GAP),
                               MG_TAB_Y + 1u, MG_TAB_W, MG_TAB_H - 4u,
@@ -298,8 +301,6 @@ static int mg_ui_ensure(ZvcUi *ui)
         ok &= mg_ui_label_new(MG_L_STATUS0 + i, 370u, y + 4u, 236u, 30u,
                               ZVC_UI_HA_RIGHT, "");
     }
-    ok &= mg_ui_label_new(MG_L_EMPTY, MG_X, 220u, MG_W, 44u,
-                          ZVC_UI_HA_CENTER, "");
     ok &= mg_ui_label_new(MG_L_NOTICE, MG_X + 12u, MG_NOTICE_Y + 1u,
                           MG_W - 24u, MG_NOTICE_H - 2u,
                           ZVC_UI_HA_LEFT, "");
@@ -326,6 +327,100 @@ static void mg_ui_hide(void)
 {
     if (g_mg_layer_state == 1u)
         zvc_ui_layer_hide(g_mg_layer.layer);
+}
+
+/* ---------------- Wi-Fi 网页管理（lut_web.c） ---------------- */
+static void mg_strcpy(char *dst, u32 cap, const char *src)
+{
+    u32 i = 0u;
+    if (!dst || !cap)
+        return;
+    if (src) {
+        while (src[i] && i + 1u < cap) {
+            dst[i] = src[i];
+            i++;
+        }
+    }
+    dst[i] = 0;
+}
+
+static int mg_streq(const char *a, const char *b)
+{
+    if (!a || !b)
+        return 0;
+    while (*a && *a == *b) {
+        a++;
+        b++;
+    }
+    return *a == 0 && *b == 0;
+}
+
+static int32_t mg_pump(uint32_t a, uint32_t b, uint32_t c, uint32_t arg);
+static void mg_draw(u32 view);
+static void mg_scan_packs(MgState *m);
+static void mg_scan_imports(MgState *m);
+
+static void mg_web_stop_state(MgState *m)
+{
+    if (m->web_on) {
+        (void)a7c_ui_hook_del(A7C_HOOK_FRAME_PUMP, (void *)mg_pump);
+        m->web_on = 0u;
+    }
+    lut_web_stop();
+    m->web_state = 0u;
+    m->web_ip[0] = 0;
+}
+
+static void mg_web_toggle(MgState *m)
+{
+    if (m->web_on) {
+        mg_web_stop_state(m);
+        m->notice = 0u;
+        return;
+    }
+    char ip[16];
+    char tok[10];
+    int rc = (int)lut_web_start(ip, (u32)sizeof(ip), tok, (u32)sizeof(tok));
+    if (rc != 0) {
+        m->notice = (rc == LUT_WEB_ERR_INUSE) ? MG_N_WEBPORT : MG_N_WEBFAIL;
+        return;
+    }
+    if (a7c_ui_hook_add(A7C_HOOK_FRAME_PUMP, (void *)mg_pump, 0u) != 0) {
+        lut_web_stop();
+        m->notice = MG_N_WEBFAIL;
+        return;
+    }
+    m->web_on = 1u;
+    m->web_state = lut_web_state();
+    mg_strcpy(m->web_ip, (u32)sizeof(m->web_ip), lut_web_ip());
+    m->notice = 0u;
+}
+
+static int32_t mg_pump(uint32_t a, uint32_t b, uint32_t c, uint32_t arg)
+{
+    (void)a;
+    (void)b;
+    (void)c;
+    (void)arg;
+    lut_web_pump();
+    MgState *m = g_mg;
+    if (!m)
+        return 0;
+    u32 dirty = lut_web_take_dirty();
+    if (dirty) {
+        mg_scan_packs(m);
+        mg_scan_imports(m);
+    }
+    if (m->page == MG_PAGE_WEB || dirty) {
+        u32 st = lut_web_state();
+        const char *ip = lut_web_ip();
+        if (dirty || st != m->web_state || !mg_streq(m->web_ip, ip)) {
+            m->web_state = st;
+            mg_strcpy(m->web_ip, (u32)sizeof(m->web_ip), ip);
+            mg_draw(0u);
+        }
+    }
+    return 0;
 }
 
 static void mg_scan_packs(MgState *m)
@@ -383,6 +478,8 @@ static int mg_notice_is_error(u32 n)
     case MG_N_MANY:
     case MG_N_NOFALL:
     case MG_N_FAIL:
+    case MG_N_WEBFAIL:
+    case MG_N_WEBPORT:
         return 1;
     default:
         return 0;
@@ -430,6 +527,8 @@ static const char *mg_notice_text(u32 n)
     case MG_N_MANY:    return zvc_sd_lang_text(ZVC_TXT_MANY);
     case MG_N_NOFALL:  return zvc_sd_lang_text(ZVC_TXT_NOFALL);
     case MG_N_FAIL:    return zvc_sd_lang_text(ZVC_TXT_FAIL);
+    case MG_N_WEBFAIL: return zvc_sd_lang_text(ZVC_TXT_WEB_START_FAIL);
+    case MG_N_WEBPORT: return zvc_sd_lang_text(ZVC_TXT_WEB_PORT_ERR);
     default:           return 0;
     }
 }
@@ -440,7 +539,16 @@ static const char *mg_page_hint(u32 page)
         return zvc_sd_lang_text(ZVC_TXT_HINT_PACKS);
     if (page == MG_PAGE_IMPORT)
         return zvc_sd_lang_text(ZVC_TXT_HINT_IMPORT);
+    if (page == MG_PAGE_WEB)
+        return zvc_sd_lang_text(ZVC_TXT_WEB_KEEP);
     return zvc_sd_lang_text(ZVC_TXT_HINT_DELETE);
+}
+
+static const char *mg_page_foot(u32 page)
+{
+    if (page == MG_PAGE_WEB)
+        return zvc_sd_lang_text(ZVC_TXT_WEB_HINT);
+    return zvc_sd_lang_text(ZVC_TXT_HUB_HINT);
 }
 
 static void mg_draw(u32 view)
@@ -449,7 +557,7 @@ static void mg_draw(u32 view)
     MgState *m = g_mg;
     if (!m || g_mg_layer_state != 1u)
         return;
-    u32 cnt = mg_cur_count(m);
+    u32 cnt = (m->page == MG_PAGE_WEB) ? 0u : mg_cur_count(m);
     u32 *selp = mg_cur_sel(m);
     u32 sel = *selp;
     if (sel >= cnt)
@@ -484,8 +592,8 @@ static void mg_draw(u32 view)
     }
     mg_ui_text(MG_L_META, buf);
 
-    /* 顶部三页签：当前页橙底，其余深灰底；数量直接写在页签上。 */
-    for (u32 i = 0; i < 3u; i++) {
+    /* 顶部四页签：当前页橙底，其余深灰底；数量直接写在页签上（网页页不显示数量）。 */
+    for (u32 i = 0; i < MG_PAGE_COUNT; i++) {
         u32 c = (i == MG_PAGE_IMPORT) ? m->nimports : m->npacks;
         mg_ui_pcol(MG_P_TAB0 + i, m->page == i ? ZVC_UI_COLOR_ACCENT
                                                : ZVC_UI_COLOR_ROW_BG);
@@ -494,15 +602,78 @@ static void mg_draw(u32 view)
             p = mg_put(p, zvc_sd_lang_text(ZVC_TXT_PACKS));
         else if (i == MG_PAGE_IMPORT)
             p = mg_put(p, zvc_sd_lang_text(ZVC_TXT_IMPORT));
-        else
+        else if (i == MG_PAGE_DELETE)
             p = mg_put(p, zvc_sd_lang_text(ZVC_TXT_DELETE));
-        *p++ = ' ';
-        p = mg_putu(p, c);
+        else
+            p = mg_put(p, zvc_sd_lang_text(ZVC_TXT_WEB_TAB));
+        if (i != MG_PAGE_WEB) {
+            *p++ = ' ';
+            p = mg_putu(p, c);
+        }
         *p = 0;
         mg_ui_text(MG_L_TAB0 + i, buf);
     }
 
     u32 has_sel = cnt ? 1u : 0u;
+    if (m->page == MG_PAGE_WEB) {
+        /* 网页页：row0 开关，row1 地址，row2 口令，row3 状态；其余隐藏。 */
+        for (u32 i = 0; i < MG_UI_ROWS; i++) {
+            u32 ni = MG_L_NAME0 + i;
+            u32 si = MG_L_STATUS0 + i;
+            const char *lft = "";
+            const char *rgt = "";
+            if (i == 0u) {
+                lft = zvc_sd_lang_text(ZVC_TXT_WEB_TITLE);
+                rgt = zvc_sd_lang_text(m->web_on ? ZVC_TXT_WEB_ON
+                                                 : ZVC_TXT_WEB_OFF);
+            } else if (m->web_on && i == 1u) {
+                lft = zvc_sd_lang_text(ZVC_TXT_WEB_URL);
+                if (m->web_ip[0]) {
+                    p = buf;
+                    p = mg_put(p, "http://");
+                    p = mg_put(p, m->web_ip);
+                    *p++ = ':';
+                    p = mg_putu(p, LUT_WEB_PORT);
+                    *p++ = '/';
+                    *p = 0;
+                    mg_ui_text(si, buf);
+                } else {
+                    mg_ui_text(si, zvc_sd_lang_text(ZVC_TXT_WEB_NOIP));
+                }
+                mg_ui_text(ni, lft);
+                continue;
+            } else if (m->web_on && i == 2u) {
+                lft = zvc_sd_lang_text(ZVC_TXT_WEB_TOKEN);
+                rgt = lut_web_token();
+            } else if (m->web_on && i == 3u) {
+                lft = "";
+                rgt = zvc_sd_lang_text(m->web_state == 2u ? ZVC_TXT_WEB_BUSY
+                                                          : ZVC_TXT_WEB_WAIT);
+            }
+            mg_ui_text(ni, lft);
+            mg_ui_text(si, rgt);
+            mg_ui_pcol(MG_P_ROW0 + i,
+                       i == 0u ? ZVC_UI_COLOR_ACCENT
+                               : (i < 4u ? ZVC_UI_COLOR_ROW_BG
+                                         : ZVC_UI_COLOR_TRANSPARENT));
+        }
+        /* 选中位置：固定 row0 左侧白标 */
+        mg_ui_prect(MG_P_MARK, MG_X, MG_LIST_Y, 4u, MG_ROW_H);
+        mg_ui_pcol(MG_P_MARK, ZVC_UI_COLOR_TEXT);
+        mg_ui_pcol(MG_P_THUMB, ZVC_UI_COLOR_TRANSPARENT);
+        mg_ui_text(MG_L_POS, "");
+        ZvcUiColor wnc = ZVC_UI_COLOR_ROW_BG;
+        const char *wnt = mg_notice_text(m->notice);
+        if (!wnt) {
+            wnt = mg_page_hint(MG_PAGE_WEB);
+        } else if (mg_notice_is_error(m->notice)) {
+            wnc = ZVC_UI_COLOR_DANGER_BG;
+        }
+        mg_ui_pcol(MG_P_NOTICE, wnc);
+        mg_ui_text(MG_L_NOTICE, wnt ? wnt : "");
+        mg_ui_text(MG_L_FOOT, mg_page_foot(MG_PAGE_WEB));
+        return;
+    }
     for (u32 i = 0; i < MG_UI_ROWS; i++) {
         u32 idx = start + i;
         u32 pi = MG_P_ROW0 + i;
@@ -593,22 +764,21 @@ static void mg_draw(u32 view)
         nt = buf;
     } else {
         nt = mg_notice_text(m->notice);
-        if (!nt)
-            nt = mg_page_hint(m->page);
-        else if (mg_notice_is_ok(m->notice))
+        if (!nt) {
+            if (cnt == 0u)
+                nt = zvc_sd_lang_text(m->page == MG_PAGE_IMPORT
+                                          ? ZVC_TXT_NO_IMPORTS
+                                          : ZVC_TXT_NO_PACKS);
+            else
+                nt = mg_page_hint(m->page);
+        } else if (mg_notice_is_ok(m->notice)) {
             nc = ZVC_UI_COLOR_ACCENT;
-        else if (mg_notice_is_error(m->notice))
+        } else if (mg_notice_is_error(m->notice)) {
             nc = ZVC_UI_COLOR_DANGER_BG;
+        }
     }
     mg_ui_pcol(MG_P_NOTICE, nc);
     mg_ui_text(MG_L_NOTICE, nt ? nt : "");
-
-    if (cnt == 0u)
-        mg_ui_text(MG_L_EMPTY, zvc_sd_lang_text(
-                    m->page == MG_PAGE_IMPORT ? ZVC_TXT_NO_IMPORTS
-                                              : ZVC_TXT_NO_PACKS));
-    else
-        mg_ui_text(MG_L_EMPTY, "");
 
     mg_ui_text(MG_L_FOOT, zvc_sd_lang_text(ZVC_TXT_HUB_HINT));
     if (cnt) {
@@ -657,6 +827,43 @@ int32_t lut_manage_action(ZvcUi *ui, ZvcUiKey key)
     if (!m)
         return 0;
 
+    if (m->page == MG_PAGE_WEB) {
+        if (key == ZVC_UI_KEY_LEFT || key == ZVC_UI_KEY_RIGHT) {
+            if (key == ZVC_UI_KEY_RIGHT) {
+                if (m->page + 1u < MG_PAGE_COUNT)
+                    m->page++;
+            } else {
+                if (m->page > 0u)
+                    m->page--;
+            }
+            m->pending = 0u;
+            m->notice = 0u;
+            mg_draw(0u);
+            return 1;
+        }
+        if (key == ZVC_UI_KEY_UP || key == ZVC_UI_KEY_DOWN ||
+            key == ZVC_UI_KEY_DIAL) {
+            m->pending = 0u;
+            m->notice = 0u;
+            mg_draw(0u);
+            return 1;
+        }
+        if (key == ZVC_UI_KEY_REFRESH_PASS) {
+            mg_draw(0u);
+            return 0;
+        }
+        if (key == ZVC_UI_KEY_REFRESH) {
+            mg_draw(0u);
+            return 1;
+        }
+        if (key == ZVC_UI_KEY_OK) {
+            m->pending = 0u;
+            mg_web_toggle(m);
+            mg_draw(0u);
+            return 1;
+        }
+        return 0;
+    }
     if (key == ZVC_UI_KEY_LEFT || key == ZVC_UI_KEY_RIGHT) {
         /* 取消待确认；切页签边界停止，避免误跳到另一端。 */
         m->pending = 0u;
@@ -769,6 +976,8 @@ void lut_manage_draw(ZvcUi *ui)
 int32_t lut_manage_leave(ZvcUi *ui)
 {
     (void)ui;
+    if (g_mg)
+        mg_web_stop_state(g_mg);
     mg_ui_hide();
     g_mg = 0;
     g_mg_active = 0u;

@@ -671,7 +671,8 @@ def build_module(mod_dir, out_dir=None, keep_work=False) -> dict:
     if mod_id == "hub":
         raise BuildError("id 'hub' is reserved for the permanent hub")
     srcs = sorted(mod_dir.glob("*.c"))
-    if not srcs:
+    embed_script = mod_dir / "embed.py"
+    if not srcs and not embed_script.exists():
         raise BuildError(f"no .c sources in {mod_dir}")
     ram_budget = read_ram_budget(mod_dir)
     required_abi = read_required_abi(mod_dir)
@@ -685,10 +686,20 @@ def build_module(mod_dir, out_dir=None, keep_work=False) -> dict:
     work = Path(tempfile.mkdtemp(prefix=f".tmp_{mod_id}_", dir=str(out_dir)))
     try:
         kind, compiler, ld = _toolchain()
+        embed_srcs = []
+        embed_dir = work / "embed"
+        if embed_script.exists():
+            embed_dir.mkdir(parents=True, exist_ok=True)
+            _run([sys.executable, str(embed_script),
+                  "--out-dir", str(embed_dir)], mod_dir)
+            embed_srcs = sorted(embed_dir.glob("*.c"))
+            if not embed_srcs:
+                raise BuildError(f"{embed_script.name} generated no .c sources")
         inc = [
             f"-I{mod_dir}",
             f"-I{ROOT / 'src' / 'ui_core'}",
             f"-I{ROOT / 'src'}",
+            f"-I{embed_dir}",
         ]
         defines = [
             "-DA7C_UI_DYNAMIC",
@@ -716,7 +727,7 @@ def build_module(mod_dir, out_dir=None, keep_work=False) -> dict:
                 "-Wframe-larger-than=1",
             ]
         base = arch + common + stack_flags
-        all_srcs = list(srcs) + [SHIM]
+        all_srcs = list(srcs) + embed_srcs + [SHIM]
         objs = []
         su_paths = []
         zig_entries = []

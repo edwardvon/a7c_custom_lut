@@ -36,21 +36,13 @@ enum {
 #define CMD_ROW_H    48u
 #define CMD_ROW_STEP 52u
 
-typedef struct {
-    u32 title;
-    u32 id;
-    u32 type;
-    i32 order;
-    u32 (*get)(u32 id);
-    i32 (*set)(u32 id, u32 v);
-    u32 option_count;
-    u32 option_titles[A7C_CMD_MAX_OPTIONS];
-} CmdItem;
-
+/* 槽位只保存模块声明表指针 + 排序下标（模块装载期间镜像常驻），
+ * 不再深拷贝 A7cCmdDef/A7cCmdItem，省去 16×744 B 常驻 BSS。 */
 typedef struct {
     const A7cUiModule *owner;
+    const A7cCmdDef *def;
     u32 count;
-    CmdItem items[A7C_CMD_MAX_ITEMS];
+    u8 order[A7C_CMD_MAX_ITEMS]; /* 按 def->items[i].order 稳定升序 */
 } CmdSlot;
 
 static CmdSlot g_cmd_slots[A7C_UI_MAX_MODULES];
@@ -58,10 +50,15 @@ static const A7cUiModule *g_cmd_target;
 
 static struct {
     ZvcUiLayer ly;
+    ZvcUi *ui;
     void *pool;
     u8 built;
     u32 sel;
+    int32_t touch_row;
 } g_cmd;
+
+static int32_t cmd_action(ZvcUi *ui, ZvcUiKey key);
+static int32_t cmd_touch(const ZvcUiTouchEvent *ev, uint32_t arg);
 
 static int cmd_in_image(u32 p, u32 len, u32 base, u32 span)
 {
@@ -71,17 +68,11 @@ static int cmd_in_image(u32 p, u32 len, u32 base, u32 span)
     return d < span && len <= span - d;
 }
 
-static void cmd_copy_item(CmdItem *d, const CmdItem *s)
+static const A7cCmdItem *cmd_slot_item(const CmdSlot *s, u32 pos)
 {
-    d->title = s->title;
-    d->id = s->id;
-    d->type = s->type;
-    d->order = s->order;
-    d->get = s->get;
-    d->set = s->set;
-    d->option_count = s->option_count;
-    for (u32 k = 0; k < A7C_CMD_MAX_OPTIONS; k++)
-        d->option_titles[k] = s->option_titles[k];
+    if (!s || !s->def || pos >= s->count)
+        return 0;
+    return &s->def->items[s->order[pos]];
 }
 
 static CmdSlot *cmd_slot_of(const A7cUiModule *m)
@@ -119,11 +110,13 @@ int32_t a7c_ui_cmd_register(const A7cUiModule *m, const A7cCmdDef *def,
     if (!slot)
         return (int32_t)A7C_MOD_FAIL_NOMEM;
     slot->owner = m;
+    slot->def = def;
     slot->count = count;
     for (u32 i = 0; i < count; i++) {
         const A7cCmdItem *it = &def->items[i];
         if (it->type > A7C_CMD_CYCLE) {
             slot->owner = 0;
+            slot->def = 0;
             slot->count = 0;
             return (int32_t)A7C_MOD_FAIL_CMD;
         }
@@ -131,37 +124,34 @@ int32_t a7c_ui_cmd_register(const A7cUiModule *m, const A7cCmdDef *def,
         u32 sp = (u32)(uintptr_t)it->set;
         if (gp && !cmd_in_image(gp & ~1u, 2u, base, span)) {
             slot->owner = 0;
+            slot->def = 0;
             slot->count = 0;
             return (int32_t)A7C_MOD_FAIL_CMD;
         }
         if (sp && !cmd_in_image(sp & ~1u, 2u, base, span)) {
             slot->owner = 0;
+            slot->def = 0;
             slot->count = 0;
             return (int32_t)A7C_MOD_FAIL_CMD;
         }
         if (it->type == A7C_CMD_TOGGLE && (!gp || !sp)) {
             slot->owner = 0;
+            slot->def = 0;
             slot->count = 0;
             return (int32_t)A7C_MOD_FAIL_CMD;
         }
         if (it->type == A7C_CMD_ACTION && !sp) {
             slot->owner = 0;
+            slot->def = 0;
             slot->count = 0;
             return (int32_t)A7C_MOD_FAIL_CMD;
         }
-        CmdItem *d = &slot->items[i];
-        d->title = it->title;
-        d->id = it->id;
-        d->type = it->type;
-        d->order = it->order;
-        d->get = it->get;
-        d->set = it->set;
-        d->option_count = 0u;
         if (it->type == A7C_CMD_CYCLE) {
             if (!gp || !sp || it->option_count == 0u ||
                 it->option_count > A7C_CMD_MAX_OPTIONS ||
                 !it->option_titles) {
                 slot->owner = 0;
+                slot->def = 0;
                 slot->count = 0;
                 return (int32_t)A7C_MOD_FAIL_CMD;
             }
@@ -169,24 +159,24 @@ int32_t a7c_ui_cmd_register(const A7cUiModule *m, const A7cCmdDef *def,
             if ((op & 3u) != 0u ||
                 !cmd_in_image(op, it->option_count * 4u, base, span)) {
                 slot->owner = 0;
+                slot->def = 0;
                 slot->count = 0;
                 return (int32_t)A7C_MOD_FAIL_CMD;
             }
-            d->option_count = it->option_count;
-            for (u32 k = 0; k < it->option_count; k++)
-                d->option_titles[k] = it->option_titles[k];
         }
     }
-    /* 按 order 稳定升序排序（同序保持声明顺序）。 */
+    /* 只排下标：按 order 稳定升序（同序保持声明顺序）。 */
+    for (u32 i = 0; i < count; i++)
+        slot->order[i] = (u8)i;
     for (u32 i = 1u; i < count; i++) {
-        CmdItem tmp;
-        cmd_copy_item(&tmp, &slot->items[i]);
+        u8 key = slot->order[i];
+        i32 key_order = def->items[key].order;
         u32 j = i;
-        while (j > 0u && slot->items[j - 1u].order > tmp.order) {
-            cmd_copy_item(&slot->items[j], &slot->items[j - 1u]);
+        while (j > 0u && def->items[slot->order[j - 1u]].order > key_order) {
+            slot->order[j] = slot->order[j - 1u];
             j--;
         }
-        cmd_copy_item(&slot->items[j], &tmp);
+        slot->order[j] = key;
     }
     return 0;
 }
@@ -198,6 +188,7 @@ void a7c_ui_cmd_remove(const A7cUiModule *m)
     for (u32 i = 0; i < A7C_UI_MAX_MODULES; i++) {
         if (g_cmd_slots[i].owner == m) {
             g_cmd_slots[i].owner = 0;
+            g_cmd_slots[i].def = 0;
             g_cmd_slots[i].count = 0u;
             return;
         }
@@ -269,7 +260,7 @@ static int cmd_build(void)
     return 1;
 }
 
-static void cmd_value_text(const CmdItem *it, const char **out)
+static void cmd_value_text(const A7cCmdItem *it, const char **out)
 {
     *out = "";
     if (!it)
@@ -287,6 +278,18 @@ static void cmd_value_text(const CmdItem *it, const char **out)
     }
 }
 
+static u32 cmd_top_for(u32 n, u32 sel)
+{
+    u32 top = 0u;
+    if (n > CMD_ROWS) {
+        if (sel >= CMD_ROWS)
+            top = sel - (CMD_ROWS - 1u);
+        if (top > n - CMD_ROWS)
+            top = n - CMD_ROWS;
+    }
+    return top;
+}
+
 static void cmd_draw(ZvcUi *ui)
 {
     (void)ui;
@@ -298,13 +301,7 @@ static void cmd_draw(ZvcUi *ui)
     u32 n = slot->count;
     if (g_cmd.sel >= n)
         g_cmd.sel = n - 1u;
-    u32 top = 0u;
-    if (n > CMD_ROWS) {
-        if (g_cmd.sel >= CMD_ROWS)
-            top = g_cmd.sel - (CMD_ROWS - 1u);
-        if (top > n - CMD_ROWS)
-            top = n - CMD_ROWS;
-    }
+    u32 top = cmd_top_for(n, g_cmd.sel);
     if (n) {
         u32 sy = CMD_LIST_Y + (g_cmd.sel - top) * CMD_ROW_STEP;
         zvc_ui_panel_rect_i(cmd_panel(CP_SEL), CMD_LIST_X, sy, CMD_LIST_W,
@@ -322,8 +319,8 @@ static void cmd_draw(ZvcUi *ui)
         const char *tt = "";
         const char *vt = "";
         if (top + i < n) {
-            const CmdItem *it = &slot->items[top + i];
-            if (a7c_ui_title_valid(it->title))
+            const A7cCmdItem *it = cmd_slot_item(slot, top + i);
+            if (it && a7c_ui_title_valid(it->title))
                 tt = a7c_ui_text(it->title);
             cmd_value_text(it, &vt);
         }
@@ -352,8 +349,10 @@ static int32_t cmd_enter(ZvcUi *ui, uint32_t route)
         g_cmd.built = 1u;
     }
     g_cmd.sel = 0u;
+    g_cmd.ui = ui;
+    g_cmd.touch_row = -1;
     zvc_ui_layer_show(g_cmd.ly.layer);
-    (void)ui;
+    (void)a7c_ui_hook_add(A7C_HOOK_TOUCH, (void *)cmd_touch, 0u);
     return 1;
 }
 
@@ -380,7 +379,9 @@ static int32_t cmd_action(ZvcUi *ui, ZvcUiKey key)
     case ZVC_UI_KEY_OK: {
         if (g_cmd.sel >= slot->count)
             return 1;
-        CmdItem *it = &slot->items[g_cmd.sel];
+        const A7cCmdItem *it = cmd_slot_item(slot, g_cmd.sel);
+        if (!it)
+            return 1;
         a7c_ui_owner_enter(g_cmd_target);
         if (it->type == A7C_CMD_TOGGLE) {
             u32 cur = it->get ? it->get(it->id) : 0u;
@@ -422,9 +423,78 @@ static int32_t cmd_action(ZvcUi *ui, ZvcUiKey key)
     }
 }
 
+static int32_t cmd_touch(const ZvcUiTouchEvent *ev, uint32_t arg)
+{
+    (void)arg;
+    if (!ev || !g_cmd.built || !g_cmd.ui)
+        return 0;
+    CmdSlot *slot = cmd_slot_of(g_cmd_target);
+    if (!slot)
+        return 0;
+    u32 n = slot->count;
+    if (!n)
+        return 0;
+    if (g_cmd.sel >= n)
+        g_cmd.sel = n - 1u;
+    u32 top = cmd_top_for(n, g_cmd.sel);
+
+    if (ev->phase == ZVC_UI_TOUCH_DOWN) {
+        if (ev->x >= (int16_t)CMD_LIST_X &&
+            ev->x < (int16_t)(CMD_LIST_X + CMD_LIST_W) &&
+            ev->y >= (int16_t)CMD_LIST_Y &&
+            ev->y < (int16_t)(CMD_LIST_Y + CMD_ROWS * CMD_ROW_STEP)) {
+            u32 row = (u32)(ev->y - (int16_t)CMD_LIST_Y) / CMD_ROW_STEP;
+            if (row < CMD_ROWS && top + row < n) {
+                g_cmd.sel = top + row;
+                g_cmd.touch_row = (int32_t)g_cmd.sel;
+                cmd_draw(g_cmd.ui);
+                return 1;
+            }
+        }
+        g_cmd.touch_row = -1;
+        return 0;
+    }
+    if (ev->phase == ZVC_UI_TOUCH_MOVE)
+        return g_cmd.touch_row >= 0 ? 1 : 0;
+    if (ev->phase == ZVC_UI_TOUCH_CANCEL) {
+        g_cmd.touch_row = -1;
+        return 0;
+    }
+    if (ev->phase != ZVC_UI_TOUCH_UP)
+        return 0;
+
+    int32_t dx = (int32_t)ev->x - (int32_t)ev->sx;
+    int32_t dy = (int32_t)ev->y - (int32_t)ev->sy;
+    int32_t adx = dx < 0 ? -dx : dx;
+    int32_t ady = dy < 0 ? -dy : dy;
+    if (ev->flags & ZVC_UI_TOUCH_FLAG_MOVED) {
+        g_cmd.touch_row = -1;
+        if (ady >= 36 && ady > adx) {
+            if (dy < 0) {
+                if (g_cmd.sel + 1u < n)
+                    g_cmd.sel++;
+            } else {
+                if (g_cmd.sel > 0u)
+                    g_cmd.sel--;
+            }
+            cmd_draw(g_cmd.ui);
+        }
+        return 1;
+    }
+    int32_t tr = g_cmd.touch_row;
+    g_cmd.touch_row = -1;
+    if (tr >= 0 && (u32)tr == g_cmd.sel) {
+        (void)cmd_action(g_cmd.ui, ZVC_UI_KEY_OK);
+        return 1;
+    }
+    return 0;
+}
+
 static int32_t cmd_leave(ZvcUi *ui)
 {
     (void)ui;
+    (void)a7c_ui_hook_del(A7C_HOOK_TOUCH, (void *)cmd_touch);
+    g_cmd.touch_row = -1;
     if (g_cmd.built)
         zvc_ui_layer_hide(g_cmd.ly.layer);
     g_cmd_target = 0;

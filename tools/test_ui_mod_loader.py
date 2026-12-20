@@ -586,6 +586,10 @@ class UiModHostTest(unittest.TestCase):
         out = self.run_case("hooks")
         self.assertIn("hooks ok", out)
 
+    def test_touch(self):
+        out = self.run_case("touch")
+        self.assertIn("touch ok", out)
+
     def test_pool(self):
         out = self.run_case("pool")
         self.assertIn("pool ok", out)
@@ -685,16 +689,22 @@ class UiModHostTest(unittest.TestCase):
                 {"id": 0x0007, "version": 1},  # A7C_UI_SVC_MEM
             ],
             "lutmgr": [
-                {"id": 0x0001, "version": 2},
-                {"id": 0x0005, "version": 1},
-                {"id": 0x0007, "version": 1},
+                {"id": 0x0001, "version": 2},  # A7C_UI_SVC_FS v2
+                {"id": 0x0002, "version": 1},  # A7C_UI_SVC_TIME
+                {"id": 0x0005, "version": 1},  # A7C_UI_SVC_SD
+                {"id": 0x0007, "version": 1},  # A7C_UI_SVC_MEM
+                {"id": 0x000C, "version": 1},  # A7C_UI_SVC_NET
             ],
             "lcd_cal": [
                 {"id": 0x0005, "version": 1},  # A7C_UI_SVC_SD
             ],
             "wifi_shell": [
-                {"id": 0x0001, "version": 1},  # A7C_UI_SVC_FS
+                {"id": 0x0001, "version": 2},  # A7C_UI_SVC_FS v2
                 {"id": 0x0003, "version": 1},  # A7C_UI_SVC_IPC
+                {"id": 0x0007, "version": 1},  # A7C_UI_SVC_MEM
+                {"id": 0x0009, "version": 1},  # A7C_UI_SVC_PROC
+                {"id": 0x000B, "version": 1},  # A7C_UI_SVC_WIDGET
+                {"id": 0x000D, "version": 1},  # A7C_UI_SVC_PM
             ],
         }
         for mod_id in ("lutsel", "lutmgr", "lcd_cal", "wifi_shell"):
