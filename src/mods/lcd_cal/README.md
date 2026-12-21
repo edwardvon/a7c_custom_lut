@@ -58,12 +58,12 @@ python -m unittest discover -s tools -p "test_*.py"
 
 当前离线产物（2026-12-18 Host ABI v7 重编，page7 直列入口）：
 
-- `build/ui_mods/lcd_cal.7CM`：21464 B、span 24576、重定位 7、`ram_budget` 0，含 68 B `a7c_mod_page7`
+- `prebuilt/sd/7CM/MODS/LCDCAL.7CM`（中间产物 `build/ui_mods/lcd_cal.7CM`）：21464 B、span 24576、重定位 7、`ram_budget` 0，含 68 B `a7c_mod_page7`
 - 文件 md5：`0194186155ae3b466c3b8b846d332529`
 - 需与 ABI v7 preload/page7.bin 配套（prebuilt `libzvc_preload.so` 58560 B、`page7.bin` 4858 B；旧 v5/v6 `.7CM` 经只读兼容视图运行，更早/越界版本按头部拒绝）
 - `check_ui_modules.py`、`test_ui_mod_loader.py`（真实模块解析）、其余离线单测与 boot gates 通过
 
-部署方式：将 `build/ui_mods/lcd_cal.7CM` 覆盖 SD 卡 `B:/7CM/MODS/LCDCAL.7CM` 后重启（不涉及 flash 写入）。
+部署方式：执行 `python tools/build_all.py --prebuilt`（或 `build_ui_mod.py src/mods/lcd_cal` + `make_prebuilt.py`），将 `prebuilt/sd/7CM/MODS/LCDCAL.7CM` 覆盖 SD 卡 `B:/7CM/MODS/LCDCAL.7CM` 后重启（不涉及 flash 写入）。
 
 ## 5. 验证记录
 

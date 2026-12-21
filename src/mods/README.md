@@ -37,12 +37,14 @@
    文案三语（`ZVC_TXT_*` 或 `title_register`）；控件数不超描述符预算。
 4. **构建**：
    ```powershell
-   python tools\build_ui_mod.py src\mods\lutsel    # → build/ui_mods/lutsel.7CM + lutsel.json
+   python tools\build_all.py --prebuilt            # 全链重建并统一打包 prebuilt/sd/7CM/
+   python tools\build_ui_mod.py src\mods\lutsel    # 单模块中间产物 build/ui_mods/lutsel.7CM + json
+   python tools\make_prebuilt.py                   # 把中间产物打包成 prebuilt/sd/7CM/{MODS,WEB,...}
    python tools\check_ui_modules.py                # 静态门禁（头/服务/预算/段约束）
    python -m unittest discover -s tools -p "test_*.py"
    ```
-5. **部署**：把 `build/ui_mods/<id>.7CM` 改名为 SD 8.3 大写文件名放到 `B:/7CM/MODS/`
-   （`LUTSEL.7CM`、`LUTMGR.7CM`、`LCDCAL.7CM`、`WIFI.7CM`），冷重启/重开菜单生效；
+5. **部署**：把 `prebuilt/sd/7CM/` 整体复制到 SD 卡（`prebuilt/sd/7CM/MODS/` 已按 SD 8.3 大写名打好
+   `LUTSEL.7CM`、`LUTMGR.7CM`、`LCDCAL.7CM`、`WIFI.7CM`，无需手动改名），冷重启/重开菜单生效；
    旧的单一 `LUT.7CM` 已退役，需删除。
 6. **独立边界**：模块间不共享内存；LUT 两模块只通过 `/setting/a7c/look.conf` 协作；FL4 由 LUTSEL 按需
    从 `B:/7CM/LUTSEL/zvc_fl4.ko` 经 KMOD 服务加载，LUTMGR/LCDCAL/WIFI 不加载 FL4、不碰 viewUnified2 面板。

@@ -10,7 +10,7 @@
 | 项目 | 值 |
 |---|---|
 | 模块 id / 符号 | `lutmgr` / `zvc_mod_lutmgr` |
-| SD 文件 | `B:/7CM/MODS/LUTMGR.7CM`（构建产物 `build/ui_mods/lutmgr.7CM`） |
+| SD 文件 | `B:/7CM/MODS/LUTMGR.7CM`（统一成品 `prebuilt/sd/7CM/MODS/LUTMGR.7CM`，中间产物 `build/ui_mods/lutmgr.7CM`） |
 | 加载策略 | **on_demand**（`flags=0`，无常驻 `a7c_mod_init`）；首次打开菜单 `ensure_loaded()` 时装载 |
 | page7 入口 | 「LUT管理」`PAGE`，`route=0`，order=20（同时进入 hub 的 PAGE 模块列表） |
 | Host ABI | 7（`required_abi=7`）；服务依赖 FS v2 / SD v1 / MEM v1 |
@@ -55,10 +55,11 @@
 ## 构建与部署
 
 ```powershell
-python tools\build_ui_mod.py src\mods\lutmgr   # → build/ui_mods/lutmgr.7CM
+python tools\build_ui_mod.py src\mods\lutmgr   # → build/ui_mods/lutmgr.7CM（中间产物）
+python tools\make_prebuilt.py                  # → prebuilt/sd/7CM/MODS/LUTMGR.7CM
 python tools\check_ui_modules.py               # 模块静态门禁
 ```
 
-- 把 `build/ui_mods/lutmgr.7CM` 复制为 SD `B:/7CM/MODS/LUTMGR.7CM`；旧 `LUT.7CM` 需从 SD 移除。
+- 把 `prebuilt/sd/7CM/` 整体复制到 SD 卡（其中 `MODS/LUTMGR.7CM` 即 SD `B:/7CM/MODS/LUTMGR.7CM`）；旧 `LUT.7CM` 需从 SD 移除。
 - 与 `LUTSEL.7CM`、`LCDCAL.7CM`、`WIFI.7CM` 同处 `B:/7CM/MODS/`；无模块时第 7 页签仍保留并显示一行提示。
 - `look.conf` 契约、包格式与验收记录详见 [47](../../../docs/40-UI与菜单/47-LUT选择与LUT管理说明.md)。

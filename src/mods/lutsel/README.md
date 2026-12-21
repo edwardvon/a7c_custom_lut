@@ -11,7 +11,7 @@
 | 项目 | 值 |
 |---|---|
 | 模块 id / 符号 | `lutsel` / `zvc_mod_lutsel` |
-| SD 文件 | `B:/7CM/MODS/LUTSEL.7CM`（构建产物 `build/ui_mods/lutsel.7CM`） |
+| SD 文件 | `B:/7CM/MODS/LUTSEL.7CM`（统一成品 `prebuilt/sd/7CM/MODS/LUTSEL.7CM`，中间产物 `build/ui_mods/lutsel.7CM`） |
 | 加载策略 | **boot**（`A7C_UI_MOD_POLICY=1`，容器 `flags=1`；导出 `a7c_mod_init`） |
 | page7 入口 | 「LUT选择」`VIEW`，`route=1`，order=10（VIEW-only，不进入 hub） |
 | Host ABI | 7（`required_abi=7`）；服务依赖 FS v2 / SD v1 / KMOD v1 / MEM v1 |
@@ -54,12 +54,13 @@
 ## 构建与部署
 
 ```powershell
-python tools\build_all.py --prebuilt        # 生成 lutsel_plan.h（依赖 lut_view_v2 产物）
-python tools\build_ui_mod.py src\mods\lutsel # → build/ui_mods/lutsel.7CM
+python tools\build_all.py --prebuilt        # 生成 lutsel_plan.h 并统一打包 prebuilt/sd/7CM/
+python tools\build_ui_mod.py src\mods\lutsel # → build/ui_mods/lutsel.7CM（中间产物）
+python tools\make_prebuilt.py                # → prebuilt/sd/7CM/MODS/LUTSEL.7CM
 ```
 
-- 把 `build/ui_mods/lutsel.7CM` 复制为 SD `B:/7CM/MODS/LUTSEL.7CM`；设备上需同时存在
-  `B:/7CM/LUTSEL/zvc_fl4.ko` 与可选回退包 `a7c_looks.bin`。
+- 把 `prebuilt/sd/7CM/` 整体复制到 SD 卡（其中 `MODS/LUTSEL.7CM` 即 SD `B:/7CM/MODS/LUTSEL.7CM`）；
+  设备上需同时存在 `B:/7CM/LUTSEL/zvc_fl4.ko` 与可选回退包 `a7c_looks.bin`。
 - 不含 FL4 加载/面板注入逻辑的旧 `LUT.7CM` 已退役；`LUTSEL` 与 `LUTMGR` 不互相调用、不共享内存，
   只通过 `/setting/a7c/look.conf` 协作。
 

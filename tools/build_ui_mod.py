@@ -4,14 +4,15 @@
     python tools/build_ui_mod.py src/mods/<id>
     python tools/build_ui_mod.py <mod_dir> --out-dir <dir>
 
-产物：
+产物（本脚本只输出本地构建中间物；发布/部署用 tools/make_prebuilt.py 统一打包到
+prebuilt/sd/7CM/MODS/<8.3 大写名>.7CM，build_all.py --prebuilt 会自动完成）：
     build/ui_mods/<id>.7CM   48 B 容器头 + 校验后的 ELF32 ARM PIC
     build/ui_mods/<id>.json  容器/ELF 元数据（大小、span、重定位数、栈用量等）
 
 工具链复用 build_preload.py 的解析（ZVC_ARM_TOOLCHAIN 的 arm-none-eabi-gcc
 或 zig cc）。模块以 `-DA7C_UI_DYNAMIC -DA7C_UI_MOD_SYMBOL=zvc_mod_<id>` 编译，
 并与 SDK shim（src/ui_core/a7c_ui_mod_shim.c）链接；只导出 `a7c_mod_entry`。
-不自动拼 SD 镜像，仅输出 .7CM 供阶段 C 手工拷贝为 8.3 文件名。
+不自动拼 SD 镜像；prebuilt/sd/7CM/MODS/ 的 8.3 大写文件名由 make_prebuilt.py 统一映射打包。
 """
 import argparse
 import json

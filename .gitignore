@@ -19,8 +19,9 @@ source/string_simplifiedchinese.uxc
 training/data/
 training/
 # 构建产物（全部可由源码重建：目标文件、ELF、.ko、载荷 bin、manifest、生成的 .h）
+# build/ 仅作本地编译中间目录（如 build/ui_mods/*.7CM），交付成品统一在 prebuilt/
 src/*/build/
-build/zca*
+build/
 # 第7页签 shim 的产物与调试暂存都在源码旁（旧 L3 部署脚本已移除，正式注入走 zvc_boot）
 src/page7_menu/shim/build/
 src/page7_menu/shim/regions/

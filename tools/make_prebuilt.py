@@ -1,18 +1,27 @@
 #!/usr/bin/env python3
 """Assemble a prebuilt/ payload directory from the current build outputs.
 
-The result is exactly what tools/persist.py install expects: four persistent
-payloads plus a manifest.json holding each file's byte count and SHA-256.
-zvc_fl4.ko and a7c_looks.bin are no longer installed to /setting/zvc; they are
-staged for manual SD deployment under prebuilt/sd/7CM/LUTSEL/ (LUTSEL loads
-B:/7CM/LUTSEL/zvc_fl4.ko and falls back to B:/7CM/LUTSEL/a7c_looks.bin).
+The result is the single distribution tree used by tools/persist.py install
+and SD deployment:
+
+- four persistent flash payloads + manifest.json ("files": bytes + SHA-256)
+- SD runtime files under prebuilt/sd/7CM/ (recorded in manifest "sd_files"):
+  LUTSEL/{zvc_fl4.ko, a7c_looks.bin}
+  MODS/{LUTSEL.7CM, LUTMGR.7CM, LCDCAL.7CM, WIFI.7CM}
+  WEB/{INDEX.HTM, APP.JS, STYLE.CSS}
+
+zvc_fl4.ko and a7c_looks.bin are not installed to /setting/zvc; LUTSEL loads
+B:/7CM/LUTSEL/zvc_fl4.ko and falls back to B:/7CM/LUTSEL/a7c_looks.bin. The UI
+modules are built into build/ui_mods/ by tools/build_ui_mod.py and mapped to
+their 8.3 uppercase SD names here. The WEB files are copied from
+src/mods/lutmgr/web/.
 
 Usage:
     python tools/make_prebuilt.py [--out prebuilt] [--bundle <look 包>]
     python tools/make_prebuilt.py --refresh   # validate/refresh manifest in place
 
---refresh never touches payload files or needs src/*/build outputs; the SD
-fallback bundle is validated from prebuilt/sd/7CM/LUTSEL/a7c_looks.bin.
+--refresh never touches payload files or needs src/*/build / build/ui_mods
+outputs; it validates the files already in --out and re-seals manifest.json.
 """
 
 import argparse
@@ -26,6 +35,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 
 import hot_import  # noqa: E402
+from build_ui_mod import MAGIC as MOD_MAGIC  # noqa: E402
 from camera_install import BOOT_KEYS, BUNDLE, FILES  # noqa: E402
 
 SOURCES = {
@@ -39,7 +49,29 @@ SD_SOURCES = {
     "zvc_fl4.ko": ROOT / "src" / "fl4_kmod" / "build" / "zvc_fl4.ko",
 }
 SD_REL_DIR = Path("sd") / "7CM" / "LUTSEL"
+# SD UI modules: id (build/ui_mods/<id>.7CM) -> 8.3 uppercase SD file name.
+MOD_SOURCES = {
+    "LUTSEL.7CM": ROOT / "build" / "ui_mods" / "lutsel.7CM",
+    "LUTMGR.7CM": ROOT / "build" / "ui_mods" / "lutmgr.7CM",
+    "LCDCAL.7CM": ROOT / "build" / "ui_mods" / "lcd_cal.7CM",
+    "WIFI.7CM": ROOT / "build" / "ui_mods" / "wifi_shell.7CM",
+}
+MODS_REL_DIR = Path("sd") / "7CM" / "MODS"
+WEB_SOURCES = {
+    "INDEX.HTM": ROOT / "src" / "mods" / "lutmgr" / "web" / "index.html",
+    "APP.JS": ROOT / "src" / "mods" / "lutmgr" / "web" / "app.js",
+    "STYLE.CSS": ROOT / "src" / "mods" / "lutmgr" / "web" / "style.css",
+}
+WEB_REL_DIR = Path("sd") / "7CM" / "WEB"
 BOOT_MANIFEST = ROOT / "src" / "zvc_boot" / "build" / "boot_manifest.json"
+
+# Manifest entries for the SD tree (relative posix paths from prebuilt/).
+SD_MANIFEST_FILES = (
+    (SD_REL_DIR / "zvc_fl4.ko").as_posix(),
+    (SD_REL_DIR / BUNDLE).as_posix(),
+    *((MODS_REL_DIR / name).as_posix() for name in MOD_SOURCES),
+    *((WEB_REL_DIR / name).as_posix() for name in WEB_SOURCES),
+)
 
 
 def check_boot(payloads):
@@ -63,13 +95,19 @@ def check_boot(payloads):
                 f"current payload is {expected}.\nRun python tools/build_all.py")
 
 
-def manifest_for(payloads):
-    return {
-        "files": {
-            name: {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
-            for name, data in payloads.items()
-        },
+def _record(data):
+    return {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def manifest_for(payloads, sd_files=None):
+    manifest = {
+        "files": {name: _record(data) for name, data in payloads.items()},
     }
+    if sd_files:
+        manifest["sd_files"] = {
+            rel: _record(data) for rel, data in sd_files.items()
+        }
+    return manifest
 
 
 def write_manifest(out, manifest):
@@ -78,28 +116,43 @@ def write_manifest(out, manifest):
     )
 
 
+def check_sd_bundle(data, label):
+    try:
+        _, digest = hot_import.check_bundle(data)
+    except hot_import.HotImportError as exc:
+        raise SystemExit(f"{label}: {exc}")
+    return digest
+
+
+def check_ui_modules(sd_files):
+    for name in MOD_SOURCES:
+        rel = (MODS_REL_DIR / name).as_posix()
+        data = sd_files[rel]
+        if len(data) < 48 or not data.startswith(MOD_MAGIC):
+            raise SystemExit(f"{rel}: not a valid .7CM module container")
+
+
 def refresh(out):
     """Recompute manifest.json from the files already in *out*, without rebuilding."""
     order = tuple(SOURCES)  # same key order as the normal assembly below
     missing = [str(out / name) for name in order if not (out / name).is_file()]
-    sd_bundle = out / SD_REL_DIR / BUNDLE
-    if not sd_bundle.is_file():
-        missing.append(str(sd_bundle))
+    missing += [str(out / rel) for rel in SD_MANIFEST_FILES
+                if not (out / rel).is_file()]
     if missing:
         raise SystemExit("missing prebuilt files:\n  " + "\n  ".join(missing))
     payloads = {name: (out / name).read_bytes() for name in order}
-    sd_data = sd_bundle.read_bytes()
-    try:
-        _, digest = hot_import.check_bundle(sd_data)
-    except hot_import.HotImportError as exc:
-        raise SystemExit(f"{sd_bundle}: {exc}")
+    sd_files = {rel: (out / rel).read_bytes() for rel in SD_MANIFEST_FILES}
+    sd_bundle_rel = (SD_REL_DIR / BUNDLE).as_posix()
+    digest = check_sd_bundle(sd_files[sd_bundle_rel], sd_bundle_rel)
+    check_ui_modules(sd_files)
     check_boot(payloads)
-    manifest = manifest_for(payloads)
+    manifest = manifest_for(payloads, sd_files)
     path = out / "manifest.json"
     write_manifest(out, manifest)
-    print(f"{BUNDLE} md5: {hashlib.md5(sd_data).hexdigest()}  "
-          f"({len(sd_data)} B, catalog CRC32 {digest:08x})  [SD {SD_REL_DIR / BUNDLE}]")
-    print(f"  {path}")
+    print(f"{BUNDLE} md5: {hashlib.md5(sd_files[sd_bundle_rel]).hexdigest()}  "
+          f"({len(sd_files[sd_bundle_rel])} B, catalog CRC32 {digest:08x})  "
+          f"[SD {SD_REL_DIR / BUNDLE}]")
+    print(f"  {path} ({len(payloads)} payload files, {len(sd_files)} SD files)")
 
 
 def main():
@@ -116,6 +169,7 @@ def main():
         return
 
     missing = [str(s) for s in (*SOURCES.values(), *SD_SOURCES.values(),
+                                *MOD_SOURCES.values(), *WEB_SOURCES.values(),
                                 args.bundle) if not s.is_file()]
     if missing:
         raise SystemExit("missing build outputs:\n  " + "\n  ".join(missing))
@@ -125,31 +179,51 @@ def main():
         payloads[name] = source.read_bytes()
 
     bundle = args.bundle.read_bytes()
-    try:
-        _, digest = hot_import.check_bundle(bundle)
-    except hot_import.HotImportError as exc:
-        raise SystemExit(f"{args.bundle}: {exc}")
+    digest = check_sd_bundle(bundle, str(args.bundle))
     check_boot(payloads)
 
     args.out.mkdir(parents=True, exist_ok=True)
     for name, data in payloads.items():
         (args.out / name).write_bytes(data)
+
+    sd_files = {}
     sd_dir = args.out / SD_REL_DIR
     sd_dir.mkdir(parents=True, exist_ok=True)
     for name, source in SD_SOURCES.items():
         data = source.read_bytes()
         (sd_dir / name).write_bytes(data)
+        sd_files[(SD_REL_DIR / name).as_posix()] = data
         print(f"  {name:20s} {len(data):7d} B  {sd_dir / name}  (SD only)")
     (sd_dir / BUNDLE).write_bytes(bundle)
+    sd_files[(SD_REL_DIR / BUNDLE).as_posix()] = bundle
     print(f"  {BUNDLE:20s} {len(bundle):7d} B  {sd_dir / BUNDLE}  "
           f"(SD only, CRC32 {digest:08x})")
 
-    manifest = manifest_for(payloads)
+    mods_dir = args.out / MODS_REL_DIR
+    mods_dir.mkdir(parents=True, exist_ok=True)
+    for name, source in MOD_SOURCES.items():
+        data = source.read_bytes()
+        if len(data) < 48 or not data.startswith(MOD_MAGIC):
+            raise SystemExit(f"{source}: not a valid .7CM module container")
+        (mods_dir / name).write_bytes(data)
+        sd_files[(MODS_REL_DIR / name).as_posix()] = data
+        print(f"  {name:20s} {len(data):7d} B  {mods_dir / name}  (SD MODS)")
+
+    web_dir = args.out / WEB_REL_DIR
+    web_dir.mkdir(parents=True, exist_ok=True)
+    for name, source in WEB_SOURCES.items():
+        data = source.read_bytes()
+        (web_dir / name).write_bytes(data)
+        sd_files[(WEB_REL_DIR / name).as_posix()] = data
+        print(f"  {name:20s} {len(data):7d} B  {web_dir / name}  (SD WEB)")
+
+    manifest = manifest_for(payloads, sd_files)
     write_manifest(args.out, manifest)
 
     for name in FILES:
         print(f"  {name:20s} {len(payloads[name]):7d} B  {args.out / name}")
-    print(f"  {'manifest.json':20s} {len(FILES)} files")
+    print(f"  {'manifest.json':20s} {len(FILES)} payload files, "
+          f"{len(SD_MANIFEST_FILES)} SD files")
 
 
 if __name__ == "__main__":

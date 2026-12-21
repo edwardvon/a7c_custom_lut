@@ -16,5 +16,43 @@
       "bytes": 77796,
       "sha256": "04851ca0a9c62c68a821c11a63f3942fae5990edace0db473df8fe6cd6baa684"
     }
+  },
+  "sd_files": {
+    "sd/7CM/LUTSEL/zvc_fl4.ko": {
+      "bytes": 24484,
+      "sha256": "9ce0012464042c0e8a5b7fb4ed5dd3a1f128185c16fe94bbbb939c8c9ecba81e"
+    },
+    "sd/7CM/LUTSEL/a7c_looks.bin": {
+      "bytes": 39696,
+      "sha256": "7de3d7178869ec89e069208d78916e5cae4a24ffe5a5b2418db7f9e8df5c478a"
+    },
+    "sd/7CM/MODS/LUTSEL.7CM": {
+      "bytes": 32172,
+      "sha256": "5e361bfd9755599ff5d751794db61c0338d4f1a9de20412a15c7e597fffe84a3"
+    },
+    "sd/7CM/MODS/LUTMGR.7CM": {
+      "bytes": 59744,
+      "sha256": "a9a44f09f677add169d78f649fc5783cac495224c9ad99521ca6bed539b8a1c4"
+    },
+    "sd/7CM/MODS/LCDCAL.7CM": {
+      "bytes": 21464,
+      "sha256": "39ce18c3669f6f3b31cfbfd534a044dc0900c9ce3d72252aad7b4b5725024521"
+    },
+    "sd/7CM/MODS/WIFI.7CM": {
+      "bytes": 91484,
+      "sha256": "2cf01022744c7ee6ba214c1ac059ebf3cbb0d23b87c663ff1e952015ff3132c1"
+    },
+    "sd/7CM/WEB/INDEX.HTM": {
+      "bytes": 2340,
+      "sha256": "d1049992e2ba659ea999c4e3f662abf78ee8d7f8cbcf66bcaa898b750dc13741"
+    },
+    "sd/7CM/WEB/APP.JS": {
+      "bytes": 16252,
+      "sha256": "b11b4b5730805dc92099df1af1e3a29d24c09ef8e05e1ac0812bd7e13a1d44e3"
+    },
+    "sd/7CM/WEB/STYLE.CSS": {
+      "bytes": 4206,
+      "sha256": "852f418d87e6fbe225bece170902cc5e9a4d2304245363e4c939b19521adf7a8"
+    }
   }
 }

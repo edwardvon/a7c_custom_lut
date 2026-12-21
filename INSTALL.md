@@ -42,7 +42,7 @@ python tools/setup.py --mode check                # USB 服务模式
 python tools/setup.py --mode check --ip <相机IP>   # Wi-Fi
 ```
 
-4. 准备 SD 卡：把 `prebuilt/sd/7CM/LUTSEL/` 整体复制到 SD 卡的 `7CM/LUTSEL/`（`zvc_fl4.ko` 与 `a7c_looks.bin`）；需要 LUT 选择/管理时，把 `build/ui_mods/` 中的 `LUTSEL.7CM`、`LUTMGR.7CM`（以及 `LCDCAL.7CM`、`WIFI.7CM`）放到 SD 卡 `7CM/MODS/`，包库放 `7CM/LUTS/`。
+4. 准备 SD 卡：把 `prebuilt/sd/7CM/` 整体复制到 SD 卡的 `7CM/`——`LUTSEL/` 含 `zvc_fl4.ko` 与 `a7c_looks.bin`，`MODS/` 含 `LUTSEL.7CM`/`LUTMGR.7CM`/`LCDCAL.7CM`/`WIFI.7CM`，`WEB/` 为网页管理静态页；包库放 `7CM/LUTS/`。
 5. 持久化安装（会提示风险，输入 `yes` 确认）：
 
 ```bash

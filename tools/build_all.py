@@ -7,6 +7,11 @@ script compares the byte count and CRC32 baked into the boot image with the
 current companion payloads; a mismatch means a module was rebuilt after the
 boot image and is reported as such.
 
+The four SD UI modules (``LUTSEL``/``LUTMGR``/``LCDCAL``/``WIFI``) are rebuilt
+through their existing ``tools/build_ui_mod.py`` entry into ``build/ui_mods``
+(intermediate, ignored); ``--prebuilt`` then packages everything under
+``prebuilt/`` including ``prebuilt/sd/7CM/{LUTSEL,MODS,WEB}/``.
+
 Usage:
     python tools/build_all.py               # clean rebuild + verify
     python tools/build_all.py --no-clean    # keep build dirs, still verify
@@ -36,6 +41,12 @@ BUILDS = (
 # LUTSEL plan header derives from lut_view_v2 manifest + shipped library.
 GEN_LUTSEL = ROOT / "tools" / "gen_lutsel_plan.py"
 
+# SD UI modules built via their existing tool (intermediate output is ignored;
+# make_prebuilt.py copies them into prebuilt/sd/7CM/MODS/ with 8.3 names).
+UI_MODULES = ("lutsel", "lutmgr", "lcd_cal", "wifi_shell")
+BUILD_UI_MOD = ROOT / "tools" / "build_ui_mod.py"
+UI_MOD_OUT = ROOT / "build" / "ui_mods"
+
 OUTPUTS = {
     "zvc_fl4.ko": ROOT / "src" / "fl4_kmod" / "build" / "zvc_fl4.ko",
     "page7.bin": ROOT / "src" / "zvc_boot" / "build" / "page7.bin",
@@ -58,11 +69,21 @@ def clean():
         build_dir = script.parent / "build"
         if build_dir.is_dir():
             shutil.rmtree(build_dir)
+    if UI_MOD_OUT.is_dir():
+        shutil.rmtree(UI_MOD_OUT)
 
 
 def run(script):
     print(f"==> {script.relative_to(ROOT)}", flush=True)
     subprocess.run([sys.executable, str(script)], cwd=ROOT, check=True)
+
+
+def run_ui_mods():
+    for mod_id in UI_MODULES:
+        mod_dir = ROOT / "src" / "mods" / mod_id
+        print(f"==> tools/build_ui_mod.py src/mods/{mod_id}", flush=True)
+        subprocess.run([sys.executable, str(BUILD_UI_MOD), str(mod_dir)],
+                       cwd=ROOT, check=True)
 
 
 def verify_ui_modules():
@@ -72,7 +93,9 @@ def verify_ui_modules():
 
 
 def verify():
-    missing = [str(p.relative_to(ROOT)) for p in (*OUTPUTS.values(), BOOT_MANIFEST)
+    ui_outputs = [UI_MOD_OUT / f"{mod_id}.7CM" for mod_id in UI_MODULES]
+    missing = [str(p.relative_to(ROOT))
+               for p in (*OUTPUTS.values(), BOOT_MANIFEST, *ui_outputs)
                if not p.is_file()]
     if missing:
         raise SystemExit("build outputs missing:\n  " + "\n  ".join(missing))
@@ -109,6 +132,7 @@ def main():
         run(script)
         if script.parent == ROOT / "src" / "lut_view_v2":
             run(GEN_LUTSEL)
+    run_ui_mods()
     verify()
 
     if args.prebuilt:

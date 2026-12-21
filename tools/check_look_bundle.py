@@ -148,38 +148,44 @@ def check_bundle(path: Path) -> dict:
 
 
 def check_manifest(manifest_path: Path) -> dict:
-    out = {"path": str(manifest_path), "ok": False, "errors": [], "files": {}}
+    out = {"path": str(manifest_path), "ok": False, "errors": [], "files": {},
+           "sd_files": {}}
     folder = manifest_path.parent
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         files = manifest["files"]
+        sd_files = manifest.get("sd_files") or {}
     except (OSError, ValueError, KeyError, TypeError) as exc:
         out["errors"].append(f"cannot read manifest: {exc}")
         return out
-    for name, rec in files.items():
-        target = folder / name
-        rec_out = {"ok": False}
-        try:
-            data = target.read_bytes()
-            if len(data) != rec["bytes"]:
-                raise ValueError(f"bytes {len(data)} != {rec['bytes']}")
-            digest = hashlib.sha256(data).hexdigest()
-            if digest != rec["sha256"]:
-                raise ValueError(f"sha256 {digest} != {rec['sha256']}")
-            rec_out.update({"ok": True, "bytes": len(data), "sha256": digest})
-            if name.endswith(".bin") and name != "page7.bin" and name != "lut_view.bin":
-                bundle_result = check_bundle(target)
-                rec_out["bundle"] = {
-                    "ok": bundle_result["ok"],
-                    "digest": bundle_result.get("digest"),
-                    "errors": bundle_result["errors"],
-                }
-                if not bundle_result["ok"]:
-                    raise ValueError("bundle validation failed: " + "; ".join(bundle_result["errors"]))
-        except (OSError, ValueError, KeyError) as exc:
-            rec_out["error"] = str(exc)
-            out["errors"].append(f"{name}: {exc}")
-        out["files"][name] = rec_out
+    for section, entries in (("files", files), ("sd_files", sd_files)):
+        if not isinstance(entries, dict):
+            out["errors"].append(f"{section} must be an object")
+            continue
+        for name, rec in entries.items():
+            target = folder / name
+            rec_out = {"ok": False}
+            try:
+                data = target.read_bytes()
+                if len(data) != rec["bytes"]:
+                    raise ValueError(f"bytes {len(data)} != {rec['bytes']}")
+                digest = hashlib.sha256(data).hexdigest()
+                if digest != rec["sha256"]:
+                    raise ValueError(f"sha256 {digest} != {rec['sha256']}")
+                rec_out.update({"ok": True, "bytes": len(data), "sha256": digest})
+                if name.endswith(".bin") and name != "page7.bin" and name != "lut_view.bin":
+                    bundle_result = check_bundle(target)
+                    rec_out["bundle"] = {
+                        "ok": bundle_result["ok"],
+                        "digest": bundle_result.get("digest"),
+                        "errors": bundle_result["errors"],
+                    }
+                    if not bundle_result["ok"]:
+                        raise ValueError("bundle validation failed: " + "; ".join(bundle_result["errors"]))
+            except (OSError, ValueError, KeyError) as exc:
+                rec_out["error"] = str(exc)
+                out["errors"].append(f"{name}: {exc}")
+            out[section][name] = rec_out
     out["ok"] = not out["errors"]
     return out
 
@@ -220,7 +226,8 @@ def main():
     if args.manifest:
         res = check_manifest(args.manifest)
         if res["ok"]:
-            print(f"[OK] manifest {args.manifest}: {len(res['files'])} files verified")
+            print(f"[OK] manifest {args.manifest}: {len(res['files'])} payload files, "
+                  f"{len(res['sd_files'])} SD files verified")
         else:
             failed = True
             print(f"[FAIL] manifest {args.manifest}")

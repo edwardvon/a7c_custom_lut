@@ -42,7 +42,7 @@
 | 项目 | 值 |
 |---|---|
 | 模块 id / 符号 | `wifi_shell` / `zvc_mod_wifi` |
-| SD 文件 | `B:/7CM/MODS/WIFI.7CM`（构建产物 `build/ui_mods/wifi_shell.7CM`，8.3 大写改名） |
+| SD 文件 | `B:/7CM/MODS/WIFI.7CM`（统一成品 `prebuilt/sd/7CM/MODS/WIFI.7CM`，中间产物 `build/ui_mods/wifi_shell.7CM`） |
 | 形态 | 自带前端 `PAGE`（四代菜单风格 640×480 自绘） |
 | 加载策略 | **on_demand**（`flags=0`）；首次打开菜单 `ensure_loaded()` 时装载 |
 | page7 入口 | 「Wi-Fi」`PAGE`，`route=0`，模块 order=30 / page7 order=40；进入 hub 兜底列表 |
@@ -89,10 +89,11 @@
 ## 构建与部署
 
 ```powershell
-python tools\build_ui_mod.py src\mods\wifi_shell   # → build/ui_mods/wifi_shell.7CM
+python tools\build_ui_mod.py src\mods\wifi_shell   # → build/ui_mods/wifi_shell.7CM（中间产物）
+python tools\make_prebuilt.py                      # → prebuilt/sd/7CM/MODS/WIFI.7CM
 ```
 
-- 把 `build/ui_mods/wifi_shell.7CM` 复制为 SD `B:/7CM/MODS/WIFI.7CM`；
+- 把 `prebuilt/sd/7CM/` 整体复制到 SD 卡（其中 `MODS/WIFI.7CM` 即 SD `B:/7CM/MODS/WIFI.7CM`）；
 - 7CM 默认内嵌后端：首次打开 Wi-Fi 页自动解压写入 `/tmp/wifi_shell/wifi_shell`
   （版本/大小/CRC marker 命中则跳过）并经 PROC `spawn` 拉起 `wifi_shell run`；
   重新进入或离线时按刷新会重试确保（其它页 OK 不自动拉起，仅提示已停止）；
