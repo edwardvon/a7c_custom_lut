@@ -1450,6 +1450,66 @@ static void daemon_pm_tick(int *susp, char *rssid, u32 *retry_ms, int *tries) {
     }
 }
 
+/* 后台默认不启动；一旦启动后若持续 60s 未连接 Wi-Fi（含启动即未连接/断线后），
+ * 自动停自有 supplicant/pump + worker 并退出，避免后台常驻耗电。 */
+#define WS_AUTO_OFF_MS 60000u
+
+static void daemon_stop_worker(void) {
+    s32 wp = read_int_file(WS_WPID);
+    int i;
+    if (wp <= 0 || wp == sc0(NR_getpid) || !proc_alive(wp)) return;
+    sc2(NR_kill, wp, 15);
+    for (i = 0; i < 10; i++) {
+        if (!proc_alive(wp)) break;
+        sleep_ms(100);
+    }
+    if (proc_alive(wp)) sc2(NR_kill, wp, 9);
+}
+
+static void daemon_auto_shutdown(void) {
+    char serr[24];
+    wifi_status_t st;
+    serr[0] = 0;
+    ws_log("watchdog", "wifi not connected 60s; auto shutdown");
+    /* 仅停自有 supplicant/pump（保留 last_ssid），不碰外部/原生 supplicant */
+    wifi_op_suspend_stop(serr, (int)sizeof serr, 0);
+    daemon_stop_worker();
+    sc1(NR_unlink, (s32)WS_PID);
+    sc1(NR_unlink, (s32)WS_PORTFILE);
+    sc1(NR_unlink, (s32)WS_BINDFILE);
+    sc1(NR_unlink, (s32)WS_WPID);
+    sc1(NR_unlink, (s32)WS_RESTART_REQ);
+    sc1(NR_unlink, (s32)WS_RESTART_RES);
+    sc1(NR_unlink, (s32)WS_PM_REQ);
+    sc1(NR_unlink, (s32)WS_PM_ACK);
+    wifi_collect_status(&st);
+    snap_update_status(&st);
+    snap_write_job("", "idle", "", "");
+    sc1(NR_exit, 0);
+}
+
+/* 5s tick 调用：持续未连接满 60s 返回 1；任务尚未收尾时先不打断（成功连接会清计时）。 */
+static int daemon_auto_off_due(u32 *since, int pm_active) {
+    wifi_status_t st;
+    u32 now = now_ms();
+    if (pm_active) {
+        *since = 0u;
+        return 0;
+    }
+    wifi_collect_status(&st);
+    if (st.connected) {
+        *since = 0u;
+        return 0;
+    }
+    if (*since == 0u) {
+        *since = now ? now : 1u;
+        return 0;
+    }
+    if ((u32)(now - *since) < WS_AUTO_OFF_MS) return 0;
+    if (daemon_job_busy()) return 0;
+    return 1;
+}
+
 static void daemon_autoreconnect(u32 *last_try) {
     ws_conf_t c;
     char ls[68];
@@ -1513,6 +1573,7 @@ static void daemon_run(int port_override, int ready_fd) {
     ws_conf_t c;
     int port;
     u32 bindaddr = 0;
+    u32 off_since = 0u;
     s32 l;
     int wsv[2];
 
@@ -1588,6 +1649,8 @@ static void daemon_run(int port_override, int ready_fd) {
         wifi_status_t st;
         wifi_collect_status(&st);
         snap_update_status(&st);
+        if (!st.connected)
+            off_since = now_ms() ? now_ms() : 1u;
     }
     if (ready_fd >= 0) {
         char ok = '1';
@@ -1637,6 +1700,9 @@ static void daemon_run(int port_override, int ready_fd) {
                     last_cfg_ms = now;
                     if (!pm_susp && !pm_ssid[0])
                         daemon_autoreconnect(&ar_last_try);
+                    if (daemon_auto_off_due(&off_since,
+                                            pm_susp || pm_ssid[0] != 0))
+                        daemon_auto_shutdown();
                 }
             }
         }

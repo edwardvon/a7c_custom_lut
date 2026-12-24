@@ -11,6 +11,10 @@
 /* 无 Host mem_alloc 动态分配；面板/标签池经 zvc_ui_pool 由核心按 owner 提供。 */
 #define A7C_UI_MOD_RAM_BUDGET 0u
 
+/* boot 策略：冷开机首帧由核心帧泵装载并执行 a7c_mod_init（校准生效 hook），
+ * HUD 调节界面仍只在进入菜单入口时 enter 构建。 */
+#define A7C_UI_MOD_POLICY 1u
+
 /* 模块私有预算/路由/排序（核心不再集中登记）。 */
 #define A7C_LCD_CAL_PANELS 10u
 #define A7C_LCD_CAL_LABELS 16u

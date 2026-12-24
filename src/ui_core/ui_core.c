@@ -52,6 +52,47 @@ extern uint32_t zvc_ui_pump_tramp_va(void);
 
 static ZvcUi g_ui;
 static volatile uint32_t g_evt_state;   /* 0 未装 / 1 已装 / 2 失败 */
+static uint8_t g_boot_autoload_done;
+static uint8_t g_boot_autoload_wait;
+
+static long ui_sys3(long n, long a, long b, long c);
+
+/* 进程名检测：仅在 im.elf 内安装早期帧泵跳板（其他进程不需要）。 */
+static int ui_is_im_elf(void)
+{
+    static const char path[] = "/proc/self/comm";
+    char b[16];
+    long fd = ui_sys3(5L, (long)(uintptr_t)path, 0L, 0L);
+    if (fd < 0)
+        return 0;
+    long n = ui_sys3(3L, fd, (long)(uintptr_t)b, 15L);
+    ui_sys3(6L, fd, 0L, 0L);
+    return n >= 6 && b[0] == 'i' && b[1] == 'm' && b[2] == '.' &&
+           b[3] == 'e' && b[4] == 'l' && b[5] == 'f';
+}
+
+/* 由 preload DT_INIT 末尾调用：等待 zvc_boot 写入 libObj 基址后安装帧泵
+ * 跳板；首帧由 zvc_ui_pump_hook 自动装载 boot 模块（校准生效 hook）。 */
+void zvc_ui_boot_early(void)
+{
+    static uint8_t tried;
+    if (tried)
+        return;
+    tried = 1u;
+    if (!ui_is_im_elf())
+        return;
+    for (long i = 0; i < 1000 && zvc_ui_binding.libobj_base == 0u; i++) {
+        struct {
+            long sec;
+            long nsec;
+        } ts = { 0, 2000000L };
+        (void)ui_sys3(162L, (long)(uintptr_t)&ts, 0L, 0L); /* nanosleep */
+    }
+    if (zvc_ui_binding.libobj_base == 0u)
+        return;
+    a7c_ui_services_init();
+    (void)a7c_ui_pump_hook_install();
+}
 
 /* page7 动态入口表（v5）：模块成功加载后登记其 a7c_mod_page7；
  * 核心分配运行期 token（A7C_P7_TOKEN_BASE 起），汇总排序后直接输出入口；
@@ -478,11 +519,29 @@ void a7c_ui_touch_pump(void)
     }
 }
 
+/* 首帧自启 boot 策略模块：SD/硬件尚未就绪时每 30 帧重试，成功后只执行一次。 */
+static void ui_boot_autoload_pump(void)
+{
+    if (g_boot_autoload_done)
+        return;
+    if (g_boot_autoload_wait) {
+        g_boot_autoload_wait--;
+        return;
+    }
+    a7c_ui_registry_init();
+    if (a7c_ui_modules_ensure_boot() == 0u) {
+        g_boot_autoload_done = 1u;
+        return;
+    }
+    g_boot_autoload_wait = 30u;
+}
+
 /* 由 ui_evt_hook.S 泵跳板调用（UI 线程）：分发 FRAME_PUMP 钩子节点并轮询触摸。 */
 void zvc_ui_pump_hook(void)
 {
     if (g_self_push)
         return;
+    ui_boot_autoload_pump();
     a7c_ui_hooks_pump_dispatch();
     a7c_ui_touch_pump();
 }
@@ -884,12 +943,13 @@ void zvc_ui_on_exit(uint32_t view)
     if (is_view) {
         const A7cUiModule *m1 = g_ui.mod;
         int32_t out = 0;
+        int32_t lrc = (int32_t)ZVC_UI_LEAVE_CLOSE_TO_TAB7;
         (void)a7c_ui_hooks_view_call(A7C_HOOK_VIEW_EXIT, view, 0u, 0u, &out);
         if (m1) {
             if (m1->leave) {
                 a7c_ui_services_set_busy(1);
                 a7c_ui_owner_enter(m1);
-                (void)m1->leave(&g_ui);
+                lrc = m1->leave(&g_ui);
                 a7c_ui_owner_leave();
                 a7c_ui_services_set_busy(0);
             }
@@ -901,7 +961,10 @@ void zvc_ui_on_exit(uint32_t view)
         g_pending_hub = 0u;
         g_menu_cons = 0u;
         zvc_ui_route_state.armed = 0u;
-        zvc_ui_reopen_menu_tab7();
+        /* 模块返回 CLOSE_TO_VIEW 表示视图已由原生关闭、要求停在取景/回放：
+         * 不再合成 MENU 重开菜单；其余按既有约定统一回第 7 页签。 */
+        if (lrc != (int32_t)ZVC_UI_LEAVE_CLOSE_TO_VIEW)
+            zvc_ui_reopen_menu_tab7();
         return;
     }
     if (armed < 2u)

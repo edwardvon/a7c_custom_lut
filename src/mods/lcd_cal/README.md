@@ -1,6 +1,6 @@
 # lcd_cal 模块文档
 
-> 状态：动态化已完成（2026-12-17）；**2026-12-18 已按 Host ABI v7 重编并导出 page7「LCD校准」直列入口（4 条入口时经「更多功能」hub 进入；离线门禁与 L4 冷启动实机验收通过）**。
+> 状态：动态化已完成（2026-12-17）；**2026-12-18 已按 Host ABI v7 重编并导出 page7「LCD校准」直列入口（4 条入口时经「更多功能」hub 进入；离线门禁与 L4 冷启动实机验收通过）**；**2026-12-22 改为 boot 策略（开机首帧 `a7c_mod_init` 自动从 SD 恢复并应用校准，HUD 进入时构建），离线构建/门禁通过，待 L4 上机验收**。
 > 上级方案：`docs/40-UI与菜单/42-自绘模块动态加载与解耦方案.md`、`docs/40-UI与菜单/41-自绘菜单模块接口说明.md`、`docs/40-UI与菜单/43-动态菜单与page7直列入口方案.md`。
 
 ## 1. 基本信息
@@ -16,6 +16,7 @@
 | 动态内存 | `A7C_UI_MOD_RAM_BUDGET=0`，不使用 `host->mem_alloc`；控件池经 `zvc_ui_pool(ui, HUD_BYTES)` 按 owner 分槽领取 |
 | Host ABI | `A7C_UI_HOST_ABI=7`（`A7cUiHost` 188 B = v1-v4 184 B + `service_get`；默认按 v7 编译，旧 ABI v5/v6 `.7CM` 由 v7 宿主只读兼容视图零重编运行；更早/越界版本被头部拒绝） |
 | 加载来源 | SD：`B:/7CM/MODS/LCDCAL.7CM`（8.3 大写文件名；无内置回退） |
+| 加载策略 | **boot**（`A7C_UI_MOD_POLICY=1`，容器 `flags=1`）：preload 在 im.elf 早期安装帧泵跳板，冷开机首帧自动 `ensure_boot()` 装载并执行 `a7c_mod_init`（校准生效 hook）；HUD 调节界面仍只在进入 page7 入口时 `enter` 构建 |
 
 ## 2. 文件职责
 
@@ -43,7 +44,7 @@
    - `host=0`（独立 HUD）时消费 MENU 并调用 `lcd_hud_exit()`：
      - 置 `active=0`、清待决状态、发隐藏请求；
      - 立即摘除 EVT 钩子；帧泵钩子保留到下一帧，由 `lcd_hud_ui_pump()` 先执行 `hud_ui_hide()`，再自行摘除帧泵钩子（防止隐藏请求永远得不到执行、HUD 冻结）；
-     - 校准结果保持在运行期内存中，重启后自动恢复原厂。
+     - 校准结果保存在 SD 配置中；重启后由 boot 自启的 `a7c_mod_init` 自动载入并应用（`enabled=0` 时保持原厂）。
 4. **离开模块视图**：`lcd_cal_leave()` 调用 `lcd_hud_host_exited()`（清 host、重铺 HUD 图层），返回 `ZVC_UI_LEAVE_CLOSE_TO_VIEW`。
 
 依赖边界：模块只使用核心公共头 `zvc_ui.h`、`zvc_ui_widget.h`、`a7c_ui_mod.h`、`zvc_lang.h`；不依赖 `pack_*`/`lv_*` 业务服务（C-1 Host 业务组当前未被本模块调用）。
@@ -58,12 +59,12 @@ python -m unittest discover -s tools -p "test_*.py"
 
 当前离线产物（2026-12-18 Host ABI v7 重编，page7 直列入口）：
 
-- `prebuilt/sd/7CM/MODS/LCDCAL.7CM`（中间产物 `build/ui_mods/lcd_cal.7CM`）：21464 B、span 24576、重定位 7、`ram_budget` 0，含 68 B `a7c_mod_page7`
-- 文件 md5：`0194186155ae3b466c3b8b846d332529`
-- 需与 ABI v7 preload/page7.bin 配套（prebuilt `libzvc_preload.so` 58560 B、`page7.bin` 4858 B；旧 v5/v6 `.7CM` 经只读兼容视图运行，更早/越界版本按头部拒绝）
-- `check_ui_modules.py`、`test_ui_mod_loader.py`（真实模块解析）、其余离线单测与 boot gates 通过
+- `prebuilt/sd/7CM/MODS/LCDCAL.7CM`（中间产物 `build/ui_mods/lcd_cal.7CM`）：21464 B、span 24576、重定位 7、`ram_budget` 0、`flags=1`（boot），含 68 B `a7c_mod_page7`
+- 文件 md5：`79a384db6ab957e4a1e530bc2fd2a321`
+- 需与含 boot 自启帧泵的 preload/prebuilt 配套（prebuilt `libzvc_preload.so` 78280 B、`zvc_boot.elf` 18132 B、`page7.bin` 4858 B；旧 v5/v6 `.7CM` 经只读兼容视图运行，更早/越界版本按头部拒绝）
+- `check_ui_modules.py`（preload text 42364 B / bss 29416 B）、`test_ui_modules.py`（26 项）、`test_prebuilt.py`（3 项）、`test_ui_mod_loader.py`（25 项）与 boot gates 通过
 
-部署方式：执行 `python tools/build_all.py --prebuilt`（或 `build_ui_mod.py src/mods/lcd_cal` + `make_prebuilt.py`），将 `prebuilt/sd/7CM/MODS/LCDCAL.7CM` 覆盖 SD 卡 `B:/7CM/MODS/LCDCAL.7CM` 后重启（不涉及 flash 写入）。
+部署方式：执行 `python tools/build_all.py --prebuilt`；因 boot 自启机制位于 preload，需同时按 L4 备份并更新 `/setting/zvc/` 的 `prebuilt/libzvc_preload.so`、`prebuilt/zvc_boot.elf`（`persist.py install`，配套 `page7.bin`/`lut_view.bin` 未变），并把 `prebuilt/sd/7CM/MODS/LCDCAL.7CM` 覆盖 SD 卡 `B:/7CM/MODS/LCDCAL.7CM` 后重启；回退用旧载荷或卸载。
 
 ## 5. 验证记录
 
@@ -79,7 +80,7 @@ python -m unittest discover -s tools -p "test_*.py"
 
 修复内容：`lcd_hud_exit()` 不再在隐藏请求执行前摘除帧泵钩子；`lcd_hud_ui_pump()` 在 `active=0` 时先落隐藏请求，再自行摘除泵钩子（详见 §3 第 3 步）。
 
-待补单测项（当前 SD 上 `LCDCAL.7CM` 为 md5 `01941861…`）：
+待补单测项（2026-12-18 历史构建 md5 `01941861…`；2026-12-22 boot 策略构建为 `79a384db…`）：
 
 1. 冷重启，进入 hub →「LCD 校准」，确认 HUD 显示，方向键/OK 均能正常移动焦点、调值；
 2. 按 **MENU**：HUD 应立即消失、不再冻结，且屏幕恢复正常按键响应；

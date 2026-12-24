@@ -23,3 +23,6 @@ int zvc_lcd_a7c_apply(const ZvcLcdTables *tables);
 
 /* 把首次快照原样写回（恢复原厂）。 */
 void zvc_lcd_a7c_restore(void);
+
+/* 检测页内寄存器是否被相机重置偏离最近一次应用值（需已 apply）。 */
+int zvc_lcd_a7c_needs_reapply(void);

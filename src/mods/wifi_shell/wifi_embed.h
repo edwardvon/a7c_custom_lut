@@ -6,8 +6,9 @@
 
 #include <stdint.h>
 
-/* 确保内嵌后端已落盘且 daemon 运行；成功/已运行返回 1，缺服务或失败返回 0。
- * 若用户关闭了“后台服务”开关（state/daemon_off 存在），直接返回 0。 */
+/* 显式启动内嵌后端（解压落盘并拉起 daemon）；成功/已运行返回 1，缺服务或失败返回 0。
+ * 后台默认不启动：仅后台服务页行 0 OK 开启时调用；UI enter/refresh 不自动调用。
+ * 若 state/daemon_off 存在（用户显式关闭标记），直接返回 0。 */
 int wifi_embed_ensure(void);
 
 /* 后台服务开关（持久标记 /tmp/wifi_shell/state/daemon_off）：1=启用（默认）。 */

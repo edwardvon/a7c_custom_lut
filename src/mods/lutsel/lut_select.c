@@ -3,7 +3,8 @@
  * B 方案：入口由核心按模块 a7c_mod_page7 注入 page7；按下时置运行期 token
  * 并打开 view 0x20，核心按入口 route 进入本模块并注册五站点 VIEW_* 回调。
  * 原生界面与交互保持原实现（19 行改名、6 控件、选槽/提交/回滚/回第 7 页签）；
- * 退出回第 7 页签由核心在 VIEW_EXIT 后统一处理。
+ * OK 提交成功后主动 closeView 直接回取景画面，其余退出回第 7 页签由核心在
+ * VIEW_EXIT 后按 leave 返回值统一处理。
  * 共享状态经 Host lv_state_base / pack_* 访问。
  */
 #include <stddef.h>
@@ -95,6 +96,15 @@ static unsigned char g_child_n[6];
 static u32 g_align;
 static u32 g_align_base;
 static u32 g_pushing;
+static u32 g_close_to_view;
+
+/* 供 ui_lutsel 的 leave 查询并消费：OK 提交成功后要求核心停在取景画面。 */
+u32 lutsel_take_close_to_view(void)
+{
+    u32 v = g_close_to_view;
+    g_close_to_view = 0u;
+    return v;
+}
 static u32 g_title_idx = 0xFFFFFFFFu;
 static char g_title_buf[48];
 static i32 g_native_sharpness = SHARPNESS_NATIVE;
@@ -154,6 +164,8 @@ static void restore_names(void)
     lvst->rows_patched = 0u;
 }
 
+/* ViewBase::closeView(int)：libObj 导出，库存 action1 关窗同链。 */
+#define FN_CLOSE_VIEW  (zvc_ui_libobj_addr(0x139339u))
 #define FN_GETW        (VU2 + 0x181DDCu)
 #define FN_CAST_BTN    (VU2 + 0x812A28u | 1u)
 #define FN_SET_VAL     (VU2 + 0x812CA0u | 1u)
@@ -741,6 +753,7 @@ static int32_t sel_on_action(u32 view, u32 action, u32 param, u32 arg)
         g_align = 1u;
         g_align_base = lvst->diag[0];
         g_pushing = 0u;
+        g_close_to_view = 0u;
         g_title_idx = 0xFFFFFFFFu;
         g_title_follow = 0u;
         lvst->last_name_row = 0xFFFFFFFFu;
@@ -839,7 +852,12 @@ static int32_t sel_on_action(u32 view, u32 action, u32 param, u32 arg)
                                "\xE4\xBF\x9D\xE5\xAD\x98\xE5\xA4\xB1\xE8\xB4\xA5");
             return 1;
         }
-        return 0;
+        /* 提交成功：走库存同链 ViewBase::closeView 关窗，并由 leave 告知核心
+         * 停在取景画面（不再合成 MENU 重开第 7 页签）。 */
+        g_close_to_view = 1u;
+        if (FN_CLOSE_VIEW)
+            ((void (*)(u32, u32))FN_CLOSE_VIEW)(view, 0x20u);
+        return 1;
 
     case 15u:
     case 17u:
@@ -871,7 +889,8 @@ static void sel_on_exit(u32 view, u32 a, u32 b, u32 arg)
     g_align = 0u;
     g_title_idx = 0xFFFFFFFFu;
     lvst->last_name_row = 0xFFFFFFFFu;
-    /* 返回 page7 由核心在 VIEW_EXIT 后统一处理。 */
+    /* 退出落点由核心在 VIEW_EXIT 后按模块 leave 返回值统一处理（CLOSE_TO_VIEW
+     * 停在取景，其余回第 7 页签）。 */
 }
 
 static int32_t sel_on_cursor(u32 view, u32 value, u32 item, u32 arg)

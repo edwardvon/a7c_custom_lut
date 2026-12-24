@@ -74,7 +74,7 @@ SD `.7CM` 模块（LUTSEL / LUTMGR / LCDCAL / WIFI ...，经 A7cUiHost v7 访问
 
 ## 模块装载与运行规则
 
-- **策略**：模块在私有源码定义 `#define A7C_UI_MOD_POLICY 1u` 表示 `boot`（容器 `flags bit0=1`，如 `LUTSEL.7CM`）；缺省为 `on_demand`（如 `LUTMGR`/`LCDCAL`/`WIFI`）。`a7c_ui_page7_entries()` 查询时先 `ensure_boot()` 再 `ensure_loaded()`，首次打开菜单即返回完整入口表。
+- **策略**：模块在私有源码定义 `#define A7C_UI_MOD_POLICY 1u` 表示 `boot`（容器 `flags bit0=1`，如 `LUTSEL.7CM`、`LCDCAL.7CM`）；缺省为 `on_demand`（如 `LUTMGR`/`WIFI`）。preload 在 `im.elf` 早期安装帧泵跳板（`zvc_ui_boot_early`），开机首个 UI 帧由 `zvc_ui_pump_hook` 自动 `ensure_boot()` 装载 boot 模块（SD 未就绪时每 30 帧重试）；`a7c_ui_page7_entries()` 查询时同样先 `ensure_boot()` 再 `ensure_loaded()`，首次打开菜单即返回完整入口表。
 - **可选导出**：`a7c_mod_init`（装载注册后调用，如 LUTSEL 初始化）、`a7c_mod_page7`（page7 入口表）、`a7c_mod_hooks`（声明式原生钩子）、`a7c_mod_cmds`（命令型模块条目）。
 
 ### 声明式原生钩子与命令型模块
@@ -82,7 +82,7 @@ SD `.7CM` 模块（LUTSEL / LUTMGR / LCDCAL / WIFI ...，经 A7cUiHost v7 访问
 - **`a7c_mod_hooks`（`A7cNativeHookDef`，332 B，最多 8 条）**：模块声明目标站点与期望原字节，核心在 `mod_add` 之后、`a7c_mod_init` 之前整表安装，任一条失败即整表回滚并弃载模块（`A7C_MOD_FAIL_HOOK=14`）。站点支持 `ABS`（绝对 VA）、`LIBOBJ`（`libObj` 基址+偏移）、`VIEW`（`viewUnified2` 基址+偏移）；`AVCAM` 预留，当前安装会拒绝。模式支持 `REPLACE`（写 Thumb 跳转并生成可调用回放桩）与 `WORD_PATCH`（4 字节对齐首个字替换）；`orig_len` 只接受 8/12/16。安装前逐条校验原字节与核心/其它模块区间冲突，写入走 RWX→逆序写→cacheflush→R-X→读回复核；卸载前仅当补丁字节未被外部改写时才还原 `orig`。运行期通过 `A7C_UI_SVC_HOOK`（`0x0008`, v1）的 `replay(index)` / `enable(index,on)` / `state(index)` 控制。
 - **`a7c_mod_cmds`（`A7cCmdDef`，260 B，最多 8 项、每项 CYCLE 最多 16 选项）**：`kind=ZVC_UI_KIND_CMD` 模块只提供命令条目与 get/set 回调，`enter/action/draw/leave` 与 `panel_budget/label_budget` 可省略/为 0；核心通用命令页（`ui_cmd_page.c`）用核心自有控件池绘制标题与值两列、最多 6 行，不占模块 UI 池预算。条目类型支持 `TOGGLE` / `ACTION` / `CYCLE`；`a7c_mod_init` 之后注册，失败计 `A7C_MOD_FAIL_CMD=15` 并回滚弃载。未显式导出 `a7c_mod_page7` 时核心按模块 `title/order` 自动合成 page7 入口（显式表覆盖合成项）；无命令项的纯钩子 CMD 模块不进入 page7/hub。
 - **热插拔**：`set_root` 每次重查 SD 目录指纹；插入新 `.7CM` 后重开菜单即可出现入口；已装载模块驻留至重启。
-- **page7 入口策略**：入口 ≤3 条全部直列；>3 条显示前 2 条 +「更多功能」hub；当前 4 个模块（`LUT选择`10 / `LUT管理`20 / `LCD校准`30 / `Wi-Fi`40）走 2+hub；无模块仍保留第 7 页签并输出一行 `armed=0` 提示。
+- **page7 入口策略**：入口 ≤3 条全部直列；>3 条显示前 2 条 +「更多功能」hub；当前 5 个模块（`LUT选择`10 / `LUT管理`20 / `LCD校准`30 / `Wi-Fi`40 / `DLNA RAW`50）走 2+hub；无模块仍保留第 7 页签并输出一行 `armed=0` 提示。
 - **生命周期**：自绘模块 `enter → action/draw → leave`；`VIEW` 入口在 `raw==0` 时进入原生 view 并只向当前活跃模块分发五个 `VIEW_*` 钩子，退出依次派发 `VIEW_EXIT`、调用模块 `leave`、清 token 并统一 `armed=3` 回第 7 页签。page7 入口 token 与动态文案 ID 均按固定槽位管理，模块卸载只清空自身槽位、不重排其它模块。
 - **deferred preload**：`libzvc_preload.so` 与 UI 核心在 `im.elf` 首次五站点调用时才映射；冷开机不进菜单时不装载 `.7CM`/FL4（已知行为）。
 - **ABI 兼容**：容器头 `0x0C` 声明模块编译所用 Host 视图 ABI（5/6/7）；v7 宿主提供 v5/v6 只读兼容视图，旧模块无需重编。新增通用能力走 `service_get` 注册表（见 [src/host_svc/README.md](../host_svc/README.md)），不改 Host 表、不升 ABI；v2–v4 业务字段（`lv_*`/`pack_*`）已置 NULL 废弃。

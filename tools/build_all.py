@@ -43,7 +43,7 @@ GEN_LUTSEL = ROOT / "tools" / "gen_lutsel_plan.py"
 
 # SD UI modules built via their existing tool (intermediate output is ignored;
 # make_prebuilt.py copies them into prebuilt/sd/7CM/MODS/ with 8.3 names).
-UI_MODULES = ("lutsel", "lutmgr", "lcd_cal", "wifi_shell")
+UI_MODULES = ("lutsel", "lutmgr", "lcd_cal", "wifi_shell", "dlna_raw")
 BUILD_UI_MOD = ROOT / "tools" / "build_ui_mod.py"
 UI_MOD_OUT = ROOT / "build" / "ui_mods"
 

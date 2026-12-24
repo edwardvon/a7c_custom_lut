@@ -1512,7 +1512,32 @@ static int test_embed(void)
     f_chmod_path[0] = 0;
     f_ws_active = 0;
 
+    /* 后台默认不启动：进入页面/离线刷新都不解压、不落盘、不 spawn */
     CHECK(mod_enter() == 1);
+    CHECK(f_replace_calls == 0 && f_spawn_calls == 0);
+    CHECK(f_mkdir_calls == 0 && f_chmod_calls == 0);
+    CHECK(f_deploy_size == 0u && f_marker[0] == 0);
+    CHECK(strcmp(g_labels[LB_META], "STOPPED") == 0);
+    CHECK(strcmp(g_labels[LB_STAT(0)], "STOPPED") == 0);
+
+    /* 再次进入：仍不自动启动 */
+    CHECK(mod_leave() == (int32_t)ZVC_UI_LEAVE_CLOSE_TO_TAB7);
+    CHECK(mod_enter() == 1);
+    CHECK(f_replace_calls == 0 && f_spawn_calls == 0 && f_chmod_calls == 0);
+
+    /* 离线刷新：仅同步重绘，不 ensure/拉起 */
+    CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_REFRESH) == 1);
+    CHECK(f_replace_calls == 0 && f_spawn_calls == 0);
+    CHECK(strcmp(g_labels[LB_META], "STOPPED") == 0);
+
+    /* 显式启动：首页下×3 进后台服务页，行 0 OK -> 解压落盘 + chmod + spawn run */
+    for (int i = 0; i < 3; i++)
+        CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_DOWN) == 1);
+    CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_OK) == 1);
+    CHECK(strcmp(g_labels[LB_TITLE], "< 后台服务") == 0);
+    CHECK(strcmp(g_labels[LB_NAME(0)], "后台服务") == 0);
+    CHECK(strcmp(g_labels[LB_STAT(0)], "STOPPED") == 0);
+    CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_OK) == 1);
     CHECK(f_replace_calls == 1);
     CHECK(f_deploy_size == WIFI_EMBED_RAW_SIZE);
     CHECK(f_deploy_bin[0] == 0x7fu && f_deploy_bin[1] == 'E' &&
@@ -1526,25 +1551,27 @@ static int test_embed(void)
     CHECK(strcmp(f_spawn_argv0, "wifi_shell") == 0);
     CHECK(strcmp(f_spawn_argv1, "run") == 0);
     CHECK(f_ws_active == 0);
-    CHECK(strcmp(g_labels[LB_META], "STOPPED") == 0);
-
-    /* 再次进入：marker 命中 + pid 存活 -> 不重复落盘/spawn/chmod */
+    CHECK(strcmp(g_labels[LB_BAR], "运行中") == 0); /* notice 橙条反馈 */
     CHECK(mod_leave() == (int32_t)ZVC_UI_LEAVE_CLOSE_TO_TAB7);
+
+    /* 再次进入：默认不启动，即便 marker/pid 已存在也不自动 ensure */
     CHECK(mod_enter() == 1);
     CHECK(f_replace_calls == 1 && f_spawn_calls == 1 && f_chmod_calls == 1);
-
-    /* 离线时刷新会再走 ensure；pid 存活则不重复 spawn，仍提示已停止 */
-    CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_REFRESH) == 1);
-    CHECK(f_spawn_calls == 1);
     CHECK(strcmp(g_labels[LB_META], "STOPPED") == 0);
     CHECK(mod_leave() == (int32_t)ZVC_UI_LEAVE_CLOSE_TO_TAB7);
 
-    /* 缺 PROC 服务：仍可完成落盘，但无法拉起，静默降级 */
-    f_svc_mask = 7u; /* 无 PROC */
+    /* 缺 PROC 服务：显式启动仍完成落盘，但无法拉起，静默降级 */
+    f_svc_mask = 7u; /* FS v1/v2 + IPC + MEM，无 PROC */
     f_marker[0] = 0;
     f_deploy_size = 0u;
     CHECK(mod_enter() == 1);
-    CHECK(f_replace_calls == 2 && f_spawn_calls == 1);
+    CHECK(f_replace_calls == 1 && f_spawn_calls == 1); /* 进入不 ensure */
+    for (int i = 0; i < 3; i++)
+        CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_DOWN) == 1);
+    CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_OK) == 1);
+    CHECK(strcmp(g_labels[LB_TITLE], "< 后台服务") == 0);
+    CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_OK) == 1);
+    CHECK(f_replace_calls == 2 && f_spawn_calls == 1 && f_chmod_calls == 1);
     CHECK(strcmp(g_labels[LB_META], "STOPPED") == 0);
     CHECK(mod_leave() == (int32_t)ZVC_UI_LEAVE_CLOSE_TO_TAB7);
     printf("embed ok\n");

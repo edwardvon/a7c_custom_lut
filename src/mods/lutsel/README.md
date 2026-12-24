@@ -15,7 +15,7 @@
 | 加载策略 | **boot**（`A7C_UI_MOD_POLICY=1`，容器 `flags=1`；导出 `a7c_mod_init`） |
 | page7 入口 | 「LUT选择」`VIEW`，`route=1`，order=10（VIEW-only，不进入 hub） |
 | Host ABI | 7（`required_abi=7`）；服务依赖 FS v2 / SD v1 / KMOD v1 / MEM v1 |
-| 资源 | `ram_budget=4096`，span 40960，重定位 28；当前容器 32172 B，md5 `b03e7e2a4580a3c5e627ff22e0e8734b` |
+| 资源 | `ram_budget=4096`，span 40960，重定位 28；当前容器 32424 B，md5 `a2f7cd378268811fead0517ac6ce15d8` |
 | 私有状态 | `lutsel_state.h`：LUT 选择状态 1444 B（不再位于基座/VIEW 壳） |
 
 ## 文件职责
@@ -47,8 +47,10 @@
      `VIEW_ACTION/CURSOR/RENDER/SETVIS/EXIT` 五个钩子。
    - 原生面板显示「关闭 + 最多 18 款」；行名来自包内 UTF-8 名称，标题显示 `槽名 [短码]`；
      微调含对比度/高光/阴影/褪色/饱和度/锐度/强度，其中锐度复用原厂控件（±5）。
-   - 确定提交：应用 FL4 `APPLY` 与锐度并原子写 `a7c.cfg`；`MENU`/半按/取消回滚到已保存值并重新应用。
-   - 退出经核心统一路由回第 7 页签（`armed=3` 标记）。
+   - 确定提交：应用 FL4 `APPLY` 与锐度并原子写 `a7c.cfg`；成功后立即走原生 `ViewBase::closeView`
+     关窗，直接停在取景画面（`leave` 返回 `ZVC_UI_LEAVE_CLOSE_TO_VIEW`，核心不再合成 MENU）；
+     `MENU`/半按/取消回滚到已保存值并重新应用。
+   - `MENU`/半按/取消退出经核心统一路由回第 7 页签（`armed=3` 标记）。
 3. **失败隔离**：`look.conf`/包/FL4/PATCH/APPLY 任一失败只置错误状态，不阻塞开机、基座菜单与其他模块。
 
 ## 构建与部署

@@ -3,8 +3,9 @@
 本目录提供 `ZVLOOK01` look 包（v1/v2 容器）与 `.zvelook` 配方的离线打包、校验、v1→v2 升级、
 A7C 标定和上游包转换工具。包格式与字段约束的权威规格见
 [25-A7C-v2-look包数据规格](../../docs/30-色彩与训练/25-A7C-v2-look包数据规格.md)；
-训练管线口径见 [training/README.md](../../training/README.md) 与
-[26-训练管线与标定统一笔记](../../docs/30-色彩与训练/26-训练管线与标定统一笔记.md)；
+训练管线口径见 [frozen_base/README.md](../../frozen_base/README.md) 与
+[37-目标输入链处理规范](../../docs/30-色彩与训练/37-目标DCP与cube输入类型使用说明-2026-12-22.md)；
+旧 [26-训练管线与标定统一笔记](../../docs/30-色彩与训练/26-训练管线与标定统一笔记.md) 已退役（历史）；
 现有包版本记录见 [looks/README.md](../../looks/README.md)。
 
 ## 脚本一览

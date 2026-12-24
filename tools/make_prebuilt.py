@@ -7,7 +7,7 @@ and SD deployment:
 - four persistent flash payloads + manifest.json ("files": bytes + SHA-256)
 - SD runtime files under prebuilt/sd/7CM/ (recorded in manifest "sd_files"):
   LUTSEL/{zvc_fl4.ko, a7c_looks.bin}
-  MODS/{LUTSEL.7CM, LUTMGR.7CM, LCDCAL.7CM, WIFI.7CM}
+  MODS/{LUTSEL.7CM, LUTMGR.7CM, LCDCAL.7CM, WIFI.7CM, DLNARAW.7CM}
   WEB/{INDEX.HTM, APP.JS, STYLE.CSS}
 
 zvc_fl4.ko and a7c_looks.bin are not installed to /setting/zvc; LUTSEL loads
@@ -55,6 +55,7 @@ MOD_SOURCES = {
     "LUTMGR.7CM": ROOT / "build" / "ui_mods" / "lutmgr.7CM",
     "LCDCAL.7CM": ROOT / "build" / "ui_mods" / "lcd_cal.7CM",
     "WIFI.7CM": ROOT / "build" / "ui_mods" / "wifi_shell.7CM",
+    "DLNARAW.7CM": ROOT / "build" / "ui_mods" / "dlna_raw.7CM",
 }
 MODS_REL_DIR = Path("sd") / "7CM" / "MODS"
 WEB_SOURCES = {

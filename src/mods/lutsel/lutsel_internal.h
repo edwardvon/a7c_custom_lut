@@ -50,3 +50,5 @@ int lutsel_kmod_ctrl(uint32_t fd, uint32_t a, uint32_t b);
 
 /* 原生选择接管（route=1）。 */
 int32_t lut_select_enter(ZvcUi *ui);
+/* OK 提交成功后的退出目标查询（读取即清零）。 */
+uint32_t lutsel_take_close_to_view(void);

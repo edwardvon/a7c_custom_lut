@@ -1,5 +1,9 @@
 # look 包版本迭代记录
 
+> 历史版本记录。现行训练输入链规范以
+> [37-目标输入链处理规范手册](../docs/30-色彩与训练/37-目标DCP与cube输入类型使用说明-2026-12-22.md)
+> 与 `frozen_base/README.md` 为准；本文中的旧 `prophoto`/白点/锚点仅对应当时版本。
+
 本目录保存相机可用的滤镜包（`ZVLOOK01`，18 槽）：v1 包每包 38832 B，v2（24 项色度）包 39696 B。
 **识别一律用 MD5**：包尾 CRC32 只是结构残差（v1/18 槽恒为 `5c6715ff`，v2/18 槽恒为 `bf02c312`），
 换内容也不会变。相机刷新去重从 2026-12-09 起改用 `catalog digest =
@@ -292,7 +296,7 @@ python tools\look\pack_bundle.py <18 个 .zvelook 按槽序> -o <bundle>.bin
 
 ### snap_v14（2026-12-15）
 
-`new_training_v11` 固定基座管线（layout `snap-v12`、coef 控制带同 v13）的候选包，与 v13 唯一差异是
+`frozen_base` 固定基座管线（layout `snap-v12`、coef 控制带同 v13）的候选包，与 v13 唯一差异是
 显式 `--grid-model nonlinear`（2026-12-15 设备饱和探针判定 A7C 网格带色度压扩，`docs/30-色彩与训练/14` §6.13–§6.14；
 `grid405.DEFAULT_GRID_MODEL` 同步切为 `nonlinear`）。`CHROMA_COMPAND_A/K` 保持现值。
 
@@ -304,7 +308,7 @@ python tools\look\pack_bundle.py <18 个 .zvelook 按槽序> -o <bundle>.bin
   逐槽明细见 `docs/30-色彩与训练/14` §6.14 与 `tmp/grid_model_audit/compare_v13_v14.py`。
 - replay 通过 15/18（失败同为 fuji-nc / fuji-pnh / fuji-velvia）；槽 13 pnh qualify 因
   `de00_max` 33.67 > 基线 32.84 转 False（均值/p95/rmse 均通过，该槽两版 replay 均 FAIL）。
-- 复现：`python -B new_training_v11/B_fit/run_18.py --variant v14`，产物 `tmp/grid_nz/final_v14_v2/`，
+- 复现：`python -B frozen_base/B_fit/run_18.py --variant v14`，产物 `tmp/grid_nz/final_v14_v2/`，
   由 `run_18` 自动复制到本目录。**候选，未上机；正式包仍为 newV3.2-gr4-v2，未写入 `prebuilt/`。**
 
 ### src18_v15（2026-12-15）
@@ -323,7 +327,7 @@ scene-linear 基座 + 固定白点 `RAW_WHITE`，修复 v11 把显示编码直�
 - 渲染对照（DSC09374）：v15 高光 p95 0.861–0.908（v14 0.752–0.847、目标 0.859–0.916），
   阴影端 p05 贴合 abpy 目标，改善 v14 的高光发闷与阴影抬平/压死；图在
   `tmp/grid_nz/final_v15_v2/sheets_v15/`。
-- 复现：`python -B new_training_v11/B_fit/run_18.py --variant v15`，产物 `tmp/grid_nz/final_v15_v2/`，
+- 复现：`python -B frozen_base/B_fit/run_18.py --variant v15`，产物 `tmp/grid_nz/final_v15_v2/`，
   由 `run_18` 自动复制到本目录。**候选，未上机；正式包仍为 newV3.2-gr4-v2，未写入 `prebuilt/`。**
 
 ### src18_v16（2026-12-15）

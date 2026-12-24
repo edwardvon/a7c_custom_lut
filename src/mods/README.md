@@ -10,11 +10,12 @@
 |---|---|---|---|---|---:|---|---|
 | `lutsel` | `LUTSEL.7CM` | `src/mods/lutsel/` | **boot**（`flags=1`，导出 `a7c_mod_init`） | `VIEW`「LUT选择」route=1 order=10 | 4096 | 32172 B / `b03e7e2a4580a3c5e627ff22e0e8734b` | [lutsel/README.md](lutsel/README.md) |
 | `lutmgr` | `LUTMGR.7CM` | `src/mods/lutmgr/` | on_demand | `PAGE`「LUT管理」route=0 order=20 | 12288 | 27964 B / `5c6dbca7c8fa6cc0c7783787f1efe527` | [lutmgr/README.md](lutmgr/README.md) |
-| `lcd_cal` | `LCDCAL.7CM` | `src/mods/lcd_cal/` | on_demand | `HUD` / page7「LCD校准」PAGE order=30 | 0 | 21464 B / `0194186155ae3b466c3b8b846d332529` | [lcd_cal/README.md](lcd_cal/README.md) |
+| `lcd_cal` | `LCDCAL.7CM` | `src/mods/lcd_cal/` | **boot**（`flags=1`，导出 `a7c_mod_init`；开机首帧恢复校准，HUD 仅进入时构建） | `HUD` / page7「LCD校准」PAGE order=30 | 0 | 21464 B / `79a384db6ab957e4a1e530bc2fd2a321` | [lcd_cal/README.md](lcd_cal/README.md) |
 | `wifi_shell` | `WIFI.7CM` | `src/mods/wifi_shell/` | on_demand | `PAGE` / page7「Wi-Fi」route=0 order=40 | 12288 | 33340 B / `3765e9d9aba37cae59ebff94139af33f` | [wifi_shell/README.md](wifi_shell/README.md) |
+| `dlna_raw` | `DLNARAW.7CM` | `src/mods/dlna_raw/` | on_demand | `CMD` / page7「DLNA RAW」route=0 order=50 | 0 | 9160 B / `4619d42b4f0e546849bfec5fda080927` | [dlna_raw/README.md](dlna_raw/README.md) |
 
-> 入口 ≤3 条时直列；当前 4 条入口时 page7 显示 `LUT选择`、`LUT管理` +「更多功能」，hub 列出
-> `LUT管理`/`LCD校准`/`Wi-Fi`（VIEW-only 的 `LUT选择` 不进入 hub）。无模块时第 7 页签仍保留并显示
+> 入口 ≤3 条时直列；5 条入口时 page7 显示 `LUT选择`、`LUT管理` +「更多功能」，hub 列出
+> `LUT管理`/`LCD校准`/`Wi-Fi`/`DLNA RAW`（VIEW-only 的 `LUT选择` 不进入 hub）。无模块时第 7 页签仍保留并显示
 > 一行不可操作提示。模块说明与接口契约见
 > [40](../../docs/40-UI与菜单/40-自绘菜单核心与模块接口设计.md)、
 > [41](../../docs/40-UI与菜单/41-自绘菜单模块接口说明.md)、
@@ -44,7 +45,7 @@
    python -m unittest discover -s tools -p "test_*.py"
    ```
 5. **部署**：把 `prebuilt/sd/7CM/` 整体复制到 SD 卡（`prebuilt/sd/7CM/MODS/` 已按 SD 8.3 大写名打好
-   `LUTSEL.7CM`、`LUTMGR.7CM`、`LCDCAL.7CM`、`WIFI.7CM`，无需手动改名），冷重启/重开菜单生效；
+   `LUTSEL.7CM`、`LUTMGR.7CM`、`LCDCAL.7CM`、`WIFI.7CM`、`DLNARAW.7CM`，无需手动改名），冷重启/重开菜单生效；
    旧的单一 `LUT.7CM` 已退役，需删除。
 6. **独立边界**：模块间不共享内存；LUT 两模块只通过 `/setting/a7c/look.conf` 协作；FL4 由 LUTSEL 按需
    从 `B:/7CM/LUTSEL/zvc_fl4.ko` 经 KMOD 服务加载，LUTMGR/LCDCAL/WIFI 不加载 FL4、不碰 viewUnified2 面板。

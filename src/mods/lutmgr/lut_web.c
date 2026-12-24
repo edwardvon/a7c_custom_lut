@@ -1,9 +1,10 @@
 /* LUTMGR Wi-Fi 网页管理（临时 HTTP/JSON 服务）。
  *
  * 生命周期：在「LUT管理」页手动开启后监听 7790，由 FRAME_PUMP 每帧非阻塞推进；
- * 关闭开关/离开页面/重启即停（不落盘、不常驻）。只访问 SD：
+ * 关闭开关/离开页面/重启即停（不常驻）。只访问 SD：
  *   B:/7CM/LUTS/  读/写/删 LUT 包
- *   B:/7CM/WEB/   只读固定白名单 INDEX.HTM / APP.JS / STYLE.CSS
+ *   B:/7CM/WEB/   只读固定白名单 INDEX.HTM / APP.JS / STYLE.CSS；
+ *                 CONFIG.TXT 读写 6 位静态口令（首次生成落盘，手动刷新更新）
  * 唯一触达 /setting/a7c 的路径是删除活动包时复用 mgr_delete 语义。
  * 网络能力经通用 Host 服务 A7C_UI_SVC_NET（非阻塞 socket 原语），模块不直接做 I/O。
  */
@@ -18,6 +19,7 @@ typedef int32_t i32;
 
 #define LW_DIR_LUTS "B:/7CM/LUTS"
 #define LW_DIR_WEB  "B:/7CM/WEB"
+#define LW_TOKEN_FILE "B:/7CM/WEB/CONFIG.TXT"
 #define LW_WEB_INDEX "INDEX.HTM"
 #define LW_WEB_APP   "APP.JS"
 #define LW_WEB_CSS   "STYLE.CSS"
@@ -362,7 +364,7 @@ static u32 lw_rng_next(void)
     return x;
 }
 
-/* 生成并保存 6 位口令；同一开机周期内跨服务启停复用，仅手动刷新时更换。 */
+/* 生成 6 位口令（内存态）；持久化由 lw_token_save_sd 写入 SD CONFIG.TXT。 */
 static void lw_token_make(void)
 {
     static const char alpha[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -385,6 +387,106 @@ static void lw_token_make(void)
     for (u32 i = 0u; i <= LW_TOKEN_LEN; i++)
         g_saved_token[i] = tmp[i];
     g_saved_token_valid = 1u;
+}
+
+static int lw_token_char(char c, char *up)
+{
+    if (c >= 'a' && c <= 'z')
+        c = (char)(c - 'a' + 'A');
+    if (c >= 'A' && c <= 'Z') {
+        if (c == 'I' || c == 'O')
+            return 0;
+        *up = c;
+        return 1;
+    }
+    if (c >= '2' && c <= '9') {
+        *up = c;
+        return 1;
+    }
+    return 0;
+}
+
+/* 解析 CFG 文本：支持 `token=XXXXXX` 或裸 `XXXXXX`，忽略空白/其它字符。 */
+static int lw_token_parse(const char *buf, u32 len, char out[LW_TOKEN_LEN + 1u])
+{
+    u32 run = 0u;
+    char tmp[LW_TOKEN_LEN + 1u];
+    for (u32 i = 0u; i < len; i++) {
+        char up;
+        if (lw_token_char(buf[i], &up)) {
+            if (run < LW_TOKEN_LEN)
+                tmp[run] = up;
+            run++;
+        } else {
+            if (run == LW_TOKEN_LEN) {
+                for (u32 k = 0u; k < LW_TOKEN_LEN; k++)
+                    out[k] = tmp[k];
+                out[LW_TOKEN_LEN] = 0;
+                return 1;
+            }
+            run = 0u;
+        }
+    }
+    if (run == LW_TOKEN_LEN) {
+        for (u32 k = 0u; k < LW_TOKEN_LEN; k++)
+            out[k] = tmp[k];
+        out[LW_TOKEN_LEN] = 0;
+        return 1;
+    }
+    return 0;
+}
+
+static int lw_token_load_sd(void)
+{
+    if (!g_sd || !g_sd->mounted || !g_sd->mounted() || !g_sd->read)
+        return 0;
+    char buf[96];
+    u32 got = 0u;
+    i32 rc = g_sd->read(LW_TOKEN_FILE, 0u, buf, (u32)sizeof(buf), &got);
+    if (rc != A7C_UI_SD_OK || got == 0u || got > (u32)sizeof(buf))
+        return 0;
+    char tok[LW_TOKEN_LEN + 1u];
+    if (!lw_token_parse(buf, got, tok))
+        return 0;
+    for (u32 i = 0u; i < LW_TOKEN_LEN; i++)
+        g_saved_token[i] = tok[i];
+    g_saved_token[LW_TOKEN_LEN] = 0;
+    g_saved_token_valid = 1u;
+    return 1;
+}
+
+static int lw_token_save_sd(void)
+{
+    if (!g_sd || !g_sd->mounted || !g_sd->mounted() || !g_sd->write)
+        return 0;
+    char buf[24];
+    char *p = buf;
+    *p++ = 't';
+    *p++ = 'o';
+    *p++ = 'k';
+    *p++ = 'e';
+    *p++ = 'n';
+    *p++ = '=';
+    for (u32 i = 0u; i < LW_TOKEN_LEN; i++) {
+        if (!g_saved_token[i])
+            return 0;
+        *p++ = g_saved_token[i];
+    }
+    *p++ = '\n';
+    u32 len = (u32)(p - buf);
+    if (g_sd->write(LW_TOKEN_FILE, buf, len) != A7C_UI_SD_OK)
+        return 0;
+    if (!g_sd->read)
+        return 0;
+    char chk[24];
+    u32 got = 0u;
+    if (g_sd->read(LW_TOKEN_FILE, 0u, chk, (u32)sizeof(chk), &got) != A7C_UI_SD_OK ||
+        got != len)
+        return 0;
+    for (u32 i = 0u; i < len; i++)
+        if (chk[i] != buf[i])
+            return 0;
+    return 1;
 }
 
 /* ---------------- HTTP 响应拼装 ---------------- */
@@ -1818,8 +1920,11 @@ int32_t lut_web_start(char *ip_out, uint32_t ip_cap, char *token_out,
     u32 now = lw_now();
     c->last_ms = now;
     c->last_ip_ms = now;
-    if (!g_saved_token_valid)
-        lw_token_make();
+    if (!lw_token_load_sd()) {
+        if (!g_saved_token_valid)
+            lw_token_make();
+        (void)lw_token_save_sd();
+    }
     lw_copy(c->token, (u32)sizeof(c->token), g_saved_token);
     lw_refresh_ip(c);
     lw_copy(ip_out, ip_cap, c->ip);
@@ -1924,7 +2029,13 @@ const char *lut_web_token(void)
 
 void lut_web_refresh_token(void)
 {
+    char old[10];
+    u32 had = g_saved_token_valid;
+    if (had)
+        lw_copy(old, (u32)sizeof(old), g_saved_token);
     lw_token_make();
+    if (!lw_token_save_sd() && had)
+        lw_copy(g_saved_token, (u32)sizeof(g_saved_token), old);
     if (g_lw.active) {
         lw_copy(g_lw.token, (u32)sizeof(g_lw.token), g_saved_token);
         g_lw.auth_fail = 0u;

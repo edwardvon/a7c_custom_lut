@@ -104,8 +104,8 @@ class CheckUiModulesTest(unittest.TestCase):
                     r"A7C_UI_MODULE_REGISTER\s*\(\s*(zvc_mod_\w+)\s*\)",
                     cm.strip_comments(text))]
         self.assertEqual(sorted(mods),
-                         ["zvc_mod_hub", "zvc_mod_lcd_cal", "zvc_mod_lutmgr",
-                          "zvc_mod_lutsel", "zvc_mod_wifi_shell"])
+                         ["zvc_mod_dlna_raw", "zvc_mod_hub", "zvc_mod_lcd_cal",
+                          "zvc_mod_lutmgr", "zvc_mod_lutsel", "zvc_mod_wifi_shell"])
 
     def test_valid_base(self):
         self.assertEqual(cm.analyze(base_sources()), [])

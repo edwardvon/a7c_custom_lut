@@ -60,7 +60,9 @@ static void lutsel_draw(ZvcUi *ui)
 static int32_t lutsel_leave(ZvcUi *ui)
 {
     (void)ui;
-    return (int32_t)ZVC_UI_LEAVE_STAY;
+    if (lutsel_take_close_to_view())
+        return (int32_t)ZVC_UI_LEAVE_CLOSE_TO_VIEW;
+    return (int32_t)ZVC_UI_LEAVE_CLOSE_TO_TAB7;
 }
 
 const A7cUiModule zvc_mod_lutsel = {

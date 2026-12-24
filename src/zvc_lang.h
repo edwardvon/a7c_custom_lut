@@ -143,6 +143,13 @@ enum {
     ZVC_TXT_WEB_START_FAIL,
     ZVC_TXT_WEB_PORT_ERR,
     ZVC_TXT_WEB_KEEP,
+    /* dlna_raw 模块（2026-12-24）：DLNA MediaServer .ARW 运行时补丁。 */
+    ZVC_TXT_DLNA_RAW,
+    ZVC_TXT_DLNA_PATCH,
+    ZVC_TXT_DLNA_STATUS,
+    ZVC_TXT_DLNA_ST_UNLOADED,
+    ZVC_TXT_DLNA_ST_ORIGINAL,
+    ZVC_TXT_DLNA_ST_ENABLED,
     ZVC_TXT_COUNT
 };
 
@@ -278,7 +285,13 @@ enum {
     X(WEB_HINT, "OK开关 左右换页 刷新换口令", "OK開關 左右換頁 重新整理換口令", "OK toggle L/R · refresh token") \
     X(WEB_START_FAIL, "服务启动失败", "服務啟動失敗", "Service start failed") \
     X(WEB_PORT_ERR, "端口7790被占用", "連接埠7790被佔用", "Port 7790 in use") \
-    X(WEB_KEEP, "保持本页打开·退出即停", "保持本頁開啟·退出即停", "Keep page open; exit stops")
+    X(WEB_KEEP, "保持本页打开·退出即停", "保持本頁開啟·退出即停", "Keep page open; exit stops") \
+    X(DLNA_RAW, "DLNA RAW", "DLNA RAW", "DLNA RAW") \
+    X(DLNA_PATCH, "DLNA RAW 支持", "DLNA RAW 支援", "DLNA RAW support") \
+    X(DLNA_STATUS, "补丁状态", "補丁狀態", "Patch status") \
+    X(DLNA_ST_UNLOADED, "未加载", "未載入", "Not loaded") \
+    X(DLNA_ST_ORIGINAL, "原版", "原版", "Original") \
+    X(DLNA_ST_ENABLED, "已启用", "已啟用", "Enabled")
 
 const char *zvc_sd_lang_text(uint32_t id);
 int zvc_lang_mode(void);

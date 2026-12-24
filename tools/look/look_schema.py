@@ -7,6 +7,7 @@ Shared with the ZV-E10 project and the .a7look / camera-look/2 contracts:
 """
 import hashlib
 import json
+import os
 import struct
 import zlib
 
@@ -38,7 +39,20 @@ def _rot_model(d):
     return [d[3], d[0], d[1], d[2], d[7], d[4], d[5], d[6]]
 
 
-def validate_recipe(obj: dict) -> dict:
+def coef_rot_enabled(rotate: bool | None = None) -> bool:
+    """条目序列化边界默认做 R_{+1}（设备域补偿）。
+
+    机身原厂色度环节会对 b3+0x36 的 8 项做循环位移，因此条目必须存
+    ``rot_dev(模型域 coef/base)``，机内才能得到模型域 C。仅在显式
+    ``rotate=False`` 或环境变量 ``A7C_COEF_ROT=0`` 时关闭（离线调试用）。
+    """
+    if rotate is not None:
+        return bool(rotate)
+    return os.environ.get("A7C_COEF_ROT", "1").strip().lower() not in (
+        "0", "false", "no", "off")
+
+
+def validate_recipe(obj: dict, *, rotate: bool | None = None) -> dict:
     schema = obj.get("schema")
     if schema not in (SCHEMA, SCHEMA_V2):
         raise ValueError(f"unsupported schema: {schema!r}")
@@ -80,12 +94,12 @@ def validate_recipe(obj: dict) -> dict:
                     raise ValueError(
                         f"coef24 endpoint {i + 1} ({label}={value}) overflows "
                         f"[{low}, {high}] with camera correction")
-        # 第二层：与内核 stage 校验对齐。条目存设备域 base = rot_dev(model base)，
-        # 设备重建 effective = base_dev + REFERENCE_T 必须落在设备域可写范围内，
-        # 否则整槽会被内核 -EINVAL 拒收，这里提前拦下。
-        device = _rot_dev(coef24[:8])
+        # 第二层：与内核 stage 校验对齐。条目默认在打包边界做 R_{+1}
+        # （rot_dev(base)），机身原生色度环节再旋转回来得到模型域 C；
+        # 仅显式 rotate=False / A7C_COEF_ROT=0 时按模型域原样写入。
+        stored_base = _rot_dev(coef24[:8]) if coef_rot_enabled(rotate) else coef24[:8]
         for i, (lo, hi) in enumerate(COEF_DEVICE_RANGE):
-            value = device[i] + REFERENCE_T[i]
+            value = stored_base[i] + REFERENCE_T[i]
             if not lo <= value <= hi:
                 raise ValueError(
                     f"coef24 device coef {i + 1} (effective={value}) out of "
@@ -168,9 +182,16 @@ def format_zvelook(rec: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def pack_recipe_entry(recipe: dict) -> bytes:
-    """Pack a validated recipe into a v1 (2156 B) or v2 (2204 B) camera entry."""
-    r = validate_recipe(recipe)
+def pack_recipe_entry(recipe: dict, *, rotate: bool | None = None) -> bytes:
+    """Pack a validated recipe into a v1 (2156 B) or v2 (2204 B) camera entry.
+
+    Default: apply ``R_{+1}`` to the model-domain coef/base at the serialization
+    boundary (device-domain compensation required by the camera's chroma stage).
+    Pass ``rotate=False`` or set ``A7C_COEF_ROT=0`` for a raw model-domain
+    (offline-debug) entry.
+    """
+    rot = coef_rot_enabled(rotate)
+    r = validate_recipe(recipe, rotate=rot)
     is_v2 = r["schema"] == SCHEMA_V2
     id_b = r["id"].encode("utf-8")[:31].ljust(32, b"\x00")
     name_b = r["name"].encode("utf-8")[:63].ljust(64, b"\x00")
@@ -187,29 +208,28 @@ def pack_recipe_entry(recipe: dict) -> bytes:
         # v2 把 offset 132 的 8 项 coef 清零保留，24 项另放在 entry 尾部。
         coef_b = struct.pack("<8h", *([0] * 8))
     else:
-        # A7C 运行期把 coef 两个半区各循环一位后应用（docs/30-色彩与训练/14 §6.9 实测：
-        # 设备结果 coef[i] = bundle[(i-1)%4]，即 bundle 项 d_k 落到模型 m_{(k+1)%4}，
-        # 半区独立）。.zvelook 里的 coef 是模型域语义，这里在「recipe → 设备条目」
-        # 序列化边界做 R_{+1}（d[i] = c[(i+1)%4]），设备端才会复现模型域 c 的 look。
-        # 离线渲染 / 训练链一律用模型域 coef，不得再加这一次旋转。
-        coef_b = struct.pack("<8h", *_rot_dev(r["coef"]))
+        # 默认在打包边界做 R_{+1}（机内原生色度环节会旋转回模型域）。
+        coef_out = _rot_dev(r["coef"]) if rot else list(r["coef"])
+        coef_b = struct.pack("<8h", *coef_out)
     gam_b = struct.pack("<96I", *r["gamma96"])
     grid_vals = r["grid_1620"] if r["grid_enabled"] else [0] * NUM_GRID
     grid_b = struct.pack("<405I", *grid_vals)
     body = hdr + mat_b + coef_b + gam_b + grid_b
     if is_v2:
-        # 24 项按 base/delta1/delta2 排列。R_{+1} 只作用于 base（与 v1 相同），
-        # Δ 组是机身域的增量，P2 标定后按原值写入（docs/30-色彩与训练/19 R8）。
+        # 24 项按 base/delta1/delta2 排列。默认只对 base 做 R_{+1}
+        # （与 v1 相同）；Δ 组始终原样写入。
         coef24 = r["coef24"]
-        body += struct.pack("<24h", *_rot_dev(coef24[:8]) + list(coef24[8:]))
+        base_out = _rot_dev(coef24[:8]) if rot else list(coef24[:8])
+        body += struct.pack("<24h", *base_out + list(coef24[8:]))
     crc = zlib.crc32(body) & 0xFFFFFFFF
     return body + struct.pack("<I", crc)
 
 
-def pack_bundle(recipes: list[dict]) -> bytes:
+def pack_bundle(recipes: list[dict], *, rotate: bool | None = None) -> bytes:
     if not 1 <= len(recipes) <= MAX_DYN_LOOKS:
         raise ValueError(f"bundle requires 1..{MAX_DYN_LOOKS} recipes")
-    validated = [validate_recipe(recipe) for recipe in recipes]
+    rot = coef_rot_enabled(rotate)
+    validated = [validate_recipe(recipe, rotate=rot) for recipe in recipes]
     if len({r["id"] for r in validated}) != len(validated):
         raise ValueError("duplicate look ID")
     is_v2 = validated[0]["schema"] == SCHEMA_V2
@@ -217,7 +237,7 @@ def pack_bundle(recipes: list[dict]) -> bytes:
         raise ValueError("bundle cannot mix zve10-look/1 and zve10-look/2 recipes")
     version = 2 if is_v2 else 1
     entry_size = BUNDLE_ENTRY_SIZE_V2 if is_v2 else BUNDLE_ENTRY_SIZE
-    entries = [pack_recipe_entry(r) for r in validated]
+    entries = [pack_recipe_entry(r, rotate=rot) for r in validated]
     hdr = struct.pack("<8sIII", BUNDLE_MAGIC, version, len(entries), entry_size)
     body = hdr + b"".join(entries)
     return body + struct.pack("<I", zlib.crc32(body) & 0xFFFFFFFF)
@@ -244,14 +264,15 @@ def bundle_digest(bundle: bytes) -> int:
     return zlib.crc32(data) & 0xFFFFFFFF
 
 
-def unpack_recipe_entry(entry: bytes) -> dict:
+def unpack_recipe_entry(entry: bytes, *, rotate: bool | None = None) -> dict:
     """Decode a v1 (2156 B) entry back to a model-domain .zvelook recipe.
 
-    This is the structural inverse of :func:`pack_recipe_entry` for v1 and the
-    input to the v1 -> v2 upgrade path.  The 8 coefs are un-rotated back to the
-    model domain; the 405 grid words are already in physical order, so they are
-    returned verbatim.
+    Default assumes the entry's coef was ``R_{+1}``-packed for the device and
+    applies the inverse. Pass ``rotate=False`` / ``A7C_COEF_ROT=0`` for entries
+    written verbatim in model domain.
+    The 405 grid words are already in physical order, so they are returned verbatim.
     """
+    rot = coef_rot_enabled(rotate)
     if len(entry) != BUNDLE_ENTRY_SIZE:
         raise ValueError(f"v1 entry is {len(entry)} bytes, expected {BUNDLE_ENTRY_SIZE}")
     body, crc = entry[:-4], struct.unpack_from("<I", entry, BUNDLE_ENTRY_SIZE - 4)[0]
@@ -266,7 +287,8 @@ def unpack_recipe_entry(entry: bytes) -> dict:
         "name": name_b.split(b"\x00")[0].decode("utf-8"),
         "revision": revision,
         "matrix": list(struct.unpack_from("<9h", body, 112)),
-        "coef": _rot_model(struct.unpack_from("<8h", body, 132)),
+        "coef": (_rot_model(struct.unpack_from("<8h", body, 132)) if rot
+                 else list(struct.unpack_from("<8h", body, 132))),
         "gamma96": list(struct.unpack_from("<96I", body, 148)),
         "grid_enabled": grid_enabled,
         "grid_1620": list(struct.unpack_from("<405I", body, 532)) if grid_enabled else [],

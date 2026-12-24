@@ -2,6 +2,8 @@
  *
  * 首页 + 4 子页：网络（扫描）/ 已保存网络 / 后台服务 / 设置；
  * 密码键盘 v3 与端口全屏数字软键盘为模态页（触屏 + 方向键/OK）。
+ * 后台默认不启动：仅后台服务页行 0 OK 显式解压/拉起 daemon；daemon 启动后若持续
+ * 60s 未连接 Wi-Fi 会自行关闭（停自有 supplicant/pump 并退出）以降低功耗。
  * 经 Host ABI v7 通用 FS/IPC 服务访问 wifi_shell daemon（/tmp/wifi_shell）：
  *   - FS 只读：state/{status,scan,job}、profiles.conf、wifi_shell.conf、
  *     wifi_shell.port、wifi_shell.bind；
@@ -2305,12 +2307,9 @@ static void handle_refresh(WifiState *s)
 {
     clear_notice(s);
     clear_confirm(s);
-    if (s->modal == MODAL_NONE &&
-        !(s->snap.flags & A7C_WIFI_FLAG_ONLINE)) {
-        (void)wifi_embed_ensure();
-    }
-    /* 刷新/拨轮只做同步重绘；扫描仅由网络页行 0 OK 或进入网络页时的一次自动扫描触发，
-     * 避免宿主/拨轮高频 REFRESH/DIAL 造成反复重扫。 */
+    /* 刷新/拨轮只做同步重绘：
+     * - 扫描仅由网络页行 0 OK 或进入网络页时的一次自动扫描触发，避免高频 REFRESH/DIAL 重扫；
+     * - 后台默认不启动，刷新也不再自动 ensure/拉起后端；仅后台服务页行 0 OK 启动。 */
 }
 
 /* ---------------- 触屏（A7C_HOOK_TOUCH；PAGE 全屏自绘页） ---------------- */
@@ -2692,7 +2691,8 @@ static int32_t wifi_enter(ZvcUi *ui, uint32_t route)
     st->screen = SCR_HOME;
     st->modal = MODAL_NONE;
     st->confirm_idx = CONFIRM_NONE;
-    (void)wifi_embed_ensure();
+    /* 后台默认不启动：进入页面只同步只读快照，不自动解压/拉起后端；
+     * 由后台服务页行 0 OK 显式启动（启动后 60s 未连接后端会自行关闭）。 */
     wifi_pm_guard_ensure();
     wifi_sync(st);
     g_active = 1u;

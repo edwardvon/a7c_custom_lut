@@ -107,6 +107,10 @@ static u32 g_hud_ui_state;
 /* ---------------- LCD 校准状态 ---------------- */
 static ZvcLcdSettings g_lcd = { .enabled = 0u, .active = 2u };
 static u32 g_lcd_ok;
+static u8 g_guard_hooked;
+static u8 g_guard_miss;
+static u8 g_reapply_used;
+static volatile u8 g_reapply_window; /* 按键后短暂检测窗口（帧数），稳态为 0 */
 
 enum {
     HUD_NOTE_NONE = 0,
@@ -603,6 +607,60 @@ static int hud_lcd_apply(void)
     return 0;
 }
 
+/* 校准看守（事件驱动窗口）：
+ * 按键事件只打开短暂 30 帧检测窗口，窗口内才读显示页寄存器并在被重置时
+ * 重刷校准；稳态窗口为 0，每帧只做一次标量判断，不读寄存器、不写硬件。 */
+static int32_t lcd_hud_guard_cb(uint32_t mgr, uint32_t ev, uint32_t flag,
+                                uint32_t arg)
+{
+    (void)mgr; (void)ev; (void)flag; (void)arg;
+    if (!g_reapply_window)
+        return 0;
+    if (!g_lcd.enabled || !g_lcd_ok) {
+        g_reapply_window = 0;
+        g_guard_miss = 0;
+        return 0;
+    }
+    g_reapply_window--;
+    if (!zvc_lcd_a7c_needs_reapply()) {
+        g_guard_miss = 0;
+        return 0;
+    }
+    /* 连续两帧偏离才重刷，避开按键线程正在写寄存器/切换参数的瞬时窗口。 */
+    if (++g_guard_miss < 2u) {
+        if (g_reapply_window == 0u)
+            g_reapply_window = 2u;
+        return 0;
+    }
+    g_guard_miss = 0;
+    /* 每个按键窗口最多重刷 3 次，防止异常读回导致无限重刷卡住 UI。 */
+    if (g_reapply_used >= 3u) {
+        g_reapply_window = 0;
+        return 0;
+    }
+    g_reapply_used++;
+    ZvcLcdTables tables;
+    if (zvc_lcd_render(&g_lcd.profile[g_lcd.active], &tables) == 0)
+        (void)zvc_lcd_a7c_apply(&tables);
+    g_reapply_window = 3u; /* 再确认几帧稳定后归零，避免持续读寄存器 */
+    return 0;
+}
+
+/* 按键事件（EVT_PUSH）：出现可能切视图的按键时开启短暂看护窗口。 */
+static int32_t lcd_hud_wake_evt_cb(uint32_t mgr, uint32_t ev, uint32_t flag,
+                                   uint32_t arg)
+{
+    (void)mgr; (void)flag; (void)arg;
+    if (!ev || !g_lcd.enabled || !g_lcd_ok)
+        return 0;
+    u32 id = *(volatile u32 *)(uintptr_t)(ev + 4u);
+    if ((id >> 16) == 0x1501u && ((id & 0xFu) == 1u || (id & 0xFu) == 2u)) {
+        g_reapply_used = 0;
+        g_reapply_window = 30u;
+    }
+    return 0;
+}
+
 /* ---------------- SD 卡持久化 ---------------- */
 static const A7cUiSdVt *hud_sd_vt(void)
 {
@@ -640,6 +698,14 @@ void lcd_hud_preload(void)
     if (g_hud.sd_loaded)
         return;
     g_hud.sd_loaded = 1u;
+    if (!g_guard_hooked &&
+        a7c_ui_hook_add(A7C_HOOK_FRAME_PUMP, (void *)lcd_hud_guard_cb, 0u) == 0 &&
+        a7c_ui_hook_add(A7C_HOOK_EVT_PUSH, (void *)lcd_hud_wake_evt_cb, 0u) == 0)
+        g_guard_hooked = 1u;
+    if (!g_guard_hooked) {
+        (void)a7c_ui_hook_del(A7C_HOOK_FRAME_PUMP, (void *)lcd_hud_guard_cb);
+        (void)a7c_ui_hook_del(A7C_HOOK_EVT_PUSH, (void *)lcd_hud_wake_evt_cb);
+    }
     const A7cUiSdVt *sd = hud_sd_vt();
     if (!sd || !sd->mounted || !sd->mounted() || !sd->read)
         return;
@@ -668,6 +734,8 @@ void lcd_hud_preload(void)
         return;
     }
     (void)hud_lcd_apply();
+    g_reapply_used = 0;
+    g_reapply_window = 60u; /* 开机显示初始化期间短暂看护，稳定后归零 */
 }
 
 static void hud_do_restore(void)

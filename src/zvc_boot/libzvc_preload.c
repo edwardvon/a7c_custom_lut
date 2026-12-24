@@ -118,8 +118,10 @@ static int zvc_path_opens(const char *path) {
     return 1;
 }
 
-__attribute__((visibility("default")))
-void zvc_preload_init(void) {
+/* ui_core：在 im.elf 早期安装帧泵跳板并自启 boot 模块（仅本进程生效）。 */
+extern void zvc_ui_boot_early(void);
+
+static void zvc_preload_gate(void) {
     long up = zvc_uptime_seconds();
     if (up < 0 || up > ZVC_UP_WINDOW_S) return;
     if (!zvc_tmpfs_network_ready()) return;
@@ -146,4 +148,10 @@ void zvc_preload_init(void) {
         }
         sc(SYS_EXIT, 0, 0, 0, 0);
     }
+}
+
+__attribute__((visibility("default")))
+void zvc_preload_init(void) {
+    zvc_preload_gate();
+    zvc_ui_boot_early();
 }
