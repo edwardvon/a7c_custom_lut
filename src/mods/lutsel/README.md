@@ -15,7 +15,7 @@
 | 加载策略 | **boot**（`A7C_UI_MOD_POLICY=1`，容器 `flags=1`；导出 `a7c_mod_init`） |
 | page7 入口 | 「LUT选择」`VIEW`，`route=1`，order=10（VIEW-only，不进入 hub） |
 | Host ABI | 7（`required_abi=7`）；服务依赖 FS v2 / SD v1 / KMOD v1 / MEM v1 |
-| 资源 | `ram_budget=4096`，span 40960，重定位 28；当前容器 32424 B，md5 `a2f7cd378268811fead0517ac6ce15d8` |
+| 资源 | `ram_budget=4096`，span 40960，重定位 28；当前容器 32608 B，md5 `f621a1484c80aa631349190970334d47` |
 | 私有状态 | `lutsel_state.h`：LUT 选择状态 1444 B（不再位于基座/VIEW 壳） |
 
 ## 文件职责
@@ -43,8 +43,8 @@
      v2 默认写 `0x2f`（存在 `/setting/a7c/a7c.notri` 时仍只开四路）。
    - 读取 `/setting/a7c/a7c.cfg` 恢复按 `look_id` 索引的微调/选中记忆。
 2. **进入选择器**
-   - 每次从 page7「LUT选择」进入都重新读取 `look.conf`（管理模块切换包后在此生效），再注册
-     `VIEW_ACTION/CURSOR/RENDER/SETVIS/EXIT` 五个钩子。
+   - 每次从 page7「LUT选择」进入都重新读取 `look.conf`（管理模块切换包后在此生效），再原子注册
+     `VIEW_ACTION/CURSOR/RENDER/SETVIS/EXIT` 五个钩子（任一失败回滚返回 0）；退出 `leave` 时释放这五个钩子。
    - 原生面板显示「关闭 + 最多 18 款」；行名来自包内 UTF-8 名称，标题显示 `槽名 [短码]`；
      微调含对比度/高光/阴影/褪色/饱和度/锐度/强度，其中锐度复用原厂控件（±5）。
    - 确定提交：应用 FL4 `APPLY` 与锐度并原子写 `a7c.cfg`；成功后立即走原生 `ViewBase::closeView`

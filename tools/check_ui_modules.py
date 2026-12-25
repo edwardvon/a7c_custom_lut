@@ -50,6 +50,8 @@ FORBIDDEN_MODULE_TOKENS = (
     # v7 红线：不得绕过通用服务做线程/睡眠/网络直连（lcd_cal 既有硬件直连不在此列）
     "sleep", "usleep", "nanosleep", "pthread_create", "socket", "connect",
     "syscall",
+    # 已废弃的业务服务组 v2（v7 宿主字段为 NULL；新模块禁止引用）
+    "a7c_ui_lv_", "a7c_ui_pack_",
 )
 
 

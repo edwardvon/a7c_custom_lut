@@ -332,6 +332,7 @@ int32_t wifi_backend_status(const WifiBackend *be, char *rd, uint32_t rcap,
     }
     {
         const char *job = j_find_r(rd, end, "job");
+        int have_jseq = 0;
         if (job) {
             j_str_r(job, end, "name", out->job_name,
                     (uint32_t)sizeof out->job_name);
@@ -339,10 +340,17 @@ int32_t wifi_backend_status(const WifiBackend *be, char *rd, uint32_t rcap,
                     (uint32_t)sizeof out->job_state);
             j_str_r(job, end, "error", out->job_error,
                     (uint32_t)sizeof out->job_error);
+            /* 新后端在 status.job 内附带 jseq（state/job 的 seq），可免读 job 文件；
+             * 旧后端无 jseq 时回退读 state/job 保持兼容。 */
+            if (j_int_r(job, end, "jseq", &v)) {
+                out->job_seq = (uint32_t)v;
+                have_jseq = 1;
+            }
         }
+        if (!have_jseq &&
+            read_all(be->fs, "/tmp/wifi_shell/state/job", rd, rcap, &n))
+            parse_job_text(rd, n, out);
     }
-    if (read_all(be->fs, "/tmp/wifi_shell/state/job", rd, rcap, &n))
-        parse_job_text(rd, n, out);
     return 0;
 }
 
@@ -588,6 +596,7 @@ int32_t wifi_backend_config(const WifiBackend *be, char *rd, uint32_t rcap,
     out->save_psk = 1u;
     out->auto_reconnect = 0u;
     out->allow_sleep = 1u;
+    out->autostart = 0u;
     if (!be || !be->fs)
         return 0;
     if (read_all(be->fs, "/tmp/wifi_shell/wifi_shell.conf", rd, rcap, &n)) {
@@ -619,6 +628,8 @@ int32_t wifi_backend_config(const WifiBackend *be, char *rd, uint32_t rcap,
                 out->auto_reconnect = (*vs == '1') ? 1u : 0u;
             if (token_between(p, e, "allow_sleep", &vs, &ve) && ve > vs)
                 out->allow_sleep = (*vs == '1') ? 1u : 0u;
+            if (token_between(p, e, "autostart", &vs, &ve) && ve > vs)
+                out->autostart = (*vs == '1') ? 1u : 0u;
             p = (e < end && *e) ? e + 1u : e;
         }
     }
@@ -653,6 +664,93 @@ int32_t wifi_backend_config(const WifiBackend *be, char *rd, uint32_t rcap,
 }
 
 /* ---------------- 异步命令（IPC 通道 WIFI，非阻塞） ---------------- */
+static char *conf_app(char *p, const char *key, const char *val)
+{
+    while (key && *key)
+        *p++ = *key++;
+    *p++ = '=';
+    while (val && *val)
+        *p++ = *val++;
+    *p++ = '\n';
+    return p;
+}
+
+static char *conf_appb(char *p, const char *key, uint32_t on)
+{
+    while (key && *key)
+        *p++ = *key++;
+    *p++ = '=';
+    *p++ = on ? '1' : '0';
+    *p++ = '\n';
+    return p;
+}
+
+int wifi_backend_write_conf(const WifiBackend *be, char *buf, uint32_t cap,
+                            const A7cWifiConf *c, uint32_t autostart)
+{
+    char *p;
+    uint32_t len;
+    const char *path = "/tmp/wifi_shell/wifi_shell.conf";
+    const char *tmp = "/tmp/wifi_shell/wifi_shell.conf.tmp";
+    int n = 0;
+    int patched = 0;
+    if (!be || !be->fs2 || !be->fs2->write || !be->fs2->mkdir || !buf ||
+        !c || cap < 192u)
+        return 0;
+    /* 已有配置：只改 autostart 行的值（缺失则追加），保留其它键/注释/顺序。 */
+    if (be->fs && read_all(be->fs, path, buf, cap, &n) && n > 0) {
+        char *line = buf;
+        char *end = buf + n;
+        while (line < end && *line) {
+            char *e = line;
+            while (e < end && *e && *e != '\n')
+                e++;
+            if (e - line >= 10 && s_starts(line, "autostart=")) {
+                line[10] = autostart ? '1' : '0';
+                patched = 1;
+            }
+            line = (e < end && *e) ? e + 1 : e;
+        }
+        len = (uint32_t)n;
+        if (!patched) {
+            static const char tail[] = "autostart=0\n";
+            if (len + (uint32_t)sizeof tail > cap)
+                return 0;
+            if (len > 0u && buf[len - 1u] != '\n')
+                buf[len++] = '\n';
+            for (uint32_t i = 0u; i < (uint32_t)sizeof tail - 1u; i++)
+                buf[len++] = tail[i];
+            buf[len - 2u] = autostart ? '1' : '0';
+        }
+        buf[len] = 0;
+    } else {
+        /* 配置文件不存在：按已知键值生成默认配置。 */
+        p = buf;
+        p = conf_app(p, "port", c->port);
+        p = conf_app(p, "bind", c->bind);
+        p = conf_appb(p, "wifi_mgmt", c->wifi_mgmt);
+        p = conf_appb(p, "shell", c->shell);
+        p = conf_appb(p, "save_psk", c->save_psk);
+        p = conf_appb(p, "auto_reconnect", c->auto_reconnect);
+        p = conf_appb(p, "allow_sleep", c->allow_sleep);
+        p = conf_appb(p, "autostart", autostart);
+        len = (uint32_t)(p - buf);
+        if (len >= cap)
+            return 0;
+    }
+    (void)be->fs2->mkdir("/tmp/wifi_shell");
+    (void)be->fs2->mkdir("/tmp/wifi_shell/state");
+    if (be->fs2->replace &&
+        be->fs2->replace(path, tmp, buf, len) == A7C_UI_FS_OK) {
+        /* ok */
+    } else if (be->fs2->write(path, buf, len) != A7C_UI_FS_OK) {
+        return 0;
+    }
+    if (be->fs2->sync_dir)
+        (void)be->fs2->sync_dir("/tmp/wifi_shell");
+    return 1;
+}
+
 int32_t wifi_backend_cmd(const WifiBackend *be, const char *cmd)
 {
     if (!be || !be->ipc || !be->ipc->send)

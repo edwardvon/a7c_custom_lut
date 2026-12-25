@@ -205,7 +205,7 @@ static int emb_ensure_running(const WifiBackend *be)
         return 0;
     if (be->proc->spawn(EMB_BIN, argv, envp, &pid) != A7C_UI_PROC_OK)
         return 0;
-    return 1;
+    return pid > 0 ? 1 : 0;
 }
 
 static int emb_backend_zero(WifiBackend *be)
@@ -269,14 +269,29 @@ void wifi_embed_stop(void)
     (void)be.proc->spawn(EMB_BIN, argv, envp, &pid);
 }
 
-int wifi_embed_ensure(void)
+int wifi_embed_prepare(void)
 {
     WifiBackend be;
     if (!emb_backend_zero(&be))
         return 0;
     if (emb_is_disabled(&be))
         return 0;
-    if (!emb_ensure_binary(&be))
+    return emb_ensure_binary(&be);
+}
+
+int wifi_embed_spawn(void)
+{
+    WifiBackend be;
+    if (!emb_backend_zero(&be))
+        return 0;
+    if (emb_is_disabled(&be))
         return 0;
     return emb_ensure_running(&be);
+}
+
+int wifi_embed_ensure(void)
+{
+    if (!wifi_embed_prepare())
+        return 0;
+    return wifi_embed_spawn();
 }

@@ -53,7 +53,9 @@ typedef enum {
     ZVC_UI_LEAVE_STAY = 0,          /* 留在宿主内（返回上一级/首页） */
     ZVC_UI_LEAVE_CLOSE_TO_VIEW = 1, /* 关闭 view 0x20，停在取景/回放 */
     ZVC_UI_LEAVE_CLOSE_TO_TAB7 = 2, /* 关闭 view 0x20 并回第 7 页签 */
-    ZVC_UI_LEAVE_CLOSE_TO_HUB = 3   /* 不关 view 0x20，回统一菜单首页 hub */
+    /* 值 3 为历史遗留：当前核心与 CLOSE_TO_TAB7 等价（回第 7 页签），
+     * 不提供“停在 hub”语义；新模块请直接返回 CLOSE_TO_TAB7。 */
+    ZVC_UI_LEAVE_CLOSE_TO_HUB = 3
 } ZvcUiLeave;
 
 /* 模块描述符（ABI 固定 44 B @ ARM32；字段只增不改序）。 */
@@ -77,12 +79,16 @@ typedef struct A7cUiModule {
 _Static_assert(sizeof(A7cUiModule) == 44u, "A7cUiModule ABI size");
 #endif
 
-/* 控件预算上限（全局硬封顶，模块预算合计不得超过）。
- * 2026-12-19 按当前模块实际预算确定：hub 5+9、lutsel 1+1、lutmgr 16+21、
- * lcd_cal 10+16、wifi_shell 16+48（2026-12-19 密码键盘独立按键 +30 Label），
- * 合计 48 Panel + 95 Label（上限取 96：24 KB + 96 KB = 120 KB）。 */
-#define ZVC_UI_MAX_PANELS 48u
-#define ZVC_UI_MAX_LABELS 96u
+/* 控件预算上限。
+ * 模块预算合计（含 hub）硬封顶：48 Panel + 96 Label = 120 KB；
+ * 核心通用命令页（ZVC_UI_KIND_CMD）另需固定 5 Panel + 14 Label，独立预扣在
+ * ZVC_UI_MAX_* 中，不占模块预算（全局硬顶 53 Panel + 110 Label，约 136.5 KB）。 */
+#define ZVC_UI_MOD_PANELS_MAX 48u
+#define ZVC_UI_MOD_LABELS_MAX 96u
+#define ZVC_CMD_PANELS 5u
+#define ZVC_CMD_LABELS 14u
+#define ZVC_UI_MAX_PANELS (ZVC_UI_MOD_PANELS_MAX + ZVC_CMD_PANELS)
+#define ZVC_UI_MAX_LABELS (ZVC_UI_MOD_LABELS_MAX + ZVC_CMD_LABELS)
 
 #define ZVC_UI_BYTES(panels, labels) \
     ((uint32_t)(panels) * 0x200u + (uint32_t)(labels) * 0x400u)

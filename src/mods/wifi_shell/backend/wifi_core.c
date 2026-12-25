@@ -1288,6 +1288,7 @@ void conf_load(ws_conf_t *c) {
     c->save_psk = 1;
     c->auto_reconnect = 0;
     c->allow_sleep = 1;
+    c->autostart = 0;
     if (read_file(WS_CONF, b, sizeof b) <= 0) return;
     p = b;
     while (*p) {
@@ -1333,6 +1334,11 @@ void conf_load(ws_conf_t *c) {
             copy_tok(v, sizeof v, p + 12, len - 12);
             if (s_len(v) == 1 && (v[0] == '0' || v[0] == '1'))
                 c->allow_sleep = v[0] - '0';
+        } else if (len > 10 && s_ncmp(p, "autostart=", 10)) {
+            char v[4];
+            copy_tok(v, sizeof v, p + 10, len - 10);
+            if (s_len(v) == 1 && (v[0] == '0' || v[0] == '1'))
+                c->autostart = v[0] - '0';
         }
         p = *e ? e + 1 : e;
     }
@@ -1350,6 +1356,7 @@ int conf_save(const ws_conf_t *c) {
     sb_str(&s, "save_psk="); sb_ch(&s, (char)('0' + (c->save_psk ? 1 : 0))); sb_ch(&s, '\n');
     sb_str(&s, "auto_reconnect="); sb_ch(&s, (char)('0' + (c->auto_reconnect ? 1 : 0))); sb_ch(&s, '\n');
     sb_str(&s, "allow_sleep="); sb_ch(&s, (char)('0' + (c->allow_sleep ? 1 : 0))); sb_ch(&s, '\n');
+    sb_str(&s, "autostart="); sb_ch(&s, (char)('0' + (c->autostart ? 1 : 0))); sb_ch(&s, '\n');
     return write_atomic(WS_CONF, b, s.n, 0644);
 }
 

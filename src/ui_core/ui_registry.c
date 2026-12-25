@@ -47,8 +47,8 @@ static int module_valid(const A7cUiModule *m)
         return 0;
     if (m->kind == (uint32_t)ZVC_UI_KIND_CMD) {
         /* 命令型模块由核心命令页渲染：无 enter/预算下限要求。 */
-        if (m->panel_budget > ZVC_UI_MAX_PANELS ||
-            m->label_budget > ZVC_UI_MAX_LABELS)
+        if (m->panel_budget > ZVC_UI_MOD_PANELS_MAX ||
+            m->label_budget > ZVC_UI_MOD_LABELS_MAX)
             return 0;
         return 1;
     }
@@ -59,8 +59,8 @@ static int module_valid(const A7cUiModule *m)
         return 0;
     if (m->panel_budget == 0u || m->label_budget == 0u)
         return 0;
-    if (m->panel_budget > ZVC_UI_MAX_PANELS ||
-        m->label_budget > ZVC_UI_MAX_LABELS)
+    if (m->panel_budget > ZVC_UI_MOD_PANELS_MAX ||
+        m->label_budget > ZVC_UI_MOD_LABELS_MAX)
         return 0;
     return 1;
 }
@@ -105,8 +105,8 @@ void a7c_ui_registry_init(void)
             g_reg.skipped++;
             continue;
         }
-        if (g_reg.panels + (uint32_t)m->panel_budget > ZVC_UI_MAX_PANELS ||
-            g_reg.labels + (uint32_t)m->label_budget > ZVC_UI_MAX_LABELS) {
+        if (g_reg.panels + (uint32_t)m->panel_budget > ZVC_UI_MOD_PANELS_MAX ||
+            g_reg.labels + (uint32_t)m->label_budget > ZVC_UI_MOD_LABELS_MAX) {
             g_reg.skipped++;
             continue;
         }
@@ -126,8 +126,8 @@ int32_t zvc_ui_registry_add(const A7cUiModule *m)
         return (int32_t)A7C_MOD_FAIL_NOMEM;
     if (reg_dup(m))
         return (int32_t)A7C_MOD_FAIL_DUP;
-    if (g_reg.panels + (uint32_t)m->panel_budget > ZVC_UI_MAX_PANELS ||
-        g_reg.labels + (uint32_t)m->label_budget > ZVC_UI_MAX_LABELS)
+    if (g_reg.panels + (uint32_t)m->panel_budget > ZVC_UI_MOD_PANELS_MAX ||
+        g_reg.labels + (uint32_t)m->label_budget > ZVC_UI_MOD_LABELS_MAX)
         return (int32_t)A7C_MOD_FAIL_NOMEM;
     g_reg.panels += (uint32_t)m->panel_budget;
     g_reg.labels += (uint32_t)m->label_budget;

@@ -136,28 +136,37 @@ static int32_t nh_resolve_base(uint32_t base_kind, uint32_t *out)
     return A7C_NHOOK_OK;
 }
 
-static int32_t nh_protect(uint32_t va, uint32_t len, uint32_t prot)
+/* 查询不可用时的目标页恢复权限回退：REPLACE 为代码页 R-X，WORD_PATCH 为数据页 RW。 */
+static uint32_t nh_fallback_prot(uint32_t mode)
 {
-    if (!g_nh.ops || !g_nh.ops->mem_protect)
-        return -1;
-    uint32_t page = va & ~0xFFFu;
-    uint32_t end = (va + len + 0xFFFu) & ~0xFFFu;
-    if (end <= page)
-        return -1;
-    return g_nh.ops->mem_protect(g_nh.ops->ctx, page, end - page, prot) == 0
-               ? 0
-               : -1;
+    return mode == A7C_NHOOK_MODE_WORD_PATCH ? 3u : 5u;
 }
 
-/* 逆序 16 位写 + 刷缓存 + 读回复核；失败自动尝试恢复调用方传入? 不，
- * 由上层统一回滚。 */
-static int32_t nh_write_bytes(uint32_t va, const uint8_t *buf, uint32_t len)
+/* 逆序 16 位写 + 刷缓存 + 读回复核；失败不回滚，由上层统一处理。
+ * 写前查询目标页原保护位，写后按原权限恢复（查询不可用时按 fallback_prot：
+ * REPLACE=代码 R-X(5)、WORD_PATCH=数据 RW(3)），避免把可写数据页误改为只读。 */
+static int32_t nh_write_bytes(uint32_t va, const uint8_t *buf, uint32_t len,
+                              uint32_t fallback_prot)
 {
-    if (!g_nh.ops || !g_nh.ops->mem_write16 || !g_nh.ops->mem_read)
+    if (!g_nh.ops || !g_nh.ops->mem_write16 || !g_nh.ops->mem_read ||
+        !g_nh.ops->mem_protect)
         return A7C_NHOOK_ERR_ARG;
     if (!len || (len & 1u) || len > 16u)
         return A7C_NHOOK_ERR_ARG;
-    if (nh_protect(va, len, 7u) != 0)
+    uint32_t page = va & ~0xFFFu;
+    uint32_t end = (va + len + 0xFFFu) & ~0xFFFu;
+    if (end <= page || end - page > 0x2000u)
+        return A7C_NHOOK_ERR_RANGE;
+    uint32_t prot[2] = { fallback_prot, fallback_prot };
+    uint32_t pages = (end - page) >> 12;
+    for (uint32_t i = 0; i < pages && i < 2u; i++) {
+        uint32_t p = 0u;
+        if (g_nh.ops->mem_prot_query &&
+            g_nh.ops->mem_prot_query(g_nh.ops->ctx, page + i * 0x1000u, &p) == 0 &&
+            p != 0u)
+            prot[i] = p;
+    }
+    if (g_nh.ops->mem_protect(g_nh.ops->ctx, page, end - page, 7u) != 0)
         return A7C_NHOOK_ERR_PROTECT;
     uint32_t off = len;
     int32_t rc = A7C_NHOOK_OK;
@@ -174,7 +183,11 @@ static int32_t nh_write_bytes(uint32_t va, const uint8_t *buf, uint32_t len)
         if (g_nh.ops->cacheflush)
             g_nh.ops->cacheflush(g_nh.ops->ctx, va, va + len);
     }
-    (void)nh_protect(va, len, 5u);
+    for (uint32_t i = 0; i < pages && i < 2u; i++) {
+        if (g_nh.ops->mem_protect(g_nh.ops->ctx, page + i * 0x1000u, 0x1000u,
+                                  prot[i]) != 0 && rc == A7C_NHOOK_OK)
+            rc = A7C_NHOOK_ERR_PROTECT;
+    }
     if (rc != A7C_NHOOK_OK)
         return rc;
     uint8_t chk[16];
@@ -472,12 +485,14 @@ int32_t a7c_native_hooks_install(const A7cUiModule *owner,
     /* 顺序写入补丁；任一条失败则逆序还原已写入的条目。 */
     for (uint32_t i = 0; i < tmp_n; i++) {
         int32_t rc = nh_write_bytes(tmp[i].target, tmp[i].patched,
-                                    tmp[i].patched_len);
+                                    tmp[i].patched_len,
+                                    nh_fallback_prot(tmp[i].mode));
         if (rc != A7C_NHOOK_OK) {
             /* 回滚已写入条目及当前可能已部分写入的条目（逆序还原）。 */
             for (uint32_t j = i + 1u; j > 0u; j--) {
                 NhEntry *p = &tmp[j - 1u];
-                (void)nh_write_bytes(p->target, p->orig, p->patched_len);
+                (void)nh_write_bytes(p->target, p->orig, p->patched_len,
+                                     nh_fallback_prot(p->mode));
             }
             for (uint32_t j = 0; j < tmp_n; j++)
                 if (tmp[j].has_stub)
@@ -518,7 +533,8 @@ void a7c_native_hooks_uninstall(const A7cUiModule *owner)
                 same = 1;
             if (same) {
                 int32_t rc = nh_write_bytes(e->target, e->orig,
-                                            e->patched_len);
+                                            e->patched_len,
+                                            nh_fallback_prot(e->mode));
                 if (rc != A7C_NHOOK_OK) {
                     g_nh.diag.rejects++;
                     g_nh.diag.last_error = rc;
@@ -582,7 +598,8 @@ int32_t a7c_ui_hook_svc_enable(uint32_t index, uint32_t on)
         if (nh_read_bytes(e->target, cur, e->orig_len) != A7C_NHOOK_OK ||
             !nh_bytes_eq(cur, e->orig, e->orig_len))
             return A7C_NHOOK_ERR_ORIG;
-        int32_t rc = nh_write_bytes(e->target, e->patched, e->patched_len);
+        int32_t rc = nh_write_bytes(e->target, e->patched, e->patched_len,
+                                    nh_fallback_prot(e->mode));
         if (rc != A7C_NHOOK_OK)
             return rc;
         e->enabled = 1u;
@@ -595,7 +612,8 @@ int32_t a7c_ui_hook_svc_enable(uint32_t index, uint32_t on)
     if (nh_read_bytes(e->target, cur, e->patched_len) != A7C_NHOOK_OK ||
         !nh_bytes_eq(cur, e->patched, e->patched_len))
         return A7C_NHOOK_ERR_STATE;
-    int32_t rc = nh_write_bytes(e->target, e->orig, e->patched_len);
+    int32_t rc = nh_write_bytes(e->target, e->orig, e->patched_len,
+                                nh_fallback_prot(e->mode));
     if (rc != A7C_NHOOK_OK)
         return rc;
     e->enabled = 0u;

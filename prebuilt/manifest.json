@@ -5,16 +5,16 @@
       "sha256": "d10e5bbfe0ef00f36fb4d959d7224bba56edaa73e309206167a324184c29d58b"
     },
     "lut_view.bin": {
-      "bytes": 1900,
-      "sha256": "209ed804f24a4a35a5c8a6e2a704750b8e4ffa5b27b709052a92478245873f0b"
+      "bytes": 1912,
+      "sha256": "0879aa0e7424bdf5bc1463f4eca348746e1722fdf2a7f30f2f18cb97bcd7e53e"
     },
     "zvc_boot.elf": {
-      "bytes": 18132,
-      "sha256": "f666bf6a898f90e4436f7755142aa7e06a3b1d9e8d0812add56c048ded32319f"
+      "bytes": 18128,
+      "sha256": "2b1f93416db7732c91624dcdd7db0434d0a438113818349d89a8ed84056f1fef"
     },
     "libzvc_preload.so": {
-      "bytes": 78512,
-      "sha256": "0317d63c275ff7fb2fe2126fc2089b928db45697bdfde9576532ece2ec490669"
+      "bytes": 56012,
+      "sha256": "119f88e177d87b6ed0e06c2bcc7cfe88696b3ee317224a979f85480c3e4e0046"
     }
   },
   "sd_files": {
@@ -27,24 +27,24 @@
       "sha256": "7de3d7178869ec89e069208d78916e5cae4a24ffe5a5b2418db7f9e8df5c478a"
     },
     "sd/7CM/MODS/LUTSEL.7CM": {
-      "bytes": 32424,
-      "sha256": "b29d6d07bf2151d4246bd0fdb30d947ea54476cde2328aa617c041441c5bc246"
+      "bytes": 32608,
+      "sha256": "df314a50250ea0a5127a428e276a38c260fc2e22b81ddd04fd222376f710961a"
     },
     "sd/7CM/MODS/LUTMGR.7CM": {
       "bytes": 60920,
-      "sha256": "23e0565a449710bb80cf16fddb8dad732f29dbae9e0ed990c9e0653e8c5173f4"
+      "sha256": "3919ebbd2b3aaac02a9ca7891636f7e05b7e7a2d567eb1f2707b51e49f67179c"
     },
     "sd/7CM/MODS/LCDCAL.7CM": {
       "bytes": 23120,
-      "sha256": "4d964ee5ce6bf70bd55205040a52c15e6b8c596eec047d378bbc2bace714942b"
+      "sha256": "dd3b8d92daf3da2d5c93eafc90347b27919fbb8b7eae2abb7c9d89ccf9498b18"
     },
     "sd/7CM/MODS/WIFI.7CM": {
-      "bytes": 91776,
-      "sha256": "35402e5bf5c4c72c214270fd89fa059878e4a890f95a64686cd424e128d8c862"
+      "bytes": 94744,
+      "sha256": "0c70041aac13a8747c80bc2f2650dbbae7934678182e488cff2473806b302df5"
     },
     "sd/7CM/MODS/DLNARAW.7CM": {
-      "bytes": 9160,
-      "sha256": "1f971bb1f9a48a5f2069fbb239109affa638386c87180a0dd9eae425c3a0cb83"
+      "bytes": 10940,
+      "sha256": "0fdfc73ddf855a90b9c142588589689ab2c19ff33fea629bb10d21f3fe00bf44"
     },
     "sd/7CM/WEB/INDEX.HTM": {
       "bytes": 2340,

@@ -17,8 +17,8 @@
 
 | 产物 | 大小 | MD5 | 说明 |
 |---|---:|---|---|
-| `build/libzvc_preload.so` | 58560 B | `520a5f3913c9fb64152287e3bd3c217c` | 预加载基座（通用服务 + VIEW 转发 + 36 B 路由状态） |
-| `build/zvc_boot.elf` | 18128 B | `4fd959270843c5867c1f14f991651734` | 注入主体，`ZVC_HAVE_INJECT=1` |
+| `build/libzvc_preload.so` | 55240 B | `aedd9be3419ff2c1771f0e9a5d1ccdd4` | 预加载基座（通用服务 + VIEW 转发 + 36 B 路由状态；预算 81920 B，余量 26680 B；`--strip-all` 交付，符号版仅供 verify） |
+| `build/zvc_boot.elf` | 18128 B | `9dc06f2ad5cbb179b9fbb5c1fb308457` | 注入主体，`ZVC_HAVE_INJECT=1` |
 | `build/boot_manifest.json` | — | — | 门址、payload 大小/CRC 与校验结果 |
 
 安装目录固定为 `/setting/zvc/`，四个持久化载荷（`libzvc_preload.so` / `zvc_boot.elf` /
@@ -74,7 +74,7 @@ LUT 包解析、catalog/名字喂入、`MASK` 色度开关与 `install_module` �
   按 `ra→rb→rc→rbig→rd` 写分片，再把 `g_cfg` 的运行期字段（`fn_open_view`、通用路由状态、`armed_off`、
   `fn_page7_entries`）填进 `rd`；再装通用 VIEW 转发壳与 setText / row_draw / CautionConfig / enter 桩，
   set_root 在最后写入，用于激活载荷。boot 不写 LUT 面板状态初值。
-- 面板 cave：`0x9E40A8`，配额 8632 B（当前通用 `lut_view_v2` 壳 1684 B）；`rbig` 分片洞紧随其后
+- 面板 cave：`0x9E40A8`，配额 8632 B（当前通用 `lut_view_v2` 壳 1908 B）；`rbig` 分片洞紧随其后
   `0x9E6260` 起 3368 B，两者共占 12000 B 零区。
 - 第 7 页签分片：`ra` 395/1331、`rb` 698/1314、`rc` 834/1314、`rbig` 2032/3368、`rd` 899/1298（写入/洞长），
   合计 4858 B；`rd` 是唯一 rw 页，boot 注入前不需要额外 mprotect。
@@ -95,7 +95,7 @@ LUT 包解析、catalog/名字喂入、`MASK` 色度开关与 `install_module` �
 | guard | 28 B，magic/version/pending/last_stage/CRC32 | `src/zvc_boot/zvc_guard.h` |
 | 失败阈值 | `pending_cnt >= 2` 置停产 | 同上 |
 | 截停方式 | `SIGSTOP` + `State:T` 轮询 | `docs/30-.../03` |
-| payload 尺寸/CRC | P7 4858/`0x46545241`，VIEW 1684/`0xc8b327fc`，PRELOAD 58560/`0xbad3a1a5` | `src/zvc_boot/build/boot_cfg.h` |
+| payload 尺寸/CRC | P7 4858/`0x46545241`，VIEW 1908/`0x546e44d2`，PRELOAD 55240/`0x4f432d47` | `src/zvc_boot/build/boot_cfg.h` |
 
 所有窗口和尺寸都由构建脚本从 manifest 重新推导并再次核对，不允许手工抄地址：
 `build_boot.py` 生成 `boot_cfg.h`/`ui_plan.h` 时会断言 gate 数量、cave 零值、reloc 落在 blob 内。

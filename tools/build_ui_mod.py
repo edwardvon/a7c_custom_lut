@@ -346,6 +346,14 @@ def verify_payload(payload: bytes) -> dict:
         max_end = max(max_end, vaddr + memsz)
     if not segs or max_end == 0:
         raise BuildError("no PT_LOAD segments")
+    for i in range(len(segs)):
+        a0 = segs[i]["vaddr"]
+        a1 = a0 + segs[i]["memsz"]
+        for j in range(i + 1, len(segs)):
+            b0 = segs[j]["vaddr"]
+            b1 = b0 + segs[j]["memsz"]
+            if a0 < b1 and b0 < a1:
+                raise BuildError("PT_LOAD segments overlap")
     span = (max_end + 0xFFF) & ~0xFFF
     if span > MAX_SPAN:
         raise BuildError(f"image span {span} exceeds {MAX_SPAN}")

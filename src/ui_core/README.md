@@ -14,7 +14,7 @@
 
 - **菜单总管**：决定当前显示哪个页面、按键/点击后去哪里、退出时如何统一回到第 7 页签，以及超过 3 个入口时如何用「更多功能」hub 兜底。
 - **模块宿主**：从 SD 卡按需加载 `B:/7CM/MODS/*.7CM`，为每个模块分配标题、入口顺序、内存与控件预算；插入或删除模块后重开菜单即可生效。
-- **安全闸门**：替模块统一做固件原字节校验、原生钩子安装与失败回滚、控件/内存限额、三语文案和触摸分发，避免各模块各自乱改原厂内存。
+- **安全闸门**：替模块统一做固件原字节校验、原生钩子安装与失败回滚、控件/内存限额、简中文案和触摸分发，避免各模块各自乱改原厂内存。
 
 ### 主要好处
 
@@ -22,7 +22,7 @@
 - **能力复用，风格统一**：控件、列表、滚动、触摸、路由、通用命令页、原生钩子等公共能力由核心实现一次，所有模块共用，交互和视觉效果保持一致。
 - **更安全可控**：模块不能直接写 `libObj` 地址或私自打补丁，所有原生改动都要经核心校验与回滚；控件、Label、内存有硬上限，异常模块会被拒绝加载而不是拖垮整个菜单。
 - **不破坏原厂体验**：原厂六页签、取景与回放触摸保持原样；只有注册了触摸交互的页面才会读取触摸，没有任何模块时第 7 页签也只显示一行提示。
-- **兼容与加载成本低**：Host ABI v7 保持稳定，新增能力走通用服务，旧 `.7CM` 可零重编运行；模块在首次打开菜单时才按需加载，冷开机不进菜单不会带来额外负担。
+- **兼容与加载成本低**：Host ABI v7 保持稳定，新增能力走通用服务，旧 `.7CM` 可零重编运行；boot 模块在开机首个 UI 帧加载，on_demand 模块在首次打开第 7 页签时统一加载，冷开机不进菜单仍会加载 boot 模块。
 - **便于开发和验证**：模块可按 boot / on_demand 两种策略加载，支持热插拔；核心与模块都能在电脑上跑离线单测，减少每次上机验证的成本。
 
 ## 分层位置
@@ -43,7 +43,7 @@ SD `.7CM` 模块（LUTSEL / LUTMGR / LCDCAL / WIFI ...，经 A7cUiHost v7 访问
 
 | 头文件 | 内容 |
 |---|---|
-| `zvc_ui.h` | 模块可见核心接口：`ZvcUiKey`、`ZvcUiKind`（`PAGE=1` / `HUD=2` / `CMD=3`）、`ZvcUiLeave`、44 B `A7cUiModule` 描述符、全局预算上限（48 Panel / 96 Label、最多 16 模块）、链接段自注册 `A7C_UI_MODULE_REGISTER`、`zvc_ui_on_*` 五站点入口 |
+| `zvc_ui.h` | 模块可见核心接口：`ZvcUiKey`、`ZvcUiKind`（`PAGE=1` / `HUD=2` / `CMD=3`）、`ZvcUiLeave`（`CLOSE_TO_HUB=3` 为遗留值，等价 `CLOSE_TO_TAB7`）、44 B `A7cUiModule` 描述符、预算上限（模块合计 48 Panel / 96 Label，核心命令页另预留 5 Panel / 14 Label，合计硬上限 53 / 110、最多 16 模块）、链接段自注册 `A7C_UI_MODULE_REGISTER`、`zvc_ui_on_*` 五站点入口 |
 | `zvc_ui_widget.h` / `zvc_ui_theme.h` | 控件原语（Panel/Label/列表/文本，含几何热更新 `zvc_ui_label_rect_i`）与 libObj 地址、图层、控件池、颜色 token 的唯一出处；模块不得直接写 `LIBOBJ + 0x...` |
 | `a7c_ui_mod.h` | 动态模块 ABI：Host ABI v7（188 B = v1-v4 184 B + `service_get`；保留 v5=184 B / v6=200 B 只读兼容视图）、服务 ID 宏与 `A7cUiHost` 函数表、`A7C_UI_MOD_POLICY`（boot/on_demand）、`A7C_UI_MOD_SERVICES` 服务依赖声明、`a7c_mod_page7`（68 B，最多 4 入口）、`title_register`、`a7c_ui_hook_add/del`、内存配额接口；以及可选的声明式原生钩子（`a7c_mod_hooks`，332 B，最多 8 条）与命令型模块（`a7c_mod_cmds`，260 B，最多 8 项）契约 |
 | `zvc_ui_route.h` | 基座通用路由状态 `ZvcUiRouteState`（36 B：`armed` 在偏移 0 + `diag[8]`）；只承载通用路由/直达回页签标记，不含 LUT 业务状态 |
@@ -63,7 +63,7 @@ SD `.7CM` 模块（LUTSEL / LUTMGR / LCDCAL / WIFI ...，经 A7cUiHost v7 访问
 | `ui_internal.h` | 核心内部类型、全局状态与函数声明（不向模块暴露） |
 | `ui_registry.c` | 运行时模块注册表：遍历 `a7c_ui_modules` 段、校验/去重、动态模块注册/移除、全局控件预算统计 |
 | `ui_hub.c` | 核心内置 hub（`kind=PAGE`、`route=2`，5 Panel + 9 Label）：入口 >3 条时列出有 PAGE 入口的模块；VIEW-only 入口不显示；支持触屏点击进入与上下滑动切换 |
-| `a7c_ui_services.c` | 设备侧 Host 函数表接线、兼容视图、动态标题表（`A7C_TITLE_MAX=48`）、按 owner 分槽的 UI 控件池、钩子节点表（含 `A7C_HOOK_TOUCH`）与统一分发、设备版装载器/配额内存 ops |
+| `a7c_ui_services.c` | 设备侧 Host 函数表接线、兼容视图、动态标题表（`A7C_TITLE_MAX=48`）、按 owner 分槽的 UI 控件池（含核心命令页伪 owner）、钩子节点表（`A7C_HOOK_MAX=16`，含 `A7C_HOOK_TOUCH`）与加锁快照分发、设备版装载器/配额内存/镜像页权限 ops |
 | `a7c_mod_loader.c/.h` | SD `B:/7CM/MODS/*.7CM` 扫描与目录指纹热插拔、`boot`/`on_demand` 两阶段装载、校验/映射/重定位/注册/`a7c_mod_init` 调用/卸载回收 |
 | `a7c_mod_parse.c/.h` | `.7CM` 容器解析（48 B 头、ABI 版本/策略 flags/服务依赖、段与重定位校验） |
 | `a7c_ui_arena.c/.h` | 模块工作区/控件池配额内存分配与 Arena 管理 |
@@ -90,9 +90,9 @@ SD `.7CM` 模块（LUTSEL / LUTMGR / LCDCAL / WIFI ...，经 A7cUiHost v7 访问
 ## 模块开发红线
 
 1. 模块只 include `zvc_ui.h`、`zvc_ui_widget.h`、`zvc_ui_theme.h`、`a7c_ui_mod.h`、`check_ui_modules.py` 白名单共享头（`zvc_lang.h`/`zvc_look_adjust.h`/`zvc_cfg.h`；LUT/FL4 模块按需 `fl4_kmod/dyn_look.h`）与本模块头文件，不互相调用/共享内部状态；跨模块只经通用服务或磁盘契约（如 `/setting/a7c/look.conf`）。
-2. 模块不出现 `LIBOBJ + 0x...` UI 地址、原生 view action 号或直接写原生内存；需要改原生代码时导出 `a7c_mod_hooks`，由核心统一门禁、安装与回滚；命令型界面导出 `a7c_mod_cmds`，由核心通用命令页渲染。
+2. 模块不出现 `LIBOBJ + 0x...` UI 地址、原生 view action 号或直接写原生内存；需要改原生代码时优先导出 `a7c_mod_hooks`，由核心统一门禁、安装与回滚；命令型界面导出 `a7c_mod_cmds`，由核心通用命令页渲染。**例外（受信任逃生口，2026-12-25 决策）**：`MEM` 服务的 `write` 仍允许既有受审模块做运行时补丁（当前仅 `LUTSEL` 的原生面板注入与 `DLNA_RAW` 的 libInfraDlnaControl 补丁，后者带原字节门禁、状态回读与失败回滚）；新模块不得自行用 MEM 改原生代码，确需补丁须走 `a7c_mod_hooks` 或单独评审。
 3. 不使用 libc/浮点/`__aeabi_*`/线程/阻塞 I/O/VLA/大静态数组；动态内存仅在 `enter` 作用域通过 `a7c_ui_mem_alloc` 申请且不超过 `ram_budget`；控件数不超过描述符预算。
-4. 文案必须三语（静态 `ZVC_TXT_*` 或 `title_register`）；不要在 `/tmp` 热路径写同步日志。
+4. 文案为简中单语：核心通用文案用静态 `ZVC_TXT_*`，模块私有文案可直接引用模块 `.rodata` 简中常量（不必调用 `title_register`，避免占用全局 48 槽共享动态标题池）；仅需把模块私有文案作为 `a7c_ui_text(id)`/入口标题 ID 时才用 `title_register(txt)`。不要在 `/tmp` 热路径写同步日志。
 5. 只允许 `R_ARM_RELATIVE` 重定位、ET_REL/EM_ARM/EABI5；`draw` 仅在 `enter`/`action` 上下文调用。
 6. 触摸交互经 `a7c_ui_hook_add(A7C_HOOK_TOUCH, fn, arg)` 注册（回调运行于 UI 线程，可重绘）；禁止模块直连 libObj 触摸偏移或在未做区域仲裁的 HUD/VIEW 中抢占原厂触摸（docs/40-UI与菜单/51）。
 

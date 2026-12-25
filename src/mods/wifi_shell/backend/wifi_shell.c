@@ -402,6 +402,7 @@ static u32 next_seq_locked(void) {
 static u32 snap_write_status_locked(const wifi_status_t *st) {
     u32 seq = next_seq_locked();
     char jname[24], jstate[16], jerr[40];
+    u32 jseq = 0u;
     int pid = daemon_pid();
     int port = daemon_port();
     jb_t j;
@@ -409,6 +410,7 @@ static u32 snap_write_status_locked(const wifi_status_t *st) {
     copy_str(jstate, sizeof jstate, "idle");
     jerr[0] = 0;
     if (read_file(WS_ST_JOB, g_snap_rd, sizeof g_snap_rd) > 0) {
+        jseq = json_find_seq(g_snap_rd);
         json_get_str(g_snap_rd, "name", jname, sizeof jname);
         if (!json_get_str(g_snap_rd, "state", jstate, sizeof jstate) || !jstate[0]) {
             copy_str(jstate, sizeof jstate, "idle");
@@ -426,6 +428,7 @@ static u32 snap_write_status_locked(const wifi_status_t *st) {
     jb_raw(&j, ",\"job\":{\"name\":"); jb_str(&j, jname);
     jb_raw(&j, ",\"state\":"); jb_str(&j, jstate);
     jb_raw(&j, ",\"error\":"); jb_str(&j, jerr);
+    jb_raw(&j, ",\"jseq\":"); jb_int(&j, (s32)jseq);
     jb_raw(&j, ",\"seq\":"); jb_int(&j, (s32)seq);
     jb_raw(&j, "}}");
     write_atomic(WS_ST_STATUS, g_snap_build, j.n, 0644);
@@ -778,7 +781,8 @@ static void active_values(const ws_conf_t *c, char *aport, int pcap, char *abind
 static int conf_key_valid(const char *k) {
     return s_eq(k, "port") || s_eq(k, "bind") || s_eq(k, "wifi_mgmt") ||
            s_eq(k, "shell") || s_eq(k, "save_psk") ||
-           s_eq(k, "auto_reconnect") || s_eq(k, "allow_sleep");
+           s_eq(k, "auto_reconnect") || s_eq(k, "allow_sleep") ||
+           s_eq(k, "autostart");
 }
 static const char *conf_key_value(const ws_conf_t *c, const char *key) {
     if (s_eq(key, "port")) return c->port;
@@ -788,6 +792,7 @@ static const char *conf_key_value(const ws_conf_t *c, const char *key) {
     if (s_eq(key, "save_psk")) return c->save_psk ? "1" : "0";
     if (s_eq(key, "auto_reconnect")) return c->auto_reconnect ? "1" : "0";
     if (s_eq(key, "allow_sleep")) return c->allow_sleep ? "1" : "0";
+    if (s_eq(key, "autostart")) return c->autostart ? "1" : "0";
     return "";
 }
 static void exec_config(int argc, char **argv, jb_t *j, int *ec) {
@@ -805,6 +810,7 @@ static void exec_config(int argc, char **argv, jb_t *j, int *ec) {
         jb_raw(j, ",\"save_psk\":"); jb_str(j, c.save_psk ? "1" : "0");
         jb_raw(j, ",\"auto_reconnect\":"); jb_str(j, c.auto_reconnect ? "1" : "0");
         jb_raw(j, ",\"allow_sleep\":"); jb_str(j, c.allow_sleep ? "1" : "0");
+        jb_raw(j, ",\"autostart\":"); jb_str(j, c.autostart ? "1" : "0");
         jb_raw(j, "},\"active\":{\"port\":"); jb_str(j, aport);
         jb_raw(j, ",\"bind\":"); jb_str(j, abind);
         jb_raw(j, "},\"restart_required\":"); jb_bool(j, rr);
@@ -888,6 +894,7 @@ static void exec_config(int argc, char **argv, jb_t *j, int *ec) {
         else if (s_eq(key, "save_psk")) c.save_psk = val[0] - '0';
         else if (s_eq(key, "auto_reconnect")) c.auto_reconnect = val[0] - '0';
         else if (s_eq(key, "allow_sleep")) c.allow_sleep = val[0] - '0';
+        else if (s_eq(key, "autostart")) c.autostart = val[0] - '0';
         rr = conf_save(&c);
         if (rr == 0 && s_eq(key, "wifi_mgmt") && !c.wifi_mgmt) {
             char derr[48];
@@ -1488,24 +1495,26 @@ static void daemon_auto_shutdown(void) {
     sc1(NR_exit, 0);
 }
 
-/* 5s tick 调用：持续未连接满 60s 返回 1；任务尚未收尾时先不打断（成功连接会清计时）。 */
-static int daemon_auto_off_due(u32 *since, int pm_active) {
+/* 5s tick 调用：按 tick 计数（不依赖 wall clock，避免相机校时/对时跳变导致误关）。
+ * 持续未连接满 12 tick（60s）返回 1；任务尚未收尾时先不打断（成功连接会清计数）。
+ * autostart=1（开机自启/期望常驻后台）时豁免自动关闭，避免开机自启 60s 后失效。 */
+static int daemon_auto_off_due(u32 *off_ticks, int pm_active, int autostart) {
     wifi_status_t st;
-    u32 now = now_ms();
+    if (autostart) {
+        *off_ticks = 0u;
+        return 0;
+    }
     if (pm_active) {
-        *since = 0u;
+        *off_ticks = 0u;
         return 0;
     }
     wifi_collect_status(&st);
     if (st.connected) {
-        *since = 0u;
+        *off_ticks = 0u;
         return 0;
     }
-    if (*since == 0u) {
-        *since = now ? now : 1u;
-        return 0;
-    }
-    if ((u32)(now - *since) < WS_AUTO_OFF_MS) return 0;
+    if (*off_ticks < 0xFFFFFFFFu) (*off_ticks)++;
+    if (*off_ticks < (WS_AUTO_OFF_MS / 5000u)) return 0;
     if (daemon_job_busy()) return 0;
     return 1;
 }
@@ -1573,7 +1582,7 @@ static void daemon_run(int port_override, int ready_fd) {
     ws_conf_t c;
     int port;
     u32 bindaddr = 0;
-    u32 off_since = 0u;
+    u32 off_ticks = 0u;
     s32 l;
     int wsv[2];
 
@@ -1649,8 +1658,6 @@ static void daemon_run(int port_override, int ready_fd) {
         wifi_status_t st;
         wifi_collect_status(&st);
         snap_update_status(&st);
-        if (!st.connected)
-            off_since = now_ms() ? now_ms() : 1u;
     }
     if (ready_fd >= 0) {
         char ok = '1';
@@ -1698,10 +1705,12 @@ static void daemon_run(int port_override, int ready_fd) {
                 u32 now = now_ms();
                 if ((u32)(now - last_cfg_ms) >= 5000u) {
                     last_cfg_ms = now;
+                    conf_load(&c); /* autostart 等配置可经 IPC 热改，无需重启 daemon */
                     if (!pm_susp && !pm_ssid[0])
                         daemon_autoreconnect(&ar_last_try);
-                    if (daemon_auto_off_due(&off_since,
-                                            pm_susp || pm_ssid[0] != 0))
+                    if (daemon_auto_off_due(&off_ticks,
+                                            pm_susp || pm_ssid[0] != 0,
+                                            c.autostart))
                         daemon_auto_shutdown();
                 }
             }

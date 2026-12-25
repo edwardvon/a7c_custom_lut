@@ -82,6 +82,15 @@ class WifiUiHostTest(unittest.TestCase):
     def test_embed(self):
         self.run_case("embed")
 
+    def test_autostart(self):
+        self.run_case("autostart")
+
+    def test_boot(self):
+        self.run_case("boot")
+
+    def test_restart_offline(self):
+        self.run_case("restart_offline")
+
     def test_fail_pool(self):
         self.run_case("fail_pool")
 
@@ -120,6 +129,26 @@ class WifiUiHostTest(unittest.TestCase):
 
     def test_actions_sw(self):
         self.run_case("actions_sw")
+
+    def test_sync(self):
+        self.run_case("sync")
+
+    def test_pump(self):
+        self.run_case("pump")
+
+    def test_backend_policy_contract(self):
+        """后端源码契约：status 附带 job jseq；autostart=1 豁免 60s 自动关闭。"""
+        backend = (SRC / "mods" / "wifi_shell" / "backend" / "wifi_shell.c").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("daemon_auto_off_due(u32 *off_ticks, int pm_active, int autostart)", backend)
+        self.assertIn("if (autostart) {", backend)
+        self.assertIn("c.autostart", backend)
+        self.assertIn('\\"jseq\\":', backend)
+        header = (SRC / "mods" / "wifi_shell" / "backend" / "wifi_shell.h").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("首次进入菜单", header)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 # host_svc 模块文档（通用 Host 服务）
 
-> 状态：2026-12-19（Host ABI v7，分支 `port-upstream-v0.4.1`；已注册 PROC/TOUCH/WIDGET/NET/PM v1）。本目录实现基座向 SD `.7CM`
+> 状态：2026-12-25（Host ABI v7，分支 `port-upstream-v0.4.1`；已注册 PROC/TOUCH/WIDGET/NET/PM v1）。本目录实现基座向 SD `.7CM`
 > 动态模块提供的**通用服务注册表**：服务按数字 ID/版本注册，新增服务或升版本不修改 `A7cUiHost`
 > 结构、不提升 ABI，也不要求已有模块重编。
 >
@@ -27,10 +27,10 @@
 | `0x0003` | `A7C_UI_SVC_IPC` | v1 | 非阻塞外部 daemon 通道（`send/poll/status`；如 Wi-Fi 管理 `WIFI` 通道）；设备侧首次发送前用 `SIOCSIFFLAGS` 自动拉起 `lo`（A7C 开机 `lo` 默认 down，否则连 127.0.0.1 报 `ENETUNREACH`） |
 | `0x0004` | `A7C_UI_SVC_LOG` | v1 | 诊断日志输出（不阻塞、不睡眠、不起线程） |
 | `0x0005` | `A7C_UI_SVC_SD` | v1 | SD 卡 `B:` 盘 Fsys 原语：`mounted/list/stat/read/write/remove`（不依赖 Linux 挂载） |
-| `0x0006` | `A7C_UI_SVC_KMOD` | v1 | 内核模块 `load_file`（VFS 或 `B:/`）、`loaded`、`ctrl(fd,a,b)` 通用控制通道（LUTSEL 用它加载/控制 `zvc_fl4.ko`） |
-| `0x0007` | `A7C_UI_SVC_MEM` | v1 | 匿名工作区分配/释放、进程内存读写（含 mprotect/cacheflush 与回读校验）、`protect`（LUTSEL 面板五站点注入与回滚） |
+| `0x0006` | `A7C_UI_SVC_KMOD` | v1 | 内核模块 `load_file`（`B:/`，或 `/tmp/wifi_shell`、`/setting/a7c`、`/setting/zvc` 绝对路径）、`loaded`、`ctrl(fd,a,b)` 通用控制通道（LUTSEL 用它加载/控制 `zvc_fl4.ko`） |
+| `0x0007` | `A7C_UI_SVC_MEM` | v2（兼容 v1） | 匿名工作区分配/释放、进程内存读写（`read` 先查 `/proc/self/maps` 可读区间，未映射返回错误不崩进程；`write` 含 mprotect/cacheflush 与回读校验）、`protect`（LUTSEL 面板五站点注入与回滚）；v2 追加 `module_base(name,base)` 按 soname 解析运行期基址（r-xp、文件偏移 0） |
 | `0x0008` | `A7C_UI_SVC_HOOK` | v1 | 声明式原生钩子的运行期控制：按 index 取回放桩、启用/停用与状态查询（配合 `a7c_mod_hooks`） |
-| `0x0009` | `A7C_UI_SVC_PROC` | v1 | 通用进程原语：`spawn(path,argv,envp,&pid)`（宿主 raw syscall 实现 double-fork + setsid + 关继承 fd + stdio→/dev/null 的常驻子进程）、`alive(pid)`、`kill(pid,sig)`、`chmod(path,mode)`（vfat/posix_attr 落盘文件补可执行位）；模块不得阻塞等待 |
+| `0x0009` | `A7C_UI_SVC_PROC` | v1 | 通用进程原语：`spawn(path,argv,envp,&pid)`（限绝对路径 `/tmp/wifi_shell`、`/setting/a7c`；raw syscall 双 `AF_UNIX SOCK_STREAM` socketpair：pid 通道 + exec 状态通道，父进程读到流式 EOF 才确认 `execve` 成功；不能用 `SOCK_DGRAM`，其对端关闭会返回 `ECONNRESET`/`POLLERR`）、`alive(pid)`、`kill(pid,sig)`（拒绝 `pid<=1`）、`chmod(path,mode)`（同路径白名单；vfat/posix_attr 落盘文件补可执行位）；模块不得阻塞等待 |
 | `0x000A` | `A7C_UI_SVC_TOUCH` | v1 | 触摸屏原始状态 `poll(A7cUiTouchRaw*)`：640×480 逻辑坐标/接触态（固件 `state==5`）；设备侧经 libObj `getMousePosInFramebuffer/getMouseState` 读取，无阻塞；由核心帧泵归一化后经 `A7C_HOOK_TOUCH` 分发（docs/40-UI与菜单/51） |
 | `0x000B` | `A7C_UI_SVC_WIDGET` | v1 | 控件几何热更新 `label_rect_i(p,x,y,w,h)`：转发 ui_core `zvc_ui_label_rect_i`（与 `panel_rect_i` 对称，改已有 Label 的位置/尺寸，不改对齐/字体/文本）；用于密码键盘按设计图重排输入框/动作键（docs/40-UI与菜单/50 §2.1） |
 | `0x000C` | `A7C_UI_SVC_NET` | v1 | 通用非阻塞 TCP socket 原语 `listen_tcp/accept/recv/send/close_fd/local_ip/status`（裸 syscall：socket/bind/listen/accept/recv MSG_DONTWAIT/send MSG_NOSIGNAL/fcntl O_NONBLOCK/poll/ioctl SIOCGIFADDR；无 HTTP/LUT 语义，无内部线程）；用于 LUTMGR「Wi‑Fi 网页管理」临时 HTTP 服务 |
@@ -50,14 +50,15 @@
    const A7cUiFsVt *fs = (const A7cUiFsVt *)a7c_ui_service_get(A7C_UI_SVC_FS, 2u);
    if (!fs) { /* 降级/置错误状态，不阻塞基座 */ }
    ```
-3. 当前模块依赖关系：`LUTSEL`（FS v2 / SD v1 / KMOD v1 / MEM v1）、`LUTMGR`（FS v2 / SD v1 / MEM v1）、
-   `WIFI`（FS v2 / IPC v1 / MEM v1 / PROC v1 / WIDGET v1，用于内嵌后端解压落盘与拉起 daemon、密码键盘 Label 几何重排）、
-   `LCDCAL`（SD v1，用于 SD `B:/7CM/LCDCAL.CFG` 持久化）。
+3. 当前模块依赖关系（以各模块 `A7C_UI_MOD_SERVICES` 为准）：`LUTSEL`（FS v2 / SD v1 / KMOD v1 / MEM v1）、
+   `LUTMGR`（FS v2 / TIME v1 / SD v1 / MEM v1 / NET v1）、
+   `WIFI`（FS v2 / IPC v1 / MEM v1 / PROC v1 / PM v1 / WIDGET v1，用于内嵌后端解压落盘与拉起 daemon、密码键盘 Label 几何重排）、
+   `LCDCAL`（SD v1，用于 SD `B:/7CM/LCDCAL.CFG` 持久化）、`DLNA_RAW`（MEM v2 + HOOK v1，经 im.elf 模块打开钩子事件动态解析 libInfraDlnaControl 基址并补丁，受信任逃生口）。
 
 ## 设计约束
 
-- 服务表为只读定长 POD + 函数表；所有调用不阻塞、不睡眠、不起线程；设备侧只用 ARM EABI 裸 syscall。
-- 服务只提供通用平台能力（文件/SD/时间/日志/IPC/内存/内核模块/钩子控制/进程拉起），不包含 LUT、包格式、LCD 校准、Wi-Fi 等业务语义。
+- 服务表为只读定长 POD + 函数表；服务侧不起线程；`PROC.spawn` 采用双 `AF_UNIX SOCK_STREAM` 通道 + poll 超时（PID 1s / exec 2s，仅读到流式 EOF 判定 exec 成功），`PM` 挂起前置钩子有界轮询（最多 2.5s，挂起路径例外），其余调用不阻塞、不睡眠；设备侧只用 ARM EABI 裸 syscall。
+- 服务只提供通用平台能力（文件/SD/时间/日志/IPC/内存/内核模块/钩子控制/进程拉起），不包含 LUT、包格式、LCD 校准等业务语义；FS v1 根 `/tmp/wifi_shell`、IPC 通道与 `PM` 的 WLAN 站点属于 Wi-Fi 平台兼容层（M7 待收敛）。SD/KMOD/PROC 服务已加路径白名单：SD 仅 `B:/`，KMOD 限 `B:/` + `/tmp/wifi_shell` + `/setting/a7c` + `/setting/zvc`，PROC 限绝对路径 `/tmp/wifi_shell` + `/setting/a7c` 且禁止操作 PID ≤ 1。
 - 新增服务/升版本：在 `a7c_ui_svc.c` 注册新 ID/版本与 vtable，并在 `a7c_ui_mod.h`/文档 41 §11 补充接口；
   不改 Host 表布局、不升 ABI；缺失或版本不足由模块判空降级。
 - 主机离线单测通过 `a7c_ui_svc_test_*` 注入 FS/SD/KMOD/IPC/MEM/PROC 等 I/O 回调，无需真实设备。

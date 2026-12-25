@@ -10,6 +10,10 @@
 
 const A7cUiService *a7c_ui_service_get(uint32_t id, uint32_t min_version);
 
+/* 查询当前进程 va 所在页的保护位（1=R 2=W 4=X）；设备侧解析 /proc/self/maps，
+ * 失败或非 ARM 返回 -1。供 MEM.write 与声明式原生钩子恢复原页权限复用。 */
+int32_t a7c_ui_os_page_prot(uint32_t va, uint32_t *prot);
+
 #if !defined(__arm__)
 /* 主机单测注入点（非 ARM 构建有效；默认无 I/O/时间/IPC 能力）。 */
 extern int32_t (*a7c_ui_svc_test_fs_stat)(const char *path, A7cUiFsStat *out);
@@ -54,6 +58,7 @@ extern int32_t (*a7c_ui_svc_test_mem_write)(uint32_t va, const void *buf,
                                             uint32_t len);
 extern int32_t (*a7c_ui_svc_test_mem_protect)(uint32_t va, uint32_t len,
                                               uint32_t prot);
+extern int32_t (*a7c_ui_svc_test_mem_base)(const char *name, uint32_t *base);
 extern int32_t (*a7c_ui_svc_test_proc_spawn)(const char *path,
                                              const char *const *argv,
                                              const char *const *envp,

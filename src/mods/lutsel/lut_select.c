@@ -950,18 +950,31 @@ static int32_t sel_on_render(u32 view, u32 a, u32 b, u32 arg)
     return 1;
 }
 
+void lut_select_hooks_del(void)
+{
+    (void)a7c_ui_hook_del(A7C_HOOK_VIEW_ACTION, (void *)sel_on_action);
+    (void)a7c_ui_hook_del(A7C_HOOK_VIEW_CURSOR, (void *)sel_on_cursor);
+    (void)a7c_ui_hook_del(A7C_HOOK_VIEW_RENDER, (void *)sel_on_render);
+    (void)a7c_ui_hook_del(A7C_HOOK_VIEW_SETVIS, (void *)sel_on_setvis);
+    (void)a7c_ui_hook_del(A7C_HOOK_VIEW_EXIT, (void *)sel_on_exit);
+}
+
 int32_t lut_select_enter(ZvcUi *ui)
 {
     (void)ui;
+    /* 原子注册：任一条失败回滚已注册项（核心 enter 失败不会调用 leave）。 */
     if (a7c_ui_hook_add(A7C_HOOK_VIEW_ACTION, (void *)sel_on_action, 0u) != 0)
-        return 0;
+        goto fail;
     if (a7c_ui_hook_add(A7C_HOOK_VIEW_CURSOR, (void *)sel_on_cursor, 0u) != 0)
-        return 0;
+        goto fail;
     if (a7c_ui_hook_add(A7C_HOOK_VIEW_RENDER, (void *)sel_on_render, 0u) != 0)
-        return 0;
+        goto fail;
     if (a7c_ui_hook_add(A7C_HOOK_VIEW_SETVIS, (void *)sel_on_setvis, 0u) != 0)
-        return 0;
+        goto fail;
     if (a7c_ui_hook_add(A7C_HOOK_VIEW_EXIT, (void *)sel_on_exit, 0u) != 0)
-        return 0;
+        goto fail;
     return 1;
+fail:
+    lut_select_hooks_del();
+    return 0;
 }

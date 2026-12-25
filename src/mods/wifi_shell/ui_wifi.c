@@ -2,18 +2,24 @@
  *
  * 首页 + 4 子页：网络（扫描）/ 已保存网络 / 后台服务 / 设置；
  * 密码键盘 v3 与端口全屏数字软键盘为模态页（触屏 + 方向键/OK）。
- * 后台默认不启动：仅后台服务页行 0 OK 显式解压/拉起 daemon；daemon 启动后若持续
- * 60s 未连接 Wi-Fi 会自行关闭（停自有 supplicant/pump 并退出）以降低功耗。
+ * 后台默认不启动：由后台服务页行 0 OK 显式拉起 daemon（经 FRAME_PUMP 分步状态机
+ * 解压/落盘/spawn，期间底栏显示「启动中」）；后台服务页「开机自启」（配置 autostart）
+ * 默认关，开启后本模块作为 boot 模块在首次进入菜单加载时由 a7c_mod_init 读取配置并
+ * 延迟拉起后端（不打开菜单不会启动）；autostart=1 时豁免 daemon 的 60s 未连接
+ * 自动关闭（autostart=0 时 daemon 持续 60s 未连接仍会自行关闭省电）。
  * 经 Host ABI v7 通用 FS/IPC 服务访问 wifi_shell daemon（/tmp/wifi_shell）：
- *   - FS 只读：state/{status,scan,job}、profiles.conf、wifi_shell.conf、
- *     wifi_shell.port、wifi_shell.bind；
+ *   - FS 只读：state/{status,scan}（新后端 status.job 含 jseq，旧后端回退读 state/job）、
+ *     profiles.conf、wifi_shell.conf、wifi_shell.port、wifi_shell.bind；
  *   - IPC 通道 WIFI（非阻塞）：scan / connect / disconnect / restart /
  *     config set <key> <value>（host 自动附加 --async）。
- * 不直接做文件/网络 I/O、不起线程、不阻塞 UI 线程；draw 只用缓存状态。
- * 动态三语文案经 a7c_ui_title_register 注册（不修改核心静态文案表）。
+ * 不直接做文件/网络 I/O、不起线程、不阻塞 UI 线程；draw 只用缓存状态；
+ * 快照按当前页面所需文件读取，scan/profiles/conf 经 FS stat(size/mtime) 跳过未变文件；
+ * 页面活跃期间经节流 FRAME_PUMP 钩子刷新扫描完成/任务/后台状态。
+ * 文案：模块私有简中文案直接使用 g_txt（不再注册全局动态标题，避免占满
+ * A7C_TITLE_MAX=48 共享池）；核心通用文案仍走 a7c_ui_text(ZVC_TXT_*)。
  *
- * 控件预算：16 Panel + 49 Label（实际使用 11 Panel + 49 Label：
- * 3 基础 + 5×2 行 + 30 键 + 6 动作键；模态页经 WIDGET 热更新 Label 几何）。
+ * 控件预算：11 Panel + 49 Label（3 基础 + 5×2 行 + 30 键 + 6 动作键；
+ * 模态页经 WIDGET 热更新 Label 几何）。
  */
 #include "../../ui_core/zvc_ui.h"
 #include "../../ui_core/zvc_ui_widget.h"
@@ -28,8 +34,11 @@ typedef uint32_t u32;
 typedef int32_t i32;
 
 #define A7C_UI_MOD_RAM_BUDGET 12288u
+/* boot 策略：冷开机首帧由核心帧泵装载并执行 a7c_mod_init（按 autostart 拉起后端）；
+ * UI 面板仍只在进入 page7 入口时构建。 */
+#define A7C_UI_MOD_POLICY 1u
 
-#define WIFI_PANELS 16u
+#define WIFI_PANELS 11u
 #define WIFI_LABELS 49u
 #define WIFI_ROWS   5u
 #define WIFI_SCREENS 5u
@@ -88,12 +97,13 @@ enum {
     WT_SAVE_PSK,
     WT_AUTO_RECONN,
     WT_ALLOW_SLEEP,
+    WT_AUTO_START,
+    WT_STARTING,
     WT_COUNT
 };
-typedef char wifi_txt_count_check[((WT_COUNT <= 48) ? 1 : -1)];
 
-/* 动态三语文案（静态 rodata；注册后经 a7c_ui_text 取当前语言）。 */
-static const char *const g_cn[WT_COUNT] = {
+/* 模块私有简中文案（单语直出，不占全局动态标题池）。 */
+static const char *const g_txt[WT_COUNT] = {
     "Wi-Fi Shell", "后台服务", "运行中", "Shell 端口", "监听范围", "全部网络",
     "仅本机", "重启后台", "待应用", "已保存　重启后台后生效", "开", "关",
     "设置", "已保存网络", "项", "个结果", "开放", "加密", "当前网络",
@@ -109,48 +119,8 @@ static const char *const g_cn[WT_COUNT] = {
     "Wi-Fi 密码", "输入 8-64 位密码", "删除", "空格", "符号", "标点",
     "数字", "密码需为 8-64 位", "Wi-Fi 管理已关闭", "端口需为 1-65535",
     "输入 1-65535", "清空", "保存", "Wi-Fi 管理", "Shell 命令", "保存密码",
-    "自动重连", "允许休眠"
+    "自动重连", "允许休眠", "开机自启", "启动中"
 };
-static const char *const g_tw[WT_COUNT] = {
-    "Wi-Fi Shell", "後台服務", "執行中", "Shell 連接埠", "監聽範圍", "全部網路",
-    "僅本機", "重啟後台", "待套用", "已儲存　重啟後台後生效", "開", "關",
-    "設定", "已儲存網路", "項", "個結果", "開放", "加密", "目前網路",
-    "暫無已儲存網路", "再按 OK 中斷連線",
-    "上下選擇　OK進入　MENU結束",
-    "上下選擇　OK連線/中斷　左返回",
-    "上下選擇　OK連線　左返回",
-    "上下選擇　OK切換/編輯　左返回",
-    "上下選擇　OK切換　左返回",
-    "按 OK 掃描附近網路",
-    "方向鍵移動　OK 輸入　MENU 結束",
-    "方向鍵選鍵　OK 輸入　MENU 結束",
-    "Wi-Fi 密碼", "輸入 8-64 位密碼", "刪除", "空白", "符號", "標點",
-    "數字", "密碼需為 8-64 位", "Wi-Fi 管理已關閉", "連接埠需為 1-65535",
-    "輸入 1-65535", "清除", "儲存", "Wi-Fi 管理", "Shell 命令", "儲存密碼",
-    "自動重新連線", "允許休眠"
-};
-static const char *const g_en[WT_COUNT] = {
-    "Wi-Fi Shell", "Daemon", "Running", "Shell port", "Listen scope",
-    "All networks", "Local only", "Restart daemon", "Pending apply",
-    "Saved; restart daemon to apply", "On", "Off", "Settings",
-    "Saved networks", "items", "results", "Open", "Encrypted",
-    "Current network", "No saved networks", "Press OK again to disconnect",
-    "Up/Dn select · OK open · MENU exit",
-    "Up/Dn · OK connect/disc · Left back",
-    "Up/Dn · OK connect · Left back",
-    "Up/Dn · OK toggle/edit · Left back",
-    "Up/Dn · OK toggle · Left back",
-    "Press OK to scan",
-    "D-pad move · OK input · MENU exit",
-    "D-pad select · OK press · MENU exit",
-    "Wi-Fi password", "Enter 8-64 chars", "Delete", "Space", "Sym", "Punct",
-    "Digits", "Password must be 8-64 chars", "Wi-Fi control is off",
-    "Port must be 1-65535", "Enter 1-65535", "Clear", "Save",
-    "Wi-Fi control", "Shell commands", "Save passwords", "Auto reconnect",
-    "Allow sleep"
-};
-static u32 g_tid[WT_COUNT];
-static u8 g_txt_ready;
 
 /* 控件索引（预算内复用）。 */
 enum {
@@ -260,28 +230,61 @@ typedef struct {
     u32 screen; /* SCR_* */
     u32 sel[WIFI_SCREENS];
     u32 modal; /* MODAL_* */
-    u32 notice_id; /* 0 或文案 ID */
+    const char *notice; /* NULL 或已解析文案指针（模块私有或核心静态） */
     u8 notice_kind;
     u32 confirm_idx; /* 网络页断开确认的 AP 下标（CONFIRM_NONE 无） */
     u32 scan_wait; /* 0 无 / 1 已发 scan / 2 已看到 scan 忙碌 */
     u32 scan_seq; /* 发起 scan 时的 job_seq（用于判断新任务已落入快照） */
+    /* 模态键盘共享焦点（密码/端口同一网格导航；kp_mem 记忆各行上次列） */
+    u32 kp_row;
+    u32 kp_col;
+    u8 kp_mem[5];
     /* 密码键盘 */
-    u32 pwd_row;
-    u32 pwd_col;
-    u8 pwd_cols[5];
     u32 pwd_shift;
     u32 pwd_sym;
     u32 pwd_len;
     char pwd[65];
     char pwd_ssid[A7C_WIFI_SSID_MAX];
     /* 端口软键盘 */
-    u32 port_row;
-    u32 port_col;
     u32 port_len;
     char port[6];
     char rd[WIFI_SNAP_READ_BUF];
 } WifiState;
 typedef char wifi_state_size_check[((sizeof(WifiState) <= 12288u) ? 1 : -1)];
+
+/* ---------------- 菜单模型（列表窗口 / 页面表 / 模态表） ---------------- */
+typedef struct {
+    u32 fixed;      /* 顶部固定行数（网络页扫描入口=1，其余=0） */
+    u32 visible;    /* 滚动区可见行数（网络页 4，其余 5） */
+    u32 count;      /* 滚动区条目数 */
+    u32 sel_count;  /* 可选中行总数 = fixed + count */
+    u32 sel;        /* 归一化后的选中下标 */
+    u32 start;      /* 滚动窗口起始条目 */
+    u32 rows;       /* 可见行槽总数 = fixed + visible */
+} WifiListModel;
+
+typedef struct {
+    u32 rows;
+    u32 (*cols)(const WifiState *s, u32 row);
+    int (*cell_ok)(const WifiState *s, u32 row, u32 col);
+    void (*on_row)(WifiState *s, u32 from, u32 to);
+} WifiKeypadOps;
+
+typedef struct {
+    const char *(*title)(void);
+    void (*draw)(WifiState *s);
+    void (*ok)(WifiState *s);
+} WifiPageOps;
+
+typedef struct {
+    u32 kind; /* MODAL_* */
+    u32 hint_id;
+    void (*draw)(WifiState *s);
+    void (*ok)(WifiState *s);
+    void (*move_h)(WifiState *s, int right);
+    void (*move_v)(WifiState *s, int down);
+    int (*hit)(const WifiState *s, int16_t x, int16_t y, u32 *row, u32 *col);
+} WifiModalOps;
 
 static ZvcUiLayer g_ly;
 static void *g_pool;
@@ -294,6 +297,36 @@ static ZvcUi *g_touch_ui;
 static u32 g_touch_kind;
 static u32 g_touch_row;
 static u32 g_touch_col;
+
+/* 同步范围与文件戳缓存（FS stat size/mtime；写入/命令成功后失效）。 */
+#define SYNC_STATUS 1u
+#define SYNC_SCAN   2u
+#define SYNC_PROF   4u
+#define SYNC_CONF   8u
+typedef struct {
+    u32 size;
+    u32 mtime;
+    u8 valid;
+} WifiFileStamp;
+static WifiFileStamp g_st_scan;
+static WifiFileStamp g_st_prof;
+static WifiFileStamp g_st_conf;
+static WifiFileStamp g_st_port;
+static WifiFileStamp g_st_bind;
+
+/* 帧泵调度：分步启动状态机 + 页内节流轮询。 */
+#define WIFI_POLL_TICKS 15u
+#define WIFI_BOOT_DELAY_TICKS 15u
+static u8 g_pump_on;
+static u32 g_pump_ticks;
+static u8 g_start_pending; /* 1=已预约尚未开始解压 */
+static u8 g_start_phase;   /* 0 无 / 1 待 prepare / 2 待 spawn */
+static u32 g_start_wait;   /* 预约后延迟的 pump tick 数 */
+
+static int wifi_starting(void)
+{
+    return g_start_pending || g_start_phase;
+}
 
 /* ---------------- 无 libc 小工具 ---------------- */
 static void w_zero(void *p, u32 n)
@@ -351,15 +384,6 @@ static char *appi(char *p, i32 v)
     return appu(p, (u32)v);
 }
 
-static u32 clamp_u32(u32 v, u32 lo, u32 hi)
-{
-    if (v < lo)
-        return lo;
-    if (v > hi)
-        return hi;
-    return v;
-}
-
 /* 无 libgcc：避免变量除法生成未定义的 __aeabi_uidiv（模块只允许 R_ARM_RELATIVE）。 */
 static u32 udiv_u32(u32 a, u32 b)
 {
@@ -392,43 +416,46 @@ static u32 prof_count(const WifiState *s)
 }
 
 static const char *wt(u32 i);
-static u32 wt_id(u32 i);
+static u32 wifi_sync_mask_for(const WifiState *s);
+static void wifi_sync_scope(WifiState *s, u32 mask);
+static void wifi_cache_invalidate(void);
+static void wifi_pump_cb(void);
 static u8 *w_panel(u32 i);
 static void w_pcol(u32 i, ZvcUiColor c);
 static void w_ptext(u32 i, const char *s);
 static void w_lrect(u32 i, u32 x, u32 y, u32 w, u32 h);
 static int32_t wifi_action(ZvcUi *ui, ZvcUiKey key);
+static const WifiPageOps *page_ops(u32 screen);
+static const WifiModalOps *modal_ops(u32 modal);
+static void list_normalize(WifiState *s);
+static void draw_home(WifiState *s);
+static void draw_net(WifiState *s);
+static void draw_saved(WifiState *s);
+static void draw_service(WifiState *s);
+static void draw_settings(WifiState *s);
+static void home_ok(WifiState *s);
+static void net_ok(WifiState *s);
+static void saved_ok(WifiState *s);
+static void service_ok(WifiState *s);
+static void settings_ok(WifiState *s);
+static void pwd_ok(WifiState *s);
+static void port_ok(WifiState *s);
+static int pwd_hit(const WifiState *s, int16_t x, int16_t y, u32 *row,
+                   u32 *col);
+static int port_hit(const WifiState *s, int16_t x, int16_t y, u32 *row,
+                    u32 *col);
+static void modal_draw_pwd(WifiState *s);
+static void modal_draw_port(WifiState *s);
 
 static u32 act_lbl_slot(u32 i)
 {
     return WL_ACT0 + (i < PWD_ACT_KEYS ? i : PWD_ACT_KEYS - 1u);
 }
 
-/* ---------------- 文案注册 ---------------- */
+/* ---------------- 文案（简中直出） ---------------- */
 static const char *wt(u32 i)
 {
-    if (i < (u32)WT_COUNT) {
-        if (g_tid[i] != A7C_UI_TITLE_FAIL)
-            return a7c_ui_text(g_tid[i]);
-        return g_cn[i];
-    }
-    return "";
-}
-
-static u32 wt_id(u32 i)
-{
-    if (i < (u32)WT_COUNT && g_tid[i] != A7C_UI_TITLE_FAIL)
-        return g_tid[i];
-    return ZVC_TXT_WIFI_ERR_FAIL;
-}
-
-static void wifi_texts_init(void)
-{
-    if (g_txt_ready)
-        return;
-    g_txt_ready = 1u;
-    for (u32 i = 0u; i < (u32)WT_COUNT; i++)
-        g_tid[i] = a7c_ui_title_register(g_cn[i], g_tw[i], g_en[i]);
+    return i < (u32)WT_COUNT ? g_txt[i] : "";
 }
 
 /* ---------------- 控件池工具 ---------------- */
@@ -536,21 +563,139 @@ static int profile_saved(const A7cWifiProfiles *pr, const char *ssid)
     return 0;
 }
 
-static void set_notice(WifiState *st, u32 id, u8 kind)
+static void set_notice(WifiState *st, const char *text, u8 kind)
 {
-    st->notice_id = id;
+    st->notice = text;
     st->notice_kind = kind;
 }
 
 static void clear_notice(WifiState *st)
 {
-    st->notice_id = 0u;
+    st->notice = 0;
     st->notice_kind = NK_NEUTRAL;
 }
 
 static void clear_confirm(WifiState *st)
 {
     st->confirm_idx = CONFIRM_NONE;
+}
+
+/* ---------------- 统一列表窗口模型 ---------------- */
+static void list_model_get(const WifiState *s, WifiListModel *m)
+{
+    u32 scr = s->screen;
+    u32 fixed = 0u;
+    u32 visible = WIFI_ROWS;
+    u32 count = WIFI_ROWS;
+    u32 sel;
+    u32 start = 0u;
+    if (scr >= WIFI_SCREENS)
+        scr = SCR_HOME;
+    if (scr == SCR_NET) {
+        fixed = 1u;
+        visible = NET_AP_ROWS;
+        count = scan_count(s);
+    } else if (scr == SCR_SAVED) {
+        visible = WIFI_ROWS;
+        count = prof_count(s);
+    }
+    m->fixed = fixed;
+    m->visible = visible;
+    m->count = count;
+    m->sel_count = fixed + count;
+    m->rows = fixed + visible;
+    sel = s->sel[scr];
+    if (m->sel_count == 0u)
+        sel = 0u;
+    else if (sel >= m->sel_count)
+        sel = m->sel_count - 1u;
+    m->sel = sel;
+    if (count > visible) {
+        u32 idx = fixed ? (sel >= fixed ? sel - fixed : 0u) : sel;
+        if (idx >= visible)
+            start = idx - (visible - 1u);
+        if (start > count - visible)
+            start = count - visible;
+    }
+    m->start = start;
+}
+
+static void list_normalize(WifiState *s)
+{
+    WifiListModel m;
+    if (!s || s->screen >= WIFI_SCREENS)
+        return;
+    list_model_get(s, &m);
+    s->sel[s->screen] = m.sel;
+}
+
+static int list_row_to_sel(const WifiListModel *m, u32 row, u32 *sel)
+{
+    u32 idx;
+    if (row >= m->rows)
+        return 0;
+    if (row < m->fixed) {
+        if (row >= m->sel_count)
+            return 0;
+        *sel = row;
+        return 1;
+    }
+    idx = m->start + (row - m->fixed);
+    if (idx >= m->count)
+        return 0;
+    *sel = m->fixed + idx;
+    return 1;
+}
+
+static int list_pick_row(WifiState *s, u32 row)
+{
+    WifiListModel m;
+    u32 sel = 0u;
+    if (!s || s->modal != MODAL_NONE)
+        return 0;
+    list_normalize(s);
+    list_model_get(s, &m);
+    if (!list_row_to_sel(&m, row, &sel))
+        return 0;
+    if (sel != s->sel[s->screen]) {
+        s->sel[s->screen] = sel;
+        clear_confirm(s);
+    }
+    return 1;
+}
+
+static void list_move(WifiState *s, int up)
+{
+    WifiListModel m;
+    u32 sel;
+    list_normalize(s);
+    list_model_get(s, &m);
+    if (m.sel_count == 0u)
+        return;
+    sel = s->sel[s->screen];
+    if (up) {
+        if (sel > 0u)
+            sel--;
+    } else {
+        if (sel + 1u < m.sel_count)
+            sel++;
+    }
+    s->sel[s->screen] = sel;
+}
+
+static void draw_scroll_thumb(u32 track_y, u32 track_h, u32 count,
+                              u32 visible, u32 start)
+{
+    u32 max_start;
+    u32 ty;
+    if (count <= visible || track_h <= 40u)
+        return;
+    max_start = count - visible;
+    ty = track_y;
+    if (max_start)
+        ty = track_y + udiv_u32(start * (track_h - 40u), max_start);
+    w_pcol(WP_THUMB, ZVC_UI_COLOR_TEXT_DIM);
+    zvc_ui_panel_rect_i(w_panel(WP_THUMB), 624u, ty, 4u, 40u);
 }
 
 static int conf_pending(const WifiState *st)
@@ -622,7 +767,49 @@ static void wifi_pm_sync(const WifiState *s, WifiBackend *be)
 }
 
 /* ---------------- 快照读取与命令投递（FS/IPC 通用服务） ---------------- */
-static void wifi_sync(WifiState *s)
+static void wifi_cache_invalidate(void)
+{
+    g_st_scan.valid = 0u;
+    g_st_prof.valid = 0u;
+    g_st_conf.valid = 0u;
+    g_st_port.valid = 0u;
+    g_st_bind.valid = 0u;
+}
+
+/* 返回 1=需要重读（stat 失败按需要重读处理），0=size/mtime 未变可跳过。 */
+static int wifi_stamp_changed(const A7cUiFsVt *fs, const char *path,
+                              WifiFileStamp *st)
+{
+    A7cUiFsStat fst;
+    if (!fs || !fs->stat || fs->stat(path, &fst) != A7C_UI_FS_OK) {
+        st->valid = 0u;
+        return 1;
+    }
+    if (st->valid && st->size == fst.size && st->mtime == fst.mtime)
+        return 0;
+    st->size = fst.size;
+    st->mtime = fst.mtime;
+    st->valid = 1u;
+    return 1;
+}
+
+static u32 wifi_sync_mask_for(const WifiState *s)
+{
+    u32 m = SYNC_STATUS;
+    if (!s)
+        return m;
+    if (s->modal == MODAL_PWD || s->modal == MODAL_PORT)
+        return m | SYNC_CONF;
+    if (s->screen == SCR_HOME)
+        return m | SYNC_PROF | SYNC_CONF;
+    if (s->screen == SCR_NET)
+        return m | SYNC_SCAN | SYNC_PROF | SYNC_CONF;
+    if (s->screen == SCR_SAVED)
+        return m | SYNC_PROF;
+    return m | SYNC_CONF; /* SCR_SERVICE / SCR_SETTINGS */
+}
+
+static void wifi_sync_scope(WifiState *s, u32 mask)
 {
     WifiBackend be;
     w_zero(&be, (u32)sizeof be);
@@ -636,12 +823,29 @@ static void wifi_sync(WifiState *s)
         w_zero(&s->conf, (u32)sizeof s->conf);
         return;
     }
-    (void)wifi_backend_status(&be, s->rd, (u32)sizeof s->rd, &s->snap);
-    (void)wifi_backend_scan(&be, s->rd, (u32)sizeof s->rd, &s->scan);
-    if (!(s->snap.flags & A7C_WIFI_FLAG_ONLINE))
+    if (mask & SYNC_STATUS)
+        (void)wifi_backend_status(&be, s->rd, (u32)sizeof s->rd, &s->snap);
+    if ((mask & SYNC_SCAN) &&
+        wifi_stamp_changed(be.fs, "/tmp/wifi_shell/state/scan", &g_st_scan))
+        (void)wifi_backend_scan(&be, s->rd, (u32)sizeof s->rd, &s->scan);
+    if (!(s->snap.flags & A7C_WIFI_FLAG_ONLINE)) {
         w_zero(&s->scan, (u32)sizeof s->scan);
-    (void)wifi_backend_profiles(&be, s->rd, (u32)sizeof s->rd, &s->profs);
-    (void)wifi_backend_config(&be, s->rd, (u32)sizeof s->rd, &s->conf);
+        g_st_scan.valid = 0u; /* 离线清空后恢复在线时强制重读 scan */
+    }
+    if ((mask & SYNC_PROF) &&
+        wifi_stamp_changed(be.fs, "/tmp/wifi_shell/profiles.conf", &g_st_prof))
+        (void)wifi_backend_profiles(&be, s->rd, (u32)sizeof s->rd, &s->profs);
+    if (mask & SYNC_CONF) {
+        int c1 = wifi_stamp_changed(be.fs, "/tmp/wifi_shell/wifi_shell.conf",
+                                    &g_st_conf);
+        int c2 = wifi_stamp_changed(be.fs, "/tmp/wifi_shell/wifi_shell.port",
+                                    &g_st_port);
+        int c3 = wifi_stamp_changed(be.fs, "/tmp/wifi_shell/wifi_shell.bind",
+                                    &g_st_bind);
+        if (c1 | c2 | c3)
+            (void)wifi_backend_config(&be, s->rd, (u32)sizeof s->rd,
+                                      &s->conf);
+    }
     wifi_pm_sync(s, &be);
 }
 
@@ -654,14 +858,15 @@ static int wifi_send(WifiState *s, const char *cmd)
     rc = wifi_backend_cmd(&be, cmd);
     if (rc == A7C_WIFI_OK) {
         clear_notice(s);
+        wifi_cache_invalidate();
         if (be.ipc && be.ipc->poll)
             wifi_backend_poll(&be);
         return 1;
     }
     if (rc == A7C_WIFI_ERR_DAEMON)
-        set_notice(s, ZVC_TXT_WIFI_CMD_FAIL, NK_ERROR);
+        set_notice(s, a7c_ui_text(ZVC_TXT_WIFI_CMD_FAIL), NK_ERROR);
     else
-        set_notice(s, ZVC_TXT_WIFI_ERR_FAIL, NK_ERROR);
+        set_notice(s, a7c_ui_text(ZVC_TXT_WIFI_ERR_FAIL), NK_ERROR);
     return 0;
 }
 
@@ -839,11 +1044,6 @@ static void reset_rows(void)
 }
 
 /* ---------------- 密码键盘逻辑（v3，保持既有行为） ---------------- */
-static u32 pwd_band_y(u32 row)
-{
-    return row < 3u ? (PWD_ROW0_Y + row * PWD_ROW_PITCH) : PWD_ACT_Y;
-}
-
 static u32 pwd_grid_x(u32 col)
 {
     return PWD_GRID_X + col * PWD_CELL_W;
@@ -907,17 +1107,6 @@ static int pwd_cell_valid(const WifiState *s, u32 row, u32 col)
     return t && t[0] != 0;
 }
 
-static int pwd_row_has_keys(const WifiState *s, u32 row)
-{
-    if (row == 3u)
-        return 1;
-    for (u32 c = 0u; c < 10u; c++) {
-        if (pwd_cell_valid(s, row, c))
-            return 1;
-    }
-    return 0;
-}
-
 static u32 pwd_clamp_col(const WifiState *s, u32 row, u32 col)
 {
     if (row == 3u)
@@ -942,67 +1131,46 @@ static u32 pwd_action_from_col(u32 col)
            (u32)(x >= 420u) + (u32)(x >= 520u);
 }
 
-static void pwd_move_h(WifiState *s, int right)
+static u32 pwd_cols_for(const WifiState *s, u32 row)
 {
-    u32 n = (s->pwd_row == 3u) ? PWD_ACT_KEYS : 10u;
-    u32 c = s->pwd_col;
-    for (u32 k = 0u; k < n; k++) {
-        if (right)
-            c = (c + 1u >= n) ? 0u : (c + 1u);
-        else
-            c = (c == 0u) ? (n - 1u) : (c - 1u);
-        if (pwd_cell_valid(s, s->pwd_row, c)) {
-            s->pwd_col = c;
-            break;
-        }
-    }
-    s->pwd_cols[s->pwd_row] = (u8)s->pwd_col;
+    (void)s;
+    return row == 3u ? PWD_ACT_KEYS : 10u;
 }
 
-static void pwd_move_v(WifiState *s, int down)
+static int pwd_cell_ok(const WifiState *s, u32 row, u32 col)
 {
-    u32 cur = s->pwd_row;
-    u32 nr = cur;
-    for (u32 k = 0u; k < PWD_KBD_ROWS; k++) {
-        if (down)
-            nr = (nr + 1u >= PWD_KBD_ROWS) ? 0u : (nr + 1u);
-        else
-            nr = nr ? (nr - 1u) : (PWD_KBD_ROWS - 1u);
-        if (pwd_row_has_keys(s, nr))
-            break;
-    }
-    if (nr == cur)
-        return;
-    s->pwd_cols[cur] = (u8)s->pwd_col;
-    if (nr == 3u)
-        s->pwd_col = pwd_action_from_col(s->pwd_col);
-    else if (cur == 3u)
-        s->pwd_col = pwd_clamp_col(s, nr,
-                                   s->pwd_col >= 5u ? 9u : s->pwd_col * 2u);
+    return pwd_cell_valid(s, row, col);
+}
+
+static void pwd_on_row(WifiState *s, u32 from, u32 to)
+{
+    if (to == 3u)
+        s->kp_col = pwd_action_from_col(s->kp_col);
+    else if (from == 3u)
+        s->kp_col = pwd_clamp_col(s, to,
+                                  s->kp_col >= 5u ? 9u : s->kp_col * 2u);
     else
-        s->pwd_col = pwd_clamp_col(s, nr, s->pwd_col);
-    s->pwd_row = nr;
-    s->pwd_cols[nr] = (u8)s->pwd_col;
+        s->kp_col = pwd_clamp_col(s, to, s->kp_col);
 }
 
 static void pwd_enter(WifiState *s, const char *ssid)
 {
     u32 i = 0u;
     s->modal = MODAL_PWD;
-    s->pwd_row = 1u; /* 默认落在主键行 a..l */
-    s->pwd_col = 0u;
+    s->kp_row = 1u; /* 默认落在主键行 a..l */
+    s->kp_col = 0u;
     s->pwd_shift = 0u;
     s->pwd_sym = 0u;
     s->pwd_len = 0u;
     s->pwd[0] = 0;
     for (u32 r = 0u; r < 5u; r++)
-        s->pwd_cols[r] = 0u;
+        s->kp_mem[r] = 0u;
     while (ssid && ssid[i] && i + 1u < (u32)sizeof(s->pwd_ssid)) {
         s->pwd_ssid[i] = ssid[i];
         i++;
     }
     s->pwd_ssid[i] = 0;
-    s->notice_id = 0u;
+    s->notice = 0;
     s->notice_kind = NK_NEUTRAL;
     clear_confirm(s);
 }
@@ -1097,11 +1265,6 @@ static u32 pwd_input_width(const WifiState *s)
 }
 
 /* ---------------- 端口软键盘逻辑 ---------------- */
-static u32 port_band_y(u32 row)
-{
-    return row < 3u ? (PWD_ROW0_Y + row * PWD_ROW_PITCH) : PWD_ACT_Y;
-}
-
 static const char *port_cell_text(const WifiState *s, u32 row, u32 col)
 {
     (void)s;
@@ -1136,41 +1299,34 @@ static const char *port_cell_text(const WifiState *s, u32 row, u32 col)
 static void port_enter(WifiState *s)
 {
     s->modal = MODAL_PORT;
-    s->port_row = 0u;
-    s->port_col = 0u;
+    s->kp_row = 0u;
+    s->kp_col = 0u;
     s->port_len = 0u;
     s->port[0] = 0;
-    s->notice_id = 0u;
+    s->notice = 0;
     s->notice_kind = NK_NEUTRAL;
     clear_confirm(s);
 }
 
-static void port_move_h(WifiState *s, int right)
+static u32 port_cols_for(const WifiState *s, u32 row)
 {
-    u32 n = (s->port_row == 3u) ? 2u : PORT_COLS;
-    if (right)
-        s->port_col = (s->port_col + 1u >= n) ? 0u : (s->port_col + 1u);
-    else
-        s->port_col = (s->port_col == 0u) ? (n - 1u) : (s->port_col - 1u);
+    (void)s;
+    return row == 3u ? 2u : PORT_COLS;
 }
 
-static void port_move_v(WifiState *s, int down)
+static int port_cell_ok(const WifiState *s, u32 row, u32 col)
 {
-    u32 cur = s->port_row;
-    u32 nr = cur;
-    if (down)
-        nr = (nr + 1u >= PWD_KBD_ROWS) ? 0u : (nr + 1u);
-    else
-        nr = nr ? (nr - 1u) : (PWD_KBD_ROWS - 1u);
-    if (nr == cur)
-        return;
-    if (nr == 3u)
-        s->port_col = (s->port_col >= 2u) ? 1u : 0u;
-    else if (cur == 3u)
-        s->port_col = s->port_col ? 2u : 0u;
-    s->port_row = nr;
-    if (s->port_col >= PORT_COLS)
-        s->port_col = PORT_COLS - 1u;
+    return col < port_cols_for(s, row);
+}
+
+static void port_on_row(WifiState *s, u32 from, u32 to)
+{
+    if (to == 3u)
+        s->kp_col = (s->kp_col >= 2u) ? 1u : 0u;
+    else if (from == 3u)
+        s->kp_col = s->kp_col ? 2u : 0u;
+    if (s->kp_col >= PORT_COLS)
+        s->kp_col = PORT_COLS - 1u;
 }
 
 static u32 port_value(const WifiState *s)
@@ -1181,29 +1337,73 @@ static u32 port_value(const WifiState *s)
     return v;
 }
 
-/* ---------------- 列表页窗口辅助 ---------------- */
-static u32 net_win_start(u32 cnt, u32 sel)
+/* ---------------- 模态键盘共享导航与焦点框 ---------------- */
+static const WifiKeypadOps g_pwd_kp = {PWD_KBD_ROWS, pwd_cols_for, pwd_cell_ok,
+                                       pwd_on_row};
+static const WifiKeypadOps g_port_kp = {PWD_KBD_ROWS, port_cols_for,
+                                        port_cell_ok, port_on_row};
+
+static u32 kp_band_y(u32 row)
 {
-    u32 ap;
-    u32 start;
-    if (cnt <= NET_AP_ROWS)
-        return 0u;
-    ap = sel >= 1u ? sel - 1u : 0u;
-    start = ap >= NET_AP_ROWS ? ap - (NET_AP_ROWS - 1u) : 0u;
-    if (start > cnt - NET_AP_ROWS)
-        start = cnt - NET_AP_ROWS;
-    return start;
+    return row < 3u ? (PWD_ROW0_Y + row * PWD_ROW_PITCH) : PWD_ACT_Y;
 }
 
-static u32 saved_win_start(u32 cnt, u32 sel)
+static int kp_row_has_keys(const WifiState *s, const WifiKeypadOps *ops,
+                           u32 row)
 {
-    u32 start;
-    if (cnt <= WIFI_ROWS)
-        return 0u;
-    start = sel >= WIFI_ROWS ? sel - (WIFI_ROWS - 1u) : 0u;
-    if (start > cnt - WIFI_ROWS)
-        start = cnt - WIFI_ROWS;
-    return start;
+    u32 n;
+    if (row >= ops->rows)
+        return 0;
+    n = ops->cols(s, row);
+    for (u32 c = 0u; c < n; c++) {
+        if (ops->cell_ok(s, row, c))
+            return 1;
+    }
+    return 0;
+}
+
+static void kp_move_h(WifiState *s, const WifiKeypadOps *ops, int right)
+{
+    u32 n = ops->cols(s, s->kp_row);
+    u32 c = s->kp_col;
+    for (u32 k = 0u; k < n; k++) {
+        if (right)
+            c = (c + 1u >= n) ? 0u : (c + 1u);
+        else
+            c = (c == 0u) ? (n - 1u) : (c - 1u);
+        if (ops->cell_ok(s, s->kp_row, c)) {
+            s->kp_col = c;
+            break;
+        }
+    }
+    s->kp_mem[s->kp_row] = (u8)s->kp_col;
+}
+
+static void kp_move_v(WifiState *s, const WifiKeypadOps *ops, int down)
+{
+    u32 cur = s->kp_row;
+    u32 nr = cur;
+    for (u32 k = 0u; k < ops->rows; k++) {
+        if (down)
+            nr = (nr + 1u >= ops->rows) ? 0u : (nr + 1u);
+        else
+            nr = nr ? (nr - 1u) : (ops->rows - 1u);
+        if (kp_row_has_keys(s, ops, nr))
+            break;
+    }
+    if (nr == cur)
+        return;
+    s->kp_mem[cur] = (u8)s->kp_col;
+    if (ops->on_row)
+        ops->on_row(s, cur, nr);
+    s->kp_row = nr;
+    s->kp_mem[nr] = (u8)s->kp_col;
+}
+
+static void kp_focus(u32 x, u32 y, u32 w, u32 h)
+{
+    w_pcol(WP_MARK, ZVC_UI_COLOR_ACCENT);
+    zvc_ui_panel_rect_i(w_panel(WP_MARK), x, y, w, h);
 }
 
 /* ---------------- 绘制：模态键盘 ---------------- */
@@ -1234,16 +1434,12 @@ static void draw_pwd_keyboard(WifiState *s)
     for (u32 i = 0u; i < PWD_ACT_KEYS; i++)
         w_ptext(act_lbl_slot(i), pwd_cell_text(s, 3u, i, t0));
 
-    w_pcol(WP_MARK, ZVC_UI_COLOR_ACCENT);
-    if (s->pwd_row == 3u) {
-        zvc_ui_panel_rect_i(w_panel(WP_MARK),
-                            PWD_GRID_X + s->pwd_col * 100u + 3u,
-                            PWD_ACT_Y + 5u, 94u, 62u);
-    } else {
-        zvc_ui_panel_rect_i(w_panel(WP_MARK),
-                            PWD_GRID_X + s->pwd_col * PWD_CELL_W + 3u,
-                            pwd_band_y(s->pwd_row) + 5u, 54u, 62u);
-    }
+    if (s->kp_row == 3u)
+        kp_focus(PWD_GRID_X + s->kp_col * 100u + 3u, PWD_ACT_Y + 5u, 94u,
+                 62u);
+    else
+        kp_focus(PWD_GRID_X + s->kp_col * PWD_CELL_W + 3u,
+                 kp_band_y(s->kp_row) + 5u, 54u, 62u);
 }
 
 static void draw_port_keypad(WifiState *s)
@@ -1280,17 +1476,87 @@ static void draw_port_keypad(WifiState *s)
     w_ptext(act_lbl_slot(0u), a7c_ui_text(ZVC_TXT_BACK));
     w_ptext(act_lbl_slot(1u), wt(WT_SAVE));
 
-    w_pcol(WP_MARK, ZVC_UI_COLOR_ACCENT);
-    if (s->port_row == 3u) {
-        zvc_ui_panel_rect_i(w_panel(WP_MARK),
-                            PWD_GRID_X + s->port_col * PORT_ACT_W + 3u,
-                            PWD_ACT_Y + 5u, PORT_ACT_W - 6u, 62u);
+    if (s->kp_row == 3u)
+        kp_focus(PWD_GRID_X + s->kp_col * PORT_ACT_W + 3u, PWD_ACT_Y + 5u,
+                 PORT_ACT_W - 6u, 62u);
+    else
+        kp_focus(PWD_GRID_X + s->kp_col * PORT_KEY_W + 3u,
+                 kp_band_y(s->kp_row) + 5u, PORT_KEY_W - 6u, 62u);
+}
+
+static void modal_draw_pwd(WifiState *s)
+{
+    char buf[96];
+    char *p;
+    layout_pwd();
+    w_ptext(WL_TITLE, wt(WT_PWD_TITLE));
+    p = buf;
+    if (s->pwd_sym == 0u) {
+        p = app(p, s->pwd_shift ? "ABC" : "abc");
     } else {
-        zvc_ui_panel_rect_i(w_panel(WP_MARK),
-                            PWD_GRID_X + s->port_col * PORT_KEY_W + 3u,
-                            port_band_y(s->port_row) + 5u, PORT_KEY_W - 6u,
-                            62u);
+        p = app(p, wt(WT_PWD_SYM));
+        p = app(p, s->pwd_sym == 1u ? " 1/2" : " 2/2");
     }
+    p = app(p, " · ");
+    p = appu(p, s->pwd_len);
+    p = app(p, "/64");
+    *p = 0;
+    w_ptext(WL_META, buf);
+    draw_pwd_keyboard(s);
+}
+
+static void modal_draw_port(WifiState *s)
+{
+    char buf[96];
+    char *p;
+    layout_port();
+    w_ptext(WL_TITLE, wt(WT_PORT));
+    p = buf;
+    p = app(p, wt(WT_PWD_DIGIT));
+    p = app(p, " · ");
+    p = appu(p, s->port_len);
+    p = app(p, "/5");
+    *p = 0;
+    w_ptext(WL_META, buf);
+    draw_port_keypad(s);
+}
+
+static void modal_move_h_pwd(WifiState *s, int right)
+{
+    kp_move_h(s, &g_pwd_kp, right);
+}
+
+static void modal_move_v_pwd(WifiState *s, int down)
+{
+    kp_move_v(s, &g_pwd_kp, down);
+}
+
+static void modal_move_h_port(WifiState *s, int right)
+{
+    kp_move_h(s, &g_port_kp, right);
+}
+
+static void modal_move_v_port(WifiState *s, int down)
+{
+    kp_move_v(s, &g_port_kp, down);
+}
+
+static const WifiModalOps g_modals[] = {
+    {MODAL_PWD, WT_HINT_PWD, modal_draw_pwd, pwd_ok, modal_move_h_pwd,
+     modal_move_v_pwd, pwd_hit},
+    {MODAL_PORT, WT_HINT_PORTKBD, modal_draw_port, port_ok, modal_move_h_port,
+     modal_move_v_port, port_hit},
+};
+
+static const WifiModalOps *modal_ops(u32 modal)
+{
+    if (modal == MODAL_NONE)
+        return 0;
+    for (u32 i = 0u; i < (u32)(sizeof g_modals / sizeof g_modals[0]); i++) {
+        if (g_modals[i].kind == modal)
+            return &g_modals[i];
+    }
+    return 0;
 }
 
 /* ---------------- 绘制：列表页 ---------------- */
@@ -1343,6 +1609,8 @@ static char *daemon_meta(const WifiState *s, char *buf)
             p = app(p, s->conf.active_port);
         else
             p = app(p, s->conf.port);
+    } else if (wifi_starting()) {
+        p = app(p, wt(WT_STARTING));
     } else {
         p = app(p, a7c_ui_text(ZVC_TXT_WIFI_STOPPED));
     }
@@ -1354,8 +1622,11 @@ static void draw_home(WifiState *s)
 {
     char buf[160];
     char *p;
-    u32 sel = clamp_u32(s->sel[SCR_HOME], 0u, 4u);
+    WifiListModel m;
+    u32 sel;
     const A7cWifiSnap *sn = &s->snap;
+    list_model_get(s, &m);
+    sel = m.sel;
     s->sel[SCR_HOME] = sel;
 
     p = buf;
@@ -1407,15 +1678,15 @@ static void draw_net(WifiState *s)
 {
     char buf[128];
     char *p;
+    WifiListModel m;
     u32 cnt = scan_count(s);
-    u32 sel = s->sel[SCR_NET];
+    u32 sel;
     u32 start;
     const A7cWifiSnap *sn = &s->snap;
 
-    if (cnt == 0u)
-        sel = 0u;
-    else if (sel > cnt)
-        sel = cnt;
+    list_model_get(s, &m);
+    sel = m.sel;
+    start = m.start;
     s->sel[SCR_NET] = sel;
 
     p = buf;
@@ -1447,17 +1718,8 @@ static void draw_net(WifiState *s)
         return;
     }
 
-    start = net_win_start(cnt, sel);
-    if (cnt > NET_AP_ROWS) {
-        u32 track_y = ROW_Y + ROW_PITCH;
-        u32 track_h = NET_AP_ROWS * ROW_PITCH;
-        u32 max_start = cnt - NET_AP_ROWS;
-        u32 ty = track_y;
-        if (max_start)
-            ty = track_y + udiv_u32(start * (track_h - 40u), max_start);
-        w_pcol(WP_THUMB, ZVC_UI_COLOR_TEXT_DIM);
-        zvc_ui_panel_rect_i(w_panel(WP_THUMB), 624u, ty, 4u, 40u);
-    }
+    draw_scroll_thumb(ROW_Y + ROW_PITCH, NET_AP_ROWS * ROW_PITCH, cnt,
+                      NET_AP_ROWS, start);
     for (u32 i = 1u; i < WIFI_ROWS; i++) {
         u32 idx = start + (i - 1u);
         const A7cWifiScanEnt *ent;
@@ -1490,15 +1752,16 @@ static void draw_net(WifiState *s)
 
 static void draw_saved(WifiState *s)
 {
-    u32 cnt = prof_count(s);
-    u32 sel = s->sel[SCR_SAVED];
+    WifiListModel m;
+    u32 cnt;
+    u32 sel;
     u32 start;
     const A7cWifiSnap *sn = &s->snap;
 
-    if (cnt == 0u)
-        sel = 0u;
-    else if (sel >= cnt)
-        sel = cnt - 1u;
+    list_model_get(s, &m);
+    cnt = m.count;
+    sel = m.sel;
+    start = m.start;
     s->sel[SCR_SAVED] = sel;
     if (cnt == 0u) {
         w_pcol(WP_ROW0, ZVC_UI_COLOR_HUD_BG);
@@ -1506,17 +1769,7 @@ static void draw_saved(WifiState *s)
         w_ptext(WL_STAT0, "");
         return;
     }
-    start = saved_win_start(cnt, sel);
-    if (cnt > WIFI_ROWS) {
-        u32 track_y = ROW_Y;
-        u32 track_h = WIFI_ROWS * ROW_PITCH;
-        u32 max_start = cnt - WIFI_ROWS;
-        u32 ty = track_y;
-        if (max_start)
-            ty = track_y + udiv_u32(start * (track_h - 40u), max_start);
-        w_pcol(WP_THUMB, ZVC_UI_COLOR_TEXT_DIM);
-        zvc_ui_panel_rect_i(w_panel(WP_THUMB), 624u, ty, 4u, 40u);
-    }
+    draw_scroll_thumb(ROW_Y, WIFI_ROWS * ROW_PITCH, cnt, WIFI_ROWS, start);
     for (u32 i = 0u; i < WIFI_ROWS; i++) {
         u32 idx = start + i;
         const A7cWifiProfile *pr;
@@ -1536,15 +1789,22 @@ static void draw_saved(WifiState *s)
 
 static void draw_service(WifiState *s)
 {
-    u32 sel = clamp_u32(s->sel[SCR_SERVICE], 0u, 3u);
+    WifiListModel m;
     const A7cWifiSnap *sn = &s->snap;
     const char *bind_txt;
+    const char *st_txt;
+    u32 sel;
+    list_model_get(s, &m);
+    sel = m.sel;
     s->sel[SCR_SERVICE] = sel;
+    if (sn->flags & A7C_WIFI_FLAG_ONLINE)
+        st_txt = wt(WT_RUNNING);
+    else if (wifi_starting())
+        st_txt = wt(WT_STARTING);
+    else
+        st_txt = a7c_ui_text(ZVC_TXT_WIFI_STOPPED);
 
-    row_show(0u, wt(WT_DAEMON),
-             (sn->flags & A7C_WIFI_FLAG_ONLINE) ? wt(WT_RUNNING)
-                                                : a7c_ui_text(ZVC_TXT_WIFI_STOPPED),
-             sel == 0u, 0);
+    row_show(0u, wt(WT_DAEMON), st_txt, sel == 0u, 0);
     row_show(1u, wt(WT_PORT), s->conf.port, sel == 1u, 0);
     if (s_eq(s->conf.bind, "127.0.0.1"))
         bind_txt = wt(WT_LOCAL_ONLY);
@@ -1555,13 +1815,18 @@ static void draw_service(WifiState *s)
     row_show(2u, wt(WT_LISTEN), bind_txt, sel == 2u, 0);
     row_show(3u, wt(WT_RESTART), conf_pending(s) ? wt(WT_PENDING) : "",
              sel == 3u, 0);
+    row_show(4u, wt(WT_AUTO_START), s->conf.autostart ? wt(WT_ON) : wt(WT_OFF),
+             sel == 4u, 0);
 }
 
 static void draw_settings(WifiState *s)
 {
-    u32 sel = clamp_u32(s->sel[SCR_SETTINGS], 0u, 4u);
+    WifiListModel m;
     const char *on = wt(WT_ON);
     const char *off = wt(WT_OFF);
+    u32 sel;
+    list_model_get(s, &m);
+    sel = m.sel;
     s->sel[SCR_SETTINGS] = sel;
     row_show(0u, wt(WT_ALLOW_SLEEP), s->conf.allow_sleep ? on : off,
              sel == 0u, 0);
@@ -1581,9 +1846,10 @@ static void draw_bar(WifiState *s)
     const char *bt = 0;
     ZvcUiColor bc = ZVC_UI_COLOR_ROW_BG;
     const A7cWifiSnap *sn = &s->snap;
+    const WifiModalOps *mo = modal_ops(s->modal);
 
-    if (s->notice_id) {
-        bt = a7c_ui_text(s->notice_id);
+    if (s->notice) {
+        bt = s->notice;
         if (s->notice_kind == NK_ACCENT)
             bc = ZVC_UI_COLOR_ACCENT;
         else if (s->notice_kind == NK_ERROR)
@@ -1594,10 +1860,8 @@ static void draw_bar(WifiState *s)
         bc = ZVC_UI_COLOR_DANGER_BG;
     } else if (job_busy(sn)) {
         bt = job_run_text(sn);
-    } else if (s->modal == MODAL_PWD) {
-        bt = wt(WT_HINT_PWD);
-    } else if (s->modal == MODAL_PORT) {
-        bt = wt(WT_HINT_PORTKBD);
+    } else if (mo) {
+        bt = wt(mo->hint_id);
     } else if (s->screen == SCR_NET && s->confirm_idx != CONFIRM_NONE &&
                s->confirm_idx < scan_count(s) &&
                s->scan.items[s->confirm_idx].ssid[0]) {
@@ -1629,30 +1893,62 @@ static void draw_bar(WifiState *s)
     w_ptext(WL_BAR, bt ? bt : "");
 }
 
+static const char *title_home(void)
+{
+    return wt(WT_TITLE);
+}
+
+static const char *title_net(void)
+{
+    return a7c_ui_text(ZVC_TXT_WIFI_NET);
+}
+
+static const char *title_saved(void)
+{
+    return wt(WT_SAVED_NETS);
+}
+
+static const char *title_service(void)
+{
+    return wt(WT_DAEMON);
+}
+
+static const char *title_settings(void)
+{
+    return wt(WT_SETTINGS);
+}
+
+static const WifiPageOps g_pages[WIFI_SCREENS] = {
+    {title_home, draw_home, home_ok},
+    {title_net, draw_net, net_ok},
+    {title_saved, draw_saved, saved_ok},
+    {title_service, draw_service, service_ok},
+    {title_settings, draw_settings, settings_ok},
+};
+
+static const WifiPageOps *page_ops(u32 screen)
+{
+    return screen < WIFI_SCREENS ? &g_pages[screen] : 0;
+}
+
 static void set_list_title_meta(WifiState *s)
 {
     char title[64];
     char meta[160];
     char *p;
-    const char *name;
+    const WifiPageOps *pg = page_ops(s->screen);
 
+    if (!pg)
+        return;
     if (s->screen == SCR_HOME) {
-        w_ptext(WL_TITLE, wt(WT_TITLE));
+        w_ptext(WL_TITLE, pg->title());
         link_meta(s, meta);
         w_ptext(WL_META, meta);
         return;
     }
-    if (s->screen == SCR_NET)
-        name = a7c_ui_text(ZVC_TXT_WIFI_NET);
-    else if (s->screen == SCR_SAVED)
-        name = wt(WT_SAVED_NETS);
-    else if (s->screen == SCR_SERVICE)
-        name = wt(WT_DAEMON);
-    else
-        name = wt(WT_SETTINGS);
     p = title;
     p = app(p, "< ");
-    p = app(p, name);
+    p = app(p, pg->title());
     *p = 0;
     w_ptext(WL_TITLE, title);
 
@@ -1676,54 +1972,22 @@ static void set_list_title_meta(WifiState *s)
 
 static void wifi_draw(ZvcUi *ui)
 {
-    char buf[96];
-    char *p;
     WifiState *s = g_ws;
+    const WifiModalOps *mo;
+    const WifiPageOps *pg;
     if (!ui || !s || g_built != 1u)
         return;
-
-    if (s->modal == MODAL_PWD) {
-        layout_pwd();
-        w_ptext(WL_TITLE, wt(WT_PWD_TITLE));
-        p = buf;
-        if (s->pwd_sym == 0u) {
-            p = app(p, s->pwd_shift ? "ABC" : "abc");
-        } else {
-            p = app(p, wt(WT_PWD_SYM));
-            p = app(p, s->pwd_sym == 1u ? " 1/2" : " 2/2");
-        }
-        p = app(p, " · ");
-        p = appu(p, s->pwd_len);
-        p = app(p, "/64");
-        *p = 0;
-        w_ptext(WL_META, buf);
-        draw_pwd_keyboard(s);
-    } else if (s->modal == MODAL_PORT) {
-        layout_port();
-        w_ptext(WL_TITLE, wt(WT_PORT));
-        p = buf;
-        p = app(p, wt(WT_PWD_DIGIT));
-        p = app(p, " · ");
-        p = appu(p, s->port_len);
-        p = app(p, "/5");
-        *p = 0;
-        w_ptext(WL_META, buf);
-        draw_port_keypad(s);
+    mo = modal_ops(s->modal);
+    if (mo) {
+        mo->draw(s);
     } else {
-        if (s->screen >= SCR_HOME && s->screen <= SCR_SETTINGS) {
+        pg = page_ops(s->screen);
+        if (pg) {
+            list_normalize(s);
             layout_list();
             reset_rows();
             set_list_title_meta(s);
-            if (s->screen == SCR_HOME)
-                draw_home(s);
-            else if (s->screen == SCR_NET)
-                draw_net(s);
-            else if (s->screen == SCR_SAVED)
-                draw_saved(s);
-            else if (s->screen == SCR_SERVICE)
-                draw_service(s);
-            else
-                draw_settings(s);
+            pg->draw(s);
         }
     }
     draw_bar(s);
@@ -1793,6 +2057,124 @@ static int scan_advance(WifiState *s)
     return 1;
 }
 
+/* ---------------- 帧泵：分步启动状态机 + 页内节流刷新 ---------------- */
+static int wifi_pump_enable(void)
+{
+    if (g_pump_on)
+        return 1;
+    if (a7c_ui_hook_add(A7C_HOOK_FRAME_PUMP, (void *)wifi_pump_cb, 0u) != 0)
+        return 0;
+    g_pump_on = 1u;
+    return 1;
+}
+
+static void wifi_pump_maybe_stop(void)
+{
+    if (!g_pump_on)
+        return;
+    if (g_active || g_start_pending || g_start_phase)
+        return;
+    (void)a7c_ui_hook_del(A7C_HOOK_FRAME_PUMP, (void *)wifi_pump_cb);
+    g_pump_on = 0u;
+}
+
+static void wifi_start_refresh_page(void)
+{
+    if (!g_active || !g_ws || !g_touch_ui)
+        return;
+    wifi_cache_invalidate();
+    wifi_sync_scope(g_ws, wifi_sync_mask_for(g_ws));
+    wifi_draw(g_touch_ui);
+}
+
+static void wifi_start_finish(int ok)
+{
+    g_start_phase = 0u;
+    if (ok) {
+        wifi_pm_guard_ensure();
+        if (g_active && g_ws)
+            set_notice(g_ws, wt(WT_RUNNING), NK_ACCENT);
+    } else if (g_active && g_ws) {
+        set_notice(g_ws, a7c_ui_text(ZVC_TXT_WIFI_ERR_FAIL), NK_ERROR);
+    }
+    wifi_start_refresh_page();
+    wifi_pump_maybe_stop();
+}
+
+static int wifi_start_schedule(u8 from_boot)
+{
+    if (g_start_pending || g_start_phase)
+        return 1;
+    g_start_pending = 1u;
+    g_start_wait = from_boot ? WIFI_BOOT_DELAY_TICKS : 0u;
+    if (!wifi_pump_enable()) {
+        /* 帧泵钩子不可用：退回同步 ensure，保证功能不失效。 */
+        int ok = wifi_embed_ensure();
+        g_start_pending = 0u;
+        wifi_start_finish(ok);
+        return ok;
+    }
+    return 1;
+}
+
+static void wifi_poll_active(void)
+{
+    WifiState *s = g_ws;
+    u32 old_seq, old_scan_seq, old_job_seq, old_flags;
+    int focus = 0;
+    if (!s || !g_active || g_start_pending || g_start_phase)
+        return;
+    if (s->modal != MODAL_NONE)
+        return;
+    if (!(s->scan_wait != 0u || job_busy(&s->snap) ||
+          s->screen == SCR_SERVICE))
+        return;
+    old_seq = s->snap.seq;
+    old_scan_seq = s->scan.seq;
+    old_job_seq = s->snap.job_seq;
+    old_flags = s->snap.flags;
+    wifi_sync_scope(s, wifi_sync_mask_for(s));
+    if (s->screen == SCR_NET)
+        focus = scan_advance(s);
+    if ((s->snap.seq != old_seq || s->scan.seq != old_scan_seq ||
+         s->snap.job_seq != old_job_seq || s->snap.flags != old_flags ||
+         focus) && g_touch_ui)
+        wifi_draw(g_touch_ui);
+}
+
+static void wifi_pump_cb(void)
+{
+    g_pump_ticks++;
+    if (g_start_pending) {
+        if (g_start_wait) {
+            g_start_wait--;
+        } else {
+            g_start_pending = 0u;
+            g_start_phase = 1u;
+            if (g_active && g_ws && g_touch_ui) {
+                set_notice(g_ws, wt(WT_STARTING), NK_ACCENT);
+                wifi_draw(g_touch_ui);
+            }
+        }
+        if (g_start_pending)
+            return; /* 等待延迟结束 */
+    }
+    if (g_start_phase == 1u) {
+        if (wifi_embed_prepare())
+            g_start_phase = 2u;
+        else
+            wifi_start_finish(0);
+        return;
+    }
+    if (g_start_phase == 2u) {
+        wifi_start_finish(wifi_embed_spawn());
+        return;
+    }
+    if ((g_pump_ticks % WIFI_POLL_TICKS) == 0u)
+        wifi_poll_active();
+    wifi_pump_maybe_stop();
+}
+
 static void net_auto_scan(WifiState *s)
 {
     if (!(s->snap.flags & A7C_WIFI_FLAG_ONLINE))
@@ -1808,15 +2190,15 @@ static void net_auto_scan(WifiState *s)
 
 static void pwd_ok(WifiState *s)
 {
-    if (s->pwd_row == 3u) {
-        if (s->pwd_col == 0u) {
+    if (s->kp_row == 3u) {
+        if (s->kp_col == 0u) {
             /* 返回：取消本次密码输入并回到网络列表（不退出模块）。 */
             s->modal = MODAL_NONE;
             s->pwd_len = 0u;
             s->pwd[0] = 0;
             return;
         }
-        if (s->pwd_col == 1u) {
+        if (s->kp_col == 1u) {
             if (s->pwd_sym == 0u)
                 s->pwd_shift = s->pwd_shift ? 0u : 1u;
             else if (s->pwd_sym == 1u)
@@ -1825,18 +2207,18 @@ static void pwd_ok(WifiState *s)
                 s->pwd_sym = 1u;
             return;
         }
-        if (s->pwd_col == 2u) {
+        if (s->kp_col == 2u) {
             s->pwd_sym = s->pwd_sym ? 0u : 1u;
             return;
         }
-        if (s->pwd_col == 3u) {
+        if (s->kp_col == 3u) {
             if (s->pwd_len < PWD_MAX) {
                 s->pwd[s->pwd_len++] = ' ';
                 s->pwd[s->pwd_len] = 0;
             }
             return;
         }
-        if (s->pwd_col == 4u) {
+        if (s->kp_col == 4u) {
             if (s->pwd_len > 0u) {
                 s->pwd_len--;
                 s->pwd[s->pwd_len] = 0;
@@ -1846,15 +2228,15 @@ static void pwd_ok(WifiState *s)
         {
             char cmd[256];
             if (s->pwd_len < 8u) {
-                set_notice(s, wt_id(WT_PWD_SHORT), NK_ERROR);
+                set_notice(s, wt(WT_PWD_SHORT), NK_ERROR);
                 return;
             }
             if (!(s->snap.flags & A7C_WIFI_FLAG_ONLINE)) {
-                set_notice(s, ZVC_TXT_WIFI_STOPPED, NK_ERROR);
+                set_notice(s, a7c_ui_text(ZVC_TXT_WIFI_STOPPED), NK_ERROR);
                 return;
             }
             if (job_busy(&s->snap)) {
-                set_notice(s, ZVC_TXT_WIFI_BUSY, NK_NEUTRAL);
+                set_notice(s, a7c_ui_text(ZVC_TXT_WIFI_BUSY), NK_NEUTRAL);
                 return;
             }
             if (!build_pwd_connect_cmd(cmd, (u32)sizeof cmd, s->pwd_ssid,
@@ -1870,7 +2252,7 @@ static void pwd_ok(WifiState *s)
     }
     {
         char tmp[4];
-        const char *tok = pwd_cell_text(s, s->pwd_row, s->pwd_col, tmp);
+        const char *tok = pwd_cell_text(s, s->kp_row, s->kp_col, tmp);
         char c = tok[0];
         if (c && s->pwd_len < PWD_MAX) {
             s->pwd[s->pwd_len++] = c;
@@ -1881,30 +2263,30 @@ static void pwd_ok(WifiState *s)
 
 static void port_ok(WifiState *s)
 {
-    if (s->port_row == 3u) {
-        if (s->port_col == 0u) {
+    if (s->kp_row == 3u) {
+        if (s->kp_col == 0u) {
             s->modal = MODAL_NONE;
             s->port_len = 0u;
             s->port[0] = 0;
             return;
         }
         if (s->port_len == 0u) {
-            set_notice(s, wt_id(WT_PORT_RANGE), NK_ERROR);
+            set_notice(s, wt(WT_PORT_RANGE), NK_ERROR);
             return;
         }
         {
             u32 v = port_value(s);
             if (v < 1u || v > 65535u) {
-                set_notice(s, wt_id(WT_PORT_RANGE), NK_ERROR);
+                set_notice(s, wt(WT_PORT_RANGE), NK_ERROR);
                 return;
             }
         }
         if (!(s->snap.flags & A7C_WIFI_FLAG_ONLINE)) {
-            set_notice(s, ZVC_TXT_WIFI_STOPPED, NK_ERROR);
+            set_notice(s, a7c_ui_text(ZVC_TXT_WIFI_STOPPED), NK_ERROR);
             return;
         }
         if (job_busy(&s->snap)) {
-            set_notice(s, ZVC_TXT_WIFI_BUSY, NK_NEUTRAL);
+            set_notice(s, a7c_ui_text(ZVC_TXT_WIFI_BUSY), NK_NEUTRAL);
             return;
         }
         {
@@ -1926,25 +2308,25 @@ static void port_ok(WifiState *s)
     }
     {
         char c = 0;
-        if (s->port_row == 0u) {
+        if (s->kp_row == 0u) {
             static const char *const k0[4] = {"1", "2", "3", "4"};
-            if (s->port_col < 4u)
-                c = k0[s->port_col][0];
-        } else if (s->port_row == 1u) {
+            if (s->kp_col < 4u)
+                c = k0[s->kp_col][0];
+        } else if (s->kp_row == 1u) {
             static const char *const k1[4] = {"5", "6", "7", "8"};
-            if (s->port_col < 4u)
-                c = k1[s->port_col][0];
-        } else if (s->port_row == 2u) {
-            if (s->port_col == 0u)
+            if (s->kp_col < 4u)
+                c = k1[s->kp_col][0];
+        } else if (s->kp_row == 2u) {
+            if (s->kp_col == 0u)
                 c = '9';
-            else if (s->port_col == 1u)
+            else if (s->kp_col == 1u)
                 c = '0';
-            else if (s->port_col == 2u) {
+            else if (s->kp_col == 2u) {
                 if (s->port_len > 0u) {
                     s->port_len--;
                     s->port[s->port_len] = 0;
                 }
-            } else if (s->port_col == 3u) {
+            } else if (s->kp_col == 3u) {
                 s->port_len = 0u;
                 s->port[0] = 0;
             }
@@ -1958,54 +2340,51 @@ static void port_ok(WifiState *s)
 
 static void home_ok(WifiState *s)
 {
-    u32 sel = clamp_u32(s->sel[SCR_HOME], 0u, 4u);
-    s->sel[SCR_HOME] = sel;
+    u32 sel;
+    list_normalize(s);
+    sel = s->sel[SCR_HOME];
     if (sel == 0u) {
         s->screen = SCR_NET;
         clear_confirm(s);
+        wifi_sync_scope(s, SYNC_STATUS | SYNC_SCAN | SYNC_PROF | SYNC_CONF);
         net_prefill(s);
-        wifi_sync(s);
         net_auto_scan(s);
     } else if (sel == 2u) {
         s->screen = SCR_SAVED;
         clear_confirm(s);
-        s->sel[SCR_SAVED] = clamp_u32(s->sel[SCR_SAVED], 0u,
-                                      prof_count(s) ? prof_count(s) - 1u : 0u);
+        list_normalize(s);
     } else if (sel == 3u) {
         s->screen = SCR_SERVICE;
         clear_confirm(s);
-        s->sel[SCR_SERVICE] = clamp_u32(s->sel[SCR_SERVICE], 0u, 3u);
+        list_normalize(s);
     } else if (sel == 4u) {
         s->screen = SCR_SETTINGS;
         clear_confirm(s);
-        s->sel[SCR_SETTINGS] = clamp_u32(s->sel[SCR_SETTINGS], 0u, 4u);
+        list_normalize(s);
     }
 }
 
 static void net_ok(WifiState *s)
 {
     u32 cnt = scan_count(s);
-    u32 sel = s->sel[SCR_NET];
+    u32 sel;
     const A7cWifiSnap *sn = &s->snap;
 
-    if (cnt == 0u)
-        sel = 0u;
-    else if (sel > cnt)
-        sel = cnt;
-    s->sel[SCR_NET] = sel;
+    list_normalize(s);
+    sel = s->sel[SCR_NET];
     if (!(sn->flags & A7C_WIFI_FLAG_ONLINE)) {
         clear_confirm(s);
-        set_notice(s, ZVC_TXT_WIFI_STOPPED, NK_ERROR);
+        set_notice(s, a7c_ui_text(ZVC_TXT_WIFI_STOPPED), NK_ERROR);
         return;
     }
     if (job_busy(sn)) {
         clear_confirm(s);
-        set_notice(s, ZVC_TXT_WIFI_BUSY, NK_NEUTRAL);
+        set_notice(s, a7c_ui_text(ZVC_TXT_WIFI_BUSY), NK_NEUTRAL);
         return;
     }
     if (wifi_disabled(s)) {
         clear_confirm(s);
-        set_notice(s, wt_id(WT_WIFI_OFF), NK_ERROR);
+        set_notice(s, wt(WT_WIFI_OFF), NK_ERROR);
         return;
     }
     if (sel == 0u) {
@@ -2025,7 +2404,7 @@ static void net_ok(WifiState *s)
         ent = &s->scan.items[ap];
         if (!ent->ssid[0]) {
             clear_confirm(s);
-            set_notice(s, ZVC_TXT_WIFI_NEED_PSK, NK_ERROR);
+            set_notice(s, a7c_ui_text(ZVC_TXT_WIFI_NEED_PSK), NK_ERROR);
             return;
         }
         connected_this = (sn->flags & A7C_WIFI_FLAG_CONNECTED) &&
@@ -2056,62 +2435,96 @@ static void net_ok(WifiState *s)
 static void saved_ok(WifiState *s)
 {
     u32 cnt = prof_count(s);
-    u32 sel = s->sel[SCR_SAVED];
+    u32 sel;
     char cmd[160];
     if (cnt == 0u)
         return;
-    if (sel >= cnt)
-        sel = cnt - 1u;
-    s->sel[SCR_SAVED] = sel;
+    list_normalize(s);
+    sel = s->sel[SCR_SAVED];
     if (!(s->snap.flags & A7C_WIFI_FLAG_ONLINE)) {
-        set_notice(s, ZVC_TXT_WIFI_STOPPED, NK_ERROR);
+        set_notice(s, a7c_ui_text(ZVC_TXT_WIFI_STOPPED), NK_ERROR);
         return;
     }
     if (job_busy(&s->snap)) {
-        set_notice(s, ZVC_TXT_WIFI_BUSY, NK_NEUTRAL);
+        set_notice(s, a7c_ui_text(ZVC_TXT_WIFI_BUSY), NK_NEUTRAL);
         return;
     }
     if (wifi_disabled(s)) {
-        set_notice(s, wt_id(WT_WIFI_OFF), NK_ERROR);
+        set_notice(s, wt(WT_WIFI_OFF), NK_ERROR);
         return;
     }
     if ((s->snap.flags & A7C_WIFI_FLAG_CONNECTED) && s->snap.ssid[0] &&
         s_eq(s->snap.ssid, s->profs.items[sel].ssid)) {
-        set_notice(s, ZVC_TXT_WIFI_CONNECTED, NK_NEUTRAL);
+        set_notice(s, a7c_ui_text(ZVC_TXT_WIFI_CONNECTED), NK_NEUTRAL);
         return;
     }
     if (build_connect_cmd(cmd, (u32)sizeof cmd, s->profs.items[sel].ssid))
         (void)wifi_send(s, cmd);
 }
 
+static void service_start(WifiState *s)
+{
+    if (!wifi_embed_set_enabled(1)) {
+        set_notice(s, a7c_ui_text(ZVC_TXT_WIFI_ERR_FAIL), NK_ERROR);
+        return;
+    }
+    /* 启动耗时操作交给 FRAME_PUMP 分步执行（prepare→spawn），先给出「启动中」反馈。 */
+    set_notice(s, wt(WT_STARTING), NK_ACCENT);
+    (void)wifi_start_schedule(0u);
+}
+
 static void service_ok(WifiState *s)
 {
-    u32 sel = clamp_u32(s->sel[SCR_SERVICE], 0u, 3u);
-    s->sel[SCR_SERVICE] = sel;
+    u32 sel;
+    int online = (s->snap.flags & A7C_WIFI_FLAG_ONLINE) != 0;
+    list_normalize(s);
+    sel = s->sel[SCR_SERVICE];
+    if (wifi_starting() && (sel == 0u || sel == 3u)) {
+        /* 启动分步进行中：保持「启动中」提示，不重复调度 */
+        set_notice(s, wt(WT_STARTING), NK_ACCENT);
+        return;
+    }
     if (sel == 0u) {
-        if (s->snap.flags & A7C_WIFI_FLAG_ONLINE) {
+        if (online) {
             if (wifi_embed_set_enabled(0)) {
                 wifi_embed_stop();
-                set_notice(s, ZVC_TXT_WIFI_STOPPED, NK_ACCENT);
-                wifi_sync(s);
+                wifi_cache_invalidate();
+                set_notice(s, a7c_ui_text(ZVC_TXT_WIFI_STOPPED), NK_ACCENT);
             }
         } else {
-            if (wifi_embed_set_enabled(1)) {
-                if (wifi_embed_ensure()) {
-                    wifi_pm_guard_ensure();
-                    set_notice(s, wt_id(WT_RUNNING), NK_ACCENT);
-                }
-                wifi_sync(s);
-            }
+            service_start(s);
         }
         return;
     }
+    if (!online && sel == 3u) {
+        /* 后端停止时「重启后台」等价于显式启动，避免无响应 */
+        service_start(s);
+        return;
+    }
+    if (sel == 4u && !(s->snap.flags & A7C_WIFI_FLAG_ONLINE)) {
+        /* 后端未运行也可切换「自动启动」：经 FS v2 直接原子写 wifi_shell.conf */
+        WifiBackend be;
+        u32 nv = s->conf.autostart ? 0u : 1u;
+        w_zero(&be, (u32)sizeof be);
+        (void)wifi_backend_open(&be);
+        if (!be.fs2 || !wifi_backend_write_conf(&be, s->rd, (u32)sizeof s->rd,
+                                                &s->conf, nv)) {
+            set_notice(s, a7c_ui_text(ZVC_TXT_WIFI_ERR_FAIL), NK_ERROR);
+            return;
+        }
+        if (nv)
+            (void)wifi_embed_set_enabled(1); /* 开启开机自启清除显式关闭标记 */
+        s->conf.autostart = nv;
+        wifi_cache_invalidate();
+        set_notice(s, a7c_ui_text(ZVC_TXT_WIFI_SAVED), NK_ACCENT);
+        return;
+    }
     if (!(s->snap.flags & A7C_WIFI_FLAG_ONLINE)) {
-        set_notice(s, ZVC_TXT_WIFI_STOPPED, NK_ERROR);
+        set_notice(s, a7c_ui_text(ZVC_TXT_WIFI_STOPPED), NK_ERROR);
         return;
     }
     if (job_busy(&s->snap)) {
-        set_notice(s, ZVC_TXT_WIFI_BUSY, NK_NEUTRAL);
+        set_notice(s, a7c_ui_text(ZVC_TXT_WIFI_BUSY), NK_NEUTRAL);
         return;
     }
     if (sel == 1u) {
@@ -2126,7 +2539,21 @@ static void service_ok(WifiState *s)
             (void)wifi_send(s, cmd);
         return;
     }
-    (void)wifi_send(s, "restart");
+    if (sel == 3u) {
+        (void)wifi_send(s, "restart");
+        return;
+    }
+    {
+        char cmd[64];
+        const char *nv = s->conf.autostart ? "0" : "1";
+        if (!build_set_cmd(cmd, (u32)sizeof cmd, "autostart", nv))
+            return;
+        if (wifi_send(s, cmd)) {
+            if (!s->conf.autostart)
+                (void)wifi_embed_set_enabled(1); /* 开启开机自启清除显式关闭标记 */
+            set_notice(s, a7c_ui_text(ZVC_TXT_WIFI_SAVED), NK_ACCENT);
+        }
+    }
 }
 
 static void settings_ok(WifiState *s)
@@ -2134,12 +2561,14 @@ static void settings_ok(WifiState *s)
     static const char *const keys[5] = {
         "allow_sleep", "auto_reconnect", "save_psk", "wifi_mgmt", "shell"
     };
-    u32 sel = clamp_u32(s->sel[SCR_SETTINGS], 0u, 4u);
-    const char *key = keys[sel];
+    u32 sel;
+    const char *key;
     u32 cur = 0u;
     const char *nv;
     char cmd[64];
-    s->sel[SCR_SETTINGS] = sel;
+    list_normalize(s);
+    sel = s->sel[SCR_SETTINGS];
+    key = keys[sel];
     if (sel == 0u)
         cur = s->conf.allow_sleep;
     else if (sel == 1u)
@@ -2151,61 +2580,39 @@ static void settings_ok(WifiState *s)
     else
         cur = s->conf.shell;
     if (!(s->snap.flags & A7C_WIFI_FLAG_ONLINE)) {
-        set_notice(s, ZVC_TXT_WIFI_STOPPED, NK_ERROR);
+        set_notice(s, a7c_ui_text(ZVC_TXT_WIFI_STOPPED), NK_ERROR);
         return;
     }
     if (job_busy(&s->snap)) {
-        set_notice(s, ZVC_TXT_WIFI_BUSY, NK_NEUTRAL);
+        set_notice(s, a7c_ui_text(ZVC_TXT_WIFI_BUSY), NK_NEUTRAL);
         return;
     }
     nv = cur ? "0" : "1";
     if (!build_set_cmd(cmd, (u32)sizeof cmd, key, nv))
         return;
     if (wifi_send(s, cmd)) {
-        set_notice(s, ZVC_TXT_WIFI_SAVED, NK_ACCENT);
-        wifi_sync(s);
+        set_notice(s, a7c_ui_text(ZVC_TXT_WIFI_SAVED), NK_ACCENT);
     }
 }
 
 static void handle_ok(WifiState *s)
 {
-    if (s->modal == MODAL_PWD) {
-        pwd_ok(s);
+    const WifiModalOps *mo = modal_ops(s->modal);
+    const WifiPageOps *pg;
+    if (mo) {
+        mo->ok(s);
         return;
     }
-    if (s->modal == MODAL_PORT) {
-        port_ok(s);
-        return;
-    }
-    switch (s->screen) {
-    case SCR_HOME:
-        home_ok(s);
-        break;
-    case SCR_NET:
-        net_ok(s);
-        break;
-    case SCR_SAVED:
-        saved_ok(s);
-        break;
-    case SCR_SERVICE:
-        service_ok(s);
-        break;
-    case SCR_SETTINGS:
-        settings_ok(s);
-        break;
-    default:
-        break;
-    }
+    pg = page_ops(s->screen);
+    if (pg && pg->ok)
+        pg->ok(s);
 }
 
 static void handle_left(WifiState *s)
 {
-    if (s->modal == MODAL_PWD) {
-        pwd_move_h(s, 0);
-        return;
-    }
-    if (s->modal == MODAL_PORT) {
-        port_move_h(s, 0);
+    const WifiModalOps *mo = modal_ops(s->modal);
+    if (mo) {
+        mo->move_h(s, 0);
         return;
     }
     if (s->screen != SCR_HOME)
@@ -2214,93 +2621,21 @@ static void handle_left(WifiState *s)
 
 static void handle_right(WifiState *s)
 {
-    if (s->modal == MODAL_PWD) {
-        pwd_move_h(s, 1);
-        return;
-    }
-    if (s->modal == MODAL_PORT) {
-        port_move_h(s, 1);
+    const WifiModalOps *mo = modal_ops(s->modal);
+    if (mo) {
+        mo->move_h(s, 1);
         return;
     }
 }
 
 static void handle_ud(WifiState *s, int up)
 {
-    if (s->modal == MODAL_PWD) {
-        pwd_move_v(s, !up);
+    const WifiModalOps *mo = modal_ops(s->modal);
+    if (mo) {
+        mo->move_v(s, !up);
         return;
     }
-    if (s->modal == MODAL_PORT) {
-        port_move_v(s, !up);
-        return;
-    }
-    switch (s->screen) {
-    case SCR_HOME: {
-        u32 sel = clamp_u32(s->sel[SCR_HOME], 0u, 4u);
-        if (up) {
-            if (sel > 0u)
-                sel--;
-        } else if (sel < 4u) {
-            sel++;
-        }
-        s->sel[SCR_HOME] = sel;
-        break;
-    }
-    case SCR_NET: {
-        u32 cnt = scan_count(s);
-        u32 sel = s->sel[SCR_NET];
-        if (cnt == 0u)
-            sel = 0u;
-        else if (sel > cnt)
-            sel = cnt;
-        if (up) {
-            if (sel > 0u)
-                sel--;
-        } else if (sel < cnt) {
-            sel++;
-        }
-        s->sel[SCR_NET] = sel;
-        break;
-    }
-    case SCR_SAVED: {
-        u32 cnt = prof_count(s);
-        u32 sel = s->sel[SCR_SAVED];
-        if (cnt == 0u)
-            sel = 0u;
-        else if (sel >= cnt)
-            sel = cnt - 1u;
-        if (up) {
-            if (sel > 0u)
-                sel--;
-        } else if (cnt > 0u && sel + 1u < cnt) {
-            sel++;
-        }
-        s->sel[SCR_SAVED] = sel;
-        break;
-    }
-    case SCR_SERVICE: {
-        u32 sel = clamp_u32(s->sel[SCR_SERVICE], 0u, 3u);
-        if (up) {
-            if (sel > 0u)
-                sel--;
-        } else if (sel < 3u) {
-            sel++;
-        }
-        s->sel[SCR_SERVICE] = sel;
-        break;
-    }
-    default: {
-        u32 sel = clamp_u32(s->sel[SCR_SETTINGS], 0u, 4u);
-        if (up) {
-            if (sel > 0u)
-                sel--;
-        } else if (sel < 4u) {
-            sel++;
-        }
-        s->sel[SCR_SETTINGS] = sel;
-        break;
-    }
-    }
+    list_move(s, up);
 }
 
 static void handle_refresh(WifiState *s)
@@ -2309,12 +2644,12 @@ static void handle_refresh(WifiState *s)
     clear_confirm(s);
     /* 刷新/拨轮只做同步重绘：
      * - 扫描仅由网络页行 0 OK 或进入网络页时的一次自动扫描触发，避免高频 REFRESH/DIAL 重扫；
-     * - 后台默认不启动，刷新也不再自动 ensure/拉起后端；仅后台服务页行 0 OK 启动。 */
+     * - 后台默认不启动且刷新不自动拉起（「开机自启」仅在冷开机 a7c_mod_init 生效）。 */
 }
 
 /* ---------------- 触屏（A7C_HOOK_TOUCH；PAGE 全屏自绘页） ---------------- */
-static int touch_to_pwd_key(const WifiState *s, int16_t x, int16_t y, u32 *row,
-                            u32 *col)
+static int pwd_hit(const WifiState *s, int16_t x, int16_t y, u32 *row,
+                   u32 *col)
 {
     u32 r;
     u32 c = 0u;
@@ -2352,10 +2687,12 @@ static int touch_to_pwd_key(const WifiState *s, int16_t x, int16_t y, u32 *row,
     return 1;
 }
 
-static int touch_to_port_key(int16_t x, int16_t y, u32 *row, u32 *col)
+static int port_hit(const WifiState *s, int16_t x, int16_t y, u32 *row,
+                    u32 *col)
 {
     u32 r;
     u32 c;
+    (void)s;
     if (x < (int16_t)PWD_GRID_X || x >= (int16_t)(PWD_GRID_X + PWD_GRID_W))
         return 0;
     if (y >= (int16_t)PWD_ROW0_Y &&
@@ -2400,90 +2737,10 @@ static int touch_to_row(int16_t x, int16_t y, u32 *row)
     return 0;
 }
 
-static int touch_row_valid(const WifiState *s, u32 r)
-{
-    if (r >= WIFI_ROWS)
-        return 0;
-    if (s->screen == SCR_HOME)
-        return r < 5u;
-    if (s->screen == SCR_NET) {
-        u32 cnt = scan_count(s);
-        if (r == 0u)
-            return 1u;
-        if (cnt == 0u)
-            return 0u;
-        return (net_win_start(cnt, s->sel[SCR_NET]) + (r - 1u)) < cnt;
-    }
-    if (s->screen == SCR_SAVED) {
-        u32 cnt = prof_count(s);
-        if (cnt == 0u)
-            return 0u;
-        return (saved_win_start(cnt, s->sel[SCR_SAVED]) + r) < cnt;
-    }
-    if (s->screen == SCR_SERVICE)
-        return r < 4u;
-    if (s->screen == SCR_SETTINGS)
-        return r < 5u;
-    return 0;
-}
-
-static int touch_set_row(WifiState *s, u32 r)
-{
-    if (s->screen == SCR_HOME) {
-        if (r >= 5u)
-            return 0;
-        s->sel[SCR_HOME] = r;
-        return 1;
-    }
-    if (s->screen == SCR_NET) {
-        u32 cnt = scan_count(s);
-        u32 nsel;
-        if (r == 0u) {
-            nsel = 0u;
-        } else {
-            u32 start = net_win_start(cnt, s->sel[SCR_NET]);
-            u32 idx = start + (r - 1u);
-            if (cnt == 0u || idx >= cnt)
-                return 0;
-            nsel = idx + 1u;
-        }
-        if (nsel != s->sel[SCR_NET]) {
-            s->sel[SCR_NET] = nsel;
-            clear_confirm(s);
-        }
-        return 1;
-    }
-    if (s->screen == SCR_SAVED) {
-        u32 cnt = prof_count(s);
-        u32 start;
-        u32 idx;
-        if (cnt == 0u)
-            return 0;
-        start = saved_win_start(cnt, s->sel[SCR_SAVED]);
-        idx = start + r;
-        if (idx >= cnt)
-            return 0;
-        s->sel[SCR_SAVED] = idx;
-        return 1;
-    }
-    if (s->screen == SCR_SERVICE) {
-        if (r >= 4u)
-            return 0;
-        s->sel[SCR_SERVICE] = r;
-        return 1;
-    }
-    if (s->screen == SCR_SETTINGS) {
-        if (r >= 5u)
-            return 0;
-        s->sel[SCR_SETTINGS] = r;
-        return 1;
-    }
-    return 0;
-}
-
 static int32_t wifi_touch(const ZvcUiTouchEvent *ev, uint32_t arg)
 {
     WifiState *s = g_ws;
+    const WifiModalOps *mo;
     (void)arg;
     if (!ev || !s || !g_active || g_built != 1u || !g_touch_ui)
         return 0;
@@ -2493,30 +2750,15 @@ static int32_t wifi_touch(const ZvcUiTouchEvent *ev, uint32_t arg)
         return 1;
     }
 
+    mo = modal_ops(s->modal);
     if (ev->phase == ZVC_UI_TOUCH_DOWN) {
         g_touch_kind = 0u;
-        if (s->modal == MODAL_PWD) {
+        if (mo) {
             u32 r, c;
-            if (touch_to_pwd_key(s, ev->x, ev->y, &r, &c)) {
-                s->pwd_row = r;
-                s->pwd_col = c;
-                s->pwd_cols[r] = (u8)c;
-                g_touch_kind = 1u;
-                g_touch_row = r;
-                g_touch_col = c;
-                wifi_draw(g_touch_ui);
-                return 1;
-            }
-            if (ev->y >= (int16_t)PWD_BOX_Y &&
-                ev->y < (int16_t)(PWD_ACT_Y + PWD_ACT_H))
-                return 1;
-            return 0;
-        }
-        if (s->modal == MODAL_PORT) {
-            u32 r, c;
-            if (touch_to_port_key(ev->x, ev->y, &r, &c)) {
-                s->port_row = r;
-                s->port_col = c;
+            if (mo->hit(s, ev->x, ev->y, &r, &c)) {
+                s->kp_row = r;
+                s->kp_col = c;
+                s->kp_mem[r] = (u8)c;
                 g_touch_kind = 1u;
                 g_touch_row = r;
                 g_touch_col = c;
@@ -2537,8 +2779,7 @@ static int32_t wifi_touch(const ZvcUiTouchEvent *ev, uint32_t arg)
         }
         {
             u32 r;
-            if (touch_to_row(ev->x, ev->y, &r) && touch_row_valid(s, r) &&
-                touch_set_row(s, r)) {
+            if (touch_to_row(ev->x, ev->y, &r) && list_pick_row(s, r)) {
                 g_touch_kind = 2u;
                 g_touch_row = r;
                 wifi_draw(g_touch_ui);
@@ -2555,32 +2796,17 @@ static int32_t wifi_touch(const ZvcUiTouchEvent *ev, uint32_t arg)
             return kind ? 1 : 0;
         if (kind == 1u) {
             u32 r, c;
-            if (s->modal == MODAL_PWD) {
-                if (!touch_to_pwd_key(s, ev->x, ev->y, &r, &c))
-                    return 1;
-                s->pwd_row = r;
-                s->pwd_col = c;
-                s->pwd_cols[r] = (u8)c;
-                if (r != g_touch_row || c != g_touch_col) {
-                    wifi_draw(g_touch_ui);
-                    return 1;
-                }
-                (void)wifi_action(g_touch_ui, ZVC_UI_KEY_OK);
+            if (!mo || !mo->hit(s, ev->x, ev->y, &r, &c))
+                return mo ? 1 : 0;
+            s->kp_row = r;
+            s->kp_col = c;
+            s->kp_mem[r] = (u8)c;
+            if (r != g_touch_row || c != g_touch_col) {
+                wifi_draw(g_touch_ui);
                 return 1;
             }
-            if (s->modal == MODAL_PORT) {
-                if (!touch_to_port_key(ev->x, ev->y, &r, &c))
-                    return 1;
-                s->port_row = r;
-                s->port_col = c;
-                if (r != g_touch_row || c != g_touch_col) {
-                    wifi_draw(g_touch_ui);
-                    return 1;
-                }
-                (void)wifi_action(g_touch_ui, ZVC_UI_KEY_OK);
-                return 1;
-            }
-            return 0;
+            (void)wifi_action(g_touch_ui, ZVC_UI_KEY_OK);
+            return 1;
         }
         if (kind == 2u) {
             if (s->modal != MODAL_NONE)
@@ -2620,8 +2846,6 @@ static int wifi_ui_build(ZvcUi *ui)
         g_built = 2u;
         return 0;
     }
-    wifi_texts_init();
-
     zvc_ui_panel_init_i(&g_ly, w_panel(WP_BG), 0u, 0u, ZVC_UI_SCREEN_W,
                         ZVC_UI_SCREEN_H, ZVC_UI_COLOR_BG);
     zvc_ui_panel_init_i(&g_ly, w_panel(WP_ACCENT), UI_X, 14u, 6u, 28u,
@@ -2677,7 +2901,6 @@ static int32_t wifi_enter(ZvcUi *ui, uint32_t route)
     (void)route;
     if (g_active)
         return 0;
-    wifi_texts_init();
     if (!wifi_ui_build(ui))
         return 0;
     st = (WifiState *)a7c_ui_mem_alloc((u32)sizeof(WifiState), 8u);
@@ -2691,14 +2914,25 @@ static int32_t wifi_enter(ZvcUi *ui, uint32_t route)
     st->screen = SCR_HOME;
     st->modal = MODAL_NONE;
     st->confirm_idx = CONFIRM_NONE;
-    /* 后台默认不启动：进入页面只同步只读快照，不自动解压/拉起后端；
-     * 由后台服务页行 0 OK 显式启动（启动后 60s 未连接后端会自行关闭）。 */
+    /* 后台默认不启动：进入页面只同步只读快照，不自动解压/拉起；
+     * 手动启动入口为后台服务页行 0 OK；「开机自启」由首次装载时的 a7c_mod_init
+     * 处理（延迟到帧泵分步执行）。 */
     wifi_pm_guard_ensure();
-    wifi_sync(st);
+    wifi_cache_invalidate();
+    wifi_sync_scope(st, wifi_sync_mask_for(st));
     g_active = 1u;
     zvc_ui_layer_show(g_ly.layer);
     g_touch_ui = ui;
-    (void)a7c_ui_hook_add(A7C_HOOK_TOUCH, (void *)wifi_touch, 0u);
+    if (a7c_ui_hook_add(A7C_HOOK_TOUCH, (void *)wifi_touch, 0u) != 0) {
+        /* 触屏注册失败：按 enter 失败处理，回收本次会话状态（核心不会调用 leave）。 */
+        zvc_ui_layer_hide(g_ly.layer);
+        g_touch_ui = 0;
+        g_touch_kind = 0u;
+        g_ws = 0;
+        g_active = 0u;
+        return 0;
+    }
+    (void)wifi_pump_enable(); /* 页内节流刷新；注册失败不影响基本交互 */
     wifi_draw(ui);
     return 1;
 }
@@ -2709,19 +2943,24 @@ static int32_t wifi_action(ZvcUi *ui, ZvcUiKey key)
     if (!st || !g_active)
         return 0;
     if (key == ZVC_UI_KEY_REFRESH_PASS) {
-        wifi_sync(st);
+        wifi_sync_scope(st, wifi_sync_mask_for(st));
         wifi_draw(ui);
         return 0;
     }
-    wifi_sync(st);
-    if (scan_advance(st)) {
-        if (key == ZVC_UI_KEY_UP || key == ZVC_UI_KEY_DOWN ||
-            key == ZVC_UI_KEY_OK) {
-            /* 扫描完成：焦点自动落到已连接/首个 AP，本次方向/确认键不再触发重扫 */
-            clear_notice(st);
-            clear_confirm(st);
-            wifi_draw(ui);
-            return 1;
+    if (key != ZVC_UI_KEY_REFRESH && key != ZVC_UI_KEY_DIAL) {
+        wifi_sync_scope(st, wifi_sync_mask_for(st));
+        if (st->modal == MODAL_NONE)
+            list_normalize(st);
+        if (st->screen == SCR_NET && st->modal == MODAL_NONE &&
+            scan_advance(st)) {
+            if (key == ZVC_UI_KEY_UP || key == ZVC_UI_KEY_DOWN ||
+                key == ZVC_UI_KEY_OK) {
+                /* 扫描完成：焦点自动落到已连接/首个 AP，本次方向/确认键不再触发重扫 */
+                clear_notice(st);
+                clear_confirm(st);
+                wifi_draw(ui);
+                return 1;
+            }
         }
     }
 
@@ -2743,13 +2982,18 @@ static int32_t wifi_action(ZvcUi *ui, ZvcUiKey key)
     case ZVC_UI_KEY_OK:
         clear_notice(st);
         handle_ok(st);
-        wifi_sync(st);
+        /* 页面/模态可能在 handle_ok 中变化：按新状态同步一次（不再在 handler 内重复同步）。 */
+        wifi_sync_scope(st, wifi_sync_mask_for(st));
         wifi_draw(ui);
         return 1;
     case ZVC_UI_KEY_REFRESH:
     case ZVC_UI_KEY_DIAL:
         handle_refresh(st);
-        wifi_sync(st);
+        wifi_sync_scope(st, wifi_sync_mask_for(st));
+        if (st->screen == SCR_NET && st->modal == MODAL_NONE) {
+            list_normalize(st);
+            (void)scan_advance(st);
+        }
         wifi_draw(ui);
         return 1;
     default:
@@ -2766,12 +3010,35 @@ static int32_t wifi_leave(ZvcUi *ui)
     g_touch_kind = 0u;
     if (!g_active)
         return (int32_t)ZVC_UI_LEAVE_CLOSE_TO_TAB7;
-    if (g_ws)
-        wifi_sync(g_ws);
     zvc_ui_layer_hide(g_ly.layer);
     g_active = 0u;
     g_ws = 0;
+    wifi_pump_maybe_stop();
     return (int32_t)ZVC_UI_LEAVE_CLOSE_TO_TAB7;
+}
+
+/* 首次进入菜单加载 boot 模块时由装载器调用：配置 autostart=1 时安装休眠保护钩子
+ * 并预约帧泵分步拉起后端（延迟 WIFI_BOOT_DELAY_TICKS 帧，避免阻塞首帧）；默认
+ * autostart=0 不启动；显式关闭标记 daemon_off 仍由 wifi_embed 检查拦截。
+ * 注意：A7C deferred preload 下本函数在首次使用菜单 UI 时触发，不是上电瞬间。 */
+__attribute__((visibility("default")))
+int32_t a7c_mod_init(void)
+{
+    WifiBackend be;
+    A7cWifiConf c;
+    char rd[512];
+    w_zero(&be, (u32)sizeof be);
+    w_zero(&c, (u32)sizeof c);
+    if (!wifi_backend_open(&be))
+        return 0;
+    if (wifi_backend_config(&be, rd, (u32)sizeof rd, &c) != A7C_WIFI_OK ||
+        !c.autostart)
+        return 0;
+    /* 开机自启=开 具有最高优先级：清除旧版「后台服务=关」持久标记后拉起 */
+    (void)wifi_embed_set_enabled(1);
+    wifi_pm_guard_ensure();
+    (void)wifi_start_schedule(1u);
+    return 0;
 }
 
 const A7cUiModule zvc_mod_wifi_shell = {

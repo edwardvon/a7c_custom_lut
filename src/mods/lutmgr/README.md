@@ -14,7 +14,7 @@
 | 加载策略 | **on_demand**（`flags=0`，无常驻 `a7c_mod_init`）；首次打开菜单 `ensure_loaded()` 时装载 |
 | page7 入口 | 「LUT管理」`PAGE`，`route=0`，order=20（同时进入 hub 的 PAGE 模块列表） |
 | Host ABI | 7（`required_abi=7`）；服务依赖 FS v2 / SD v1 / MEM v1 |
-| 资源 | `ram_budget=12288`，span 57344，重定位 11；当前容器 27964 B，md5 `5c6dbca7c8fa6cc0c7783787f1efe527` |
+| 资源 | `ram_budget=12288`，span 57344，重定位 11；当前容器 60920 B，md5 `1be370b2e0861738113f4c4a7cd8d305` |
 | 控件预算 | 16 Panel + 21 Label（四代新菜单风格） |
 
 ## 文件职责

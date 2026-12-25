@@ -12,7 +12,6 @@
 #include "../src/host_svc/a7c_ui_svc.h"
 
 /* ---------------- 链接桩 ---------------- */
-static int g_lang_mode = ZVC_LANG_ZH_CN;
 static int g_pool_alloc_calls;
 static int g_pool_alloc_fail;
 
@@ -82,7 +81,6 @@ const char *zvc_sd_lang_text(uint32_t id)
     snprintf(b, sizeof(b), "S%u", (unsigned)id);
     return b;
 }
-int zvc_lang_mode(void) { return g_lang_mode; }
 
 /* ---------------- 业务服务组（pack/lv）桩 ---------------- */
 ZvcUiRouteState zvc_ui_route_state;
@@ -1274,29 +1272,22 @@ static int t_arena(int argc, char **argv)
     return 0;
 }
 /* ---------------- services: 标题 ---------------- */
-static char g_t_cn[64][8], g_t_tw[64][8], g_t_en[64][8];
+static char g_t_cn[64][8];
 
 static int t_titles(int argc, char **argv)
 {
     (void)argc; (void)argv;
-    CHECK(a7c_ui_title_register(0, "x", "y") == A7C_UI_TITLE_FAIL);
-    CHECK(a7c_ui_title_register("x", 0, "y") == A7C_UI_TITLE_FAIL);
-    CHECK(a7c_ui_title_register("x", "y", 0) == A7C_UI_TITLE_FAIL);
-    uint32_t id = a7c_ui_title_register("cn0", "tw0", "en0");
+    CHECK(a7c_ui_title_register(0) == A7C_UI_TITLE_FAIL);
+    uint32_t id = a7c_ui_title_register("cn0");
     CHECK(id == (uint32_t)ZVC_TXT_COUNT);
-    CHECK(a7c_ui_title_register("cn0", "tw0", "en0") == id); /* 去重 */
-    uint32_t id1 = a7c_ui_title_register("cn1", "tw1", "en1");
+    CHECK(a7c_ui_title_register("cn0") == id); /* 去重 */
+    uint32_t id1 = a7c_ui_title_register("cn1");
     CHECK(id1 == id + 1u);
     CHECK(a7c_ui_title_valid(id) == 1);
     CHECK(a7c_ui_title_valid(id1) == 1);
     CHECK(a7c_ui_title_valid(id1 + 1u) == 0);
     CHECK(a7c_ui_title_valid(0u) == 1);
-    g_lang_mode = ZVC_LANG_ZH_CN;
     CHECK(strcmp(a7c_ui_text(id), "cn0") == 0);
-    g_lang_mode = ZVC_LANG_ZH_TW;
-    CHECK(strcmp(a7c_ui_text(id), "tw0") == 0);
-    g_lang_mode = 0;
-    CHECK(strcmp(a7c_ui_text(id), "en0") == 0);
     CHECK(strcmp(a7c_ui_text(7u), "S7") == 0); /* 静态文案 */
     CHECK(strcmp(a7c_ui_text(id1 + 1u), "") == 0);
 
@@ -1305,12 +1296,9 @@ static int t_titles(int argc, char **argv)
     dev_owner_begin(0, tok, 0);
     for (uint32_t i = 0; i < A7C_TITLE_MAX - 2u; i++) {
         snprintf(g_t_cn[i], sizeof(g_t_cn[i]), "c%u", (unsigned)i);
-        snprintf(g_t_tw[i], sizeof(g_t_tw[i]), "t%u", (unsigned)i);
-        snprintf(g_t_en[i], sizeof(g_t_en[i]), "e%u", (unsigned)i);
-        CHECK(a7c_ui_title_register(g_t_cn[i], g_t_tw[i], g_t_en[i]) !=
-              A7C_UI_TITLE_FAIL);
+        CHECK(a7c_ui_title_register(g_t_cn[i]) != A7C_UI_TITLE_FAIL);
     }
-    CHECK(a7c_ui_title_register("over", "over", "over") == A7C_UI_TITLE_FAIL);
+    CHECK(a7c_ui_title_register("over") == A7C_UI_TITLE_FAIL);
     dev_owner_end(0);
     CHECK(a7c_ui_title_valid(id) == 1); /* 他人 owner 不受影响 */
     dev_owner_rollback(0, tok);
@@ -1322,7 +1310,7 @@ static int t_titles(int argc, char **argv)
     const A7cUiModule *m = mk_mod("ttl_m");
     const void *tok2 = (const void *)0x2220;
     dev_owner_begin(0, tok2, 0);
-    uint32_t idm = a7c_ui_title_register("mcn", "mtw", "men");
+    uint32_t idm = a7c_ui_title_register("mcn");
     CHECK(idm == (uint32_t)ZVC_TXT_COUNT + 2u); /* 复用首个空闲槽，id1 等既有 ID 不位移 */
     CHECK(a7c_ui_title_valid(id1) == 1);
     dev_owner_end(0);
@@ -1338,10 +1326,10 @@ static int t_titles(int argc, char **argv)
 }
 
 /* ---------------- services: 钩子 ---------------- */
-static int g_cb_order[8];
-static uint32_t g_cb_args[8];
+static int g_cb_order[16];
+static uint32_t g_cb_args[16];
 static int g_cb_n;
-static int32_t g_cb_ret[8];
+static int32_t g_cb_ret[16];
 static uint32_t g_owner_title;
 
 #define DEF_HOOK_CB(n) \
@@ -1361,6 +1349,14 @@ DEF_HOOK_CB(4)
 DEF_HOOK_CB(5)
 DEF_HOOK_CB(6)
 DEF_HOOK_CB(7)
+DEF_HOOK_CB(8)
+DEF_HOOK_CB(9)
+DEF_HOOK_CB(10)
+DEF_HOOK_CB(11)
+DEF_HOOK_CB(12)
+DEF_HOOK_CB(13)
+DEF_HOOK_CB(14)
+DEF_HOOK_CB(15)
 
 static int32_t hook_owner_cb(uint32_t a, uint32_t b, uint32_t c, uint32_t arg)
 {
@@ -1368,7 +1364,7 @@ static int32_t hook_owner_cb(uint32_t a, uint32_t b, uint32_t c, uint32_t arg)
     g_cb_order[g_cb_n] = 9;
     g_cb_args[g_cb_n] = 0u;
     g_cb_n++;
-    g_owner_title = a7c_ui_title_register("hcn", "htw", "hen");
+    g_owner_title = a7c_ui_title_register("hcn");
     return 0;
 }
 
@@ -1387,12 +1383,19 @@ static int t_hooks(int argc, char **argv)
     CHECK(a7c_ui_hook_add(A7C_HOOK_EVT_PUSH, 0, 0u) == -1);
     CHECK(a7c_ui_hook_add(0u, (void *)hook_cb0, 0u) == -1);
     CHECK(a7c_ui_hook_add(9u, (void *)hook_cb0, 0u) == -1);
+    const A7cUiModule *hm = mk_mod("hook_mod");
+    a7c_ui_owner_enter(hm);
     {
         int32_t out = 0;
         CHECK(a7c_ui_hook_add(A7C_HOOK_VIEW_ACTION, (void *)hook_cb0, 3u) == 0);
         g_cb_ret[0] = 5;
+        a7c_ui_services_set_current(hm);
         CHECK(a7c_ui_hooks_view_call(A7C_HOOK_VIEW_ACTION, 1u, 2u, 3u, &out) == 1);
         CHECK(out == 5 && g_cb_n == 1 && g_cb_args[0] == 3u);
+        /* 无活跃模块时 VIEW 钩子不广播 */
+        a7c_ui_services_set_current(0);
+        out = 0;
+        CHECK(a7c_ui_hooks_view_call(A7C_HOOK_VIEW_ACTION, 1u, 2u, 3u, &out) == 0);
         CHECK(a7c_ui_hook_del(A7C_HOOK_VIEW_ACTION, (void *)hook_cb0) == 0);
         g_cb_ret[0] = 0;
         cb_reset();
@@ -1455,19 +1458,28 @@ static int t_hooks(int argc, char **argv)
     CHECK(g_cb_order[0] == 3 && g_cb_args[0] == 44u);
     CHECK(g_cb_order[1] == 4 && g_cb_args[1] == 55u);
 
-    /* 无 owner 可删有 owner 节点；删除不存在返回 -1 */
+    /* 无 owner 上下文拒绝删除；错误 owner 拒绝；正确 owner 可删 */
+    a7c_ui_owner_leave();
+    CHECK(a7c_ui_hook_del(A7C_HOOK_EVT_PUSH, (void *)hook_cb2) == -1);
+    a7c_ui_owner_enter(hm);
     CHECK(a7c_ui_hook_del(A7C_HOOK_EVT_PUSH, (void *)hook_cb2) == 0);
     CHECK(a7c_ui_hook_del(A7C_HOOK_EVT_PUSH, (void *)hook_cb2) == -1);
     CHECK(a7c_ui_hook_del(A7C_HOOK_EVT_PUSH, 0) == -1);
 
-    /* 上限 8：先清掉 pump 两个节点，剩 evt cb0/cb1 */
+    /* 上限 A7C_HOOK_MAX：先清掉 pump 两个节点，剩 evt cb0/cb1 */
+    dev_owner_begin(0, tokC, 0);
     CHECK(a7c_ui_hook_del(A7C_HOOK_FRAME_PUMP, (void *)hook_cb3) == 0);
     CHECK(a7c_ui_hook_del(A7C_HOOK_FRAME_PUMP, (void *)hook_cb4) == 0);
+    dev_owner_end(0);
     CHECK(g_hook_count == 2);
     {
-        void *fns[6] = {(void *)hook_cb2, (void *)hook_cb3, (void *)hook_cb4,
-                        (void *)hook_cb5, (void *)hook_cb6, (void *)hook_cb7};
-        for (int i = 0; i < 6; i++)
+        void *fns[14] = {(void *)hook_cb2, (void *)hook_cb3, (void *)hook_cb4,
+                         (void *)hook_cb5, (void *)hook_cb6, (void *)hook_cb7,
+                         (void *)hook_cb8, (void *)hook_cb9, (void *)hook_cb10,
+                         (void *)hook_cb11, (void *)hook_cb12,
+                         (void *)hook_cb13, (void *)hook_cb14,
+                         (void *)hook_cb15};
+        for (int i = 0; i < 14; i++)
             CHECK(a7c_ui_hook_add(A7C_HOOK_EVT_PUSH, fns[i], (uint32_t)i) == 0);
     }
     CHECK(g_hook_count == A7C_HOOK_MAX);
@@ -1506,8 +1518,11 @@ static int t_touch(int argc, char **argv)
     g_touch_cb_n = 0;
     g_touch_cb_ret = 0;
     memset(&g_touch_last, 0, sizeof(g_touch_last));
+    const A7cUiModule *mod_a = mk_mod("touch_a");
+    const A7cUiModule *mod_b = mk_mod("touch_b");
     CHECK(!a7c_ui_hooks_touch_active());
     g_pump_install_calls = 0;
+    a7c_ui_owner_enter(mod_a);
     CHECK(a7c_ui_hook_add(A7C_HOOK_TOUCH, (void *)touch_cb0, 77u) == 0);
     CHECK(g_pump_install_calls == 1);
     CHECK(a7c_ui_hooks_touch_active());
@@ -1516,6 +1531,7 @@ static int t_touch(int argc, char **argv)
     memset(&ev, 0, sizeof(ev));
     ev.phase = ZVC_UI_TOUCH_DOWN;
     ev.x = 100; ev.y = 200; ev.sx = 100; ev.sy = 200;
+    a7c_ui_services_set_current(mod_a);
     CHECK(a7c_ui_hooks_touch_dispatch(&ev) == 0);
     CHECK(g_touch_cb_n == 1 && g_touch_cb_arg == 77u);
     CHECK(g_touch_last.phase == ZVC_UI_TOUCH_DOWN &&
@@ -1536,22 +1552,30 @@ static int t_touch(int argc, char **argv)
     /* 只向当前活跃模块的 owner 节点分发 */
     CHECK(a7c_ui_hook_del(A7C_HOOK_TOUCH, (void *)touch_cb0) == 0);
     CHECK(a7c_ui_hook_del(A7C_HOOK_TOUCH, (void *)touch_cb1) == 0);
+    a7c_ui_owner_leave();
     const void *tok = (const void *)0xA5A5u;
     dev_owner_begin(0, tok, 0);
     CHECK(a7c_ui_hook_add(A7C_HOOK_TOUCH, (void *)touch_cb1, 99u) == 0);
     dev_owner_end(0);
-    const A7cUiModule *mod_a = mk_mod("touch_a");
-    const A7cUiModule *mod_b = mk_mod("touch_b");
     a7c_ui_services_set_current(mod_a);
     g_touch_cb_n = 0;
     CHECK(a7c_ui_hooks_touch_dispatch(&ev) == 0);
     CHECK(g_touch_cb_n == 0); /* owner 不匹配，被过滤 */
+    a7c_ui_services_set_current(mod_b);
+    CHECK(a7c_ui_hooks_touch_dispatch(&ev) == 0);
+    CHECK(g_touch_cb_n == 0);
+    /* 无活跃模块时不广播到其它 owner 节点 */
     a7c_ui_services_set_current(0);
     CHECK(a7c_ui_hooks_touch_dispatch(&ev) == 0);
+    CHECK(g_touch_cb_n == 0);
+    /* 匹配 owner 时正常分发 */
+    a7c_ui_services_set_current((const A7cUiModule *)tok);
+    CHECK(a7c_ui_hooks_touch_dispatch(&ev) == 0);
     CHECK(g_touch_cb_n == 10);
-    a7c_ui_services_set_current(mod_b);
     /* 归零并清理 */
+    dev_owner_begin(0, tok, 0);
     CHECK(a7c_ui_hook_del(A7C_HOOK_TOUCH, (void *)touch_cb1) == 0);
+    dev_owner_end(0);
     a7c_ui_services_set_current(0);
     CHECK(!a7c_ui_hooks_touch_active());
     printf("touch ok\n");
@@ -1599,7 +1623,9 @@ static int t_pool(int argc, char **argv)
     a7c_ui_pool_release(m2);
     CHECK(g_pool_total == 0u);
 
-    /* 全局 120K（48 Panel + 96 Label = 122880 B）上限 */
+    /* 全局上限：模块预算 48P+96L + 核心命令页预留 5P+14L = 53P+110L */
+    const uint32_t pool_cap =
+        ZVC_UI_BYTES(ZVC_UI_MAX_PANELS, ZVC_UI_MAX_LABELS);
     const A7cUiModule *b0 = mk_big("big_0");
     const A7cUiModule *b1 = mk_big("big_1");
     const A7cUiModule *b2 = mk_big("big_2");
@@ -1609,7 +1635,7 @@ static int t_pool(int argc, char **argv)
     CHECK(a7c_ui_pool_get(b2, 40500u) != 0);
     CHECK(g_pool_total == 121500u);
     uint32_t calls = g_pool_alloc_calls;
-    CHECK(a7c_ui_pool_get(b3, 2000u) == 0);
+    CHECK(a7c_ui_pool_get(b3, pool_cap - 121500u + 1u) == 0);
     CHECK(g_pool_alloc_calls == calls);
     a7c_ui_pool_release(b2);
     CHECK(a7c_ui_pool_get(b3, 2000u) != 0);
@@ -1618,9 +1644,9 @@ static int t_pool(int argc, char **argv)
     a7c_ui_pool_release(b3);
     CHECK(g_pool_total == 0u);
 
-    /* 16 槽上限 */
-    const A7cUiModule *slots[16];
-    for (int i = 0; i < 16; i++) {
+    /* owner 槽上限：16 模块 + 1 核心命令页伪 owner */
+    const A7cUiModule *slots[A7C_UI_MAX_MODULES + 1u];
+    for (int i = 0; i < (int)(A7C_UI_MAX_MODULES + 1u); i++) {
         char *id = (char *)calloc(1, 16);
         snprintf(id, 16, "slot_%d", i);
         slots[i] = mk_mod(id);
@@ -1698,7 +1724,7 @@ static int t_host_enter(int argc, char **argv)
     CHECK(a7c_ui_mem_used() == 64u);
     void *p2 = a7c_ui_mem_alloc(32u, 4u);
     CHECK(p2 != 0 && a7c_ui_mem_used() == 96u);
-    uint32_t tid = h->title_register("hcn", "htw", "hen");
+    uint32_t tid = h->title_register("hcn");
     CHECK(tid != A7C_UI_TITLE_FAIL);
     CHECK(dev_mod_busy(0, m) == 1);
     a7c_ui_enter_end();
@@ -1819,10 +1845,22 @@ static int32_t nh_write32(void *ctx, uint32_t va, uint32_t v)
     p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
     return 0;
 }
+static uint16_t g_nh_page_prot[32];
 static int32_t nh_protect(void *ctx, uint32_t va, uint32_t len, uint32_t prot)
 {
-    (void)ctx; (void)va; (void)len; (void)prot;
+    (void)ctx;
     g_nh_protect_calls++;
+    for (uint32_t off = 0u; off < len; off += 0x1000u)
+        g_nh_page_prot[((va + off) >> 12) & 31u] = (uint16_t)prot;
+    return 0;
+}
+static int32_t nh_prot_query(void *ctx, uint32_t va, uint32_t *prot)
+{
+    (void)ctx;
+    if (!prot)
+        return -1;
+    uint16_t p = g_nh_page_prot[(va >> 12) & 31u];
+    *prot = p ? (uint32_t)p : 5u;
     return 0;
 }
 static void nh_flush(void *ctx, uint32_t start, uint32_t end)
@@ -1892,10 +1930,12 @@ static int t_native_hooks(int argc, char **argv)
     ops.cacheflush = nh_flush;
     ops.alloc_stub = nh_alloc_stub;
     ops.current_owner = nh_owner_get;
+    ops.mem_prot_query = nh_prot_query;
     a7c_native_hooks_reset();
     a7c_native_hooks_set_ops(&ops);
     memset(g_nh_mem, 0, sizeof(g_nh_mem));
     memset(g_nh_stub, 0, sizeof(g_nh_stub));
+    memset(g_nh_page_prot, 0, sizeof(g_nh_page_prot));
     g_nh_cur_owner = 0;
     g_nh_protect_calls = g_nh_flush_calls = g_nh_write16_calls = 0;
     g_nh_fail_write16_at = -1;
@@ -2010,10 +2050,13 @@ static int t_native_hooks(int argc, char **argv)
     CHECK(stub2 == stub1 + 32u);
     CHECK(nh_mem_is(stub2 & ~1u, orig4, 12u));
 
-    /* WORD_PATCH：首 32 位字替换为 handler，其余 orig_len 字节不变。 */
+    /* WORD_PATCH：首 32 位字替换为 handler，其余 orig_len 字节不变；
+     * 数据页原保护位（RW=3）在写后必须恢复为 3 而非硬编码 R-X。 */
+    g_nh_page_prot[(t5 >> 12) & 31u] = 3u;
     nh_def_one(&def, A7C_NHOOK_BASE_ABS, t5, 8u, 0xAABBCCDDu,
                A7C_NHOOK_MODE_WORD_PATCH, orig5);
     CHECK(a7c_native_hooks_install(owner3, &def, BASE, SPAN) == A7C_NHOOK_OK);
+    CHECK(g_nh_page_prot[(t5 >> 12) & 31u] == 3u);
     const uint8_t exp5[8] = {0xDD,0xCC,0xBB,0xAA,0x55,0x56,0x57,0x58};
     CHECK(nh_mem_is(t5, exp5, 8u));
     g_nh_cur_owner = owner3;
@@ -2166,6 +2209,9 @@ static int t_cmd_page(int argc, char **argv)
     g_cp_set_cycle_calls = 0;
     g_cp_set_toggle_calls = 0;
     g_label_log_n = 0;
+    /* 模拟核心 owner/current 上下文（cmd_enter 内注册 TOUCH 钩子归属 pm）。 */
+    a7c_ui_owner_enter(pm);
+    a7c_ui_services_set_current(pm);
     CHECK(pm->enter(&ui, 0u) == 1);
     pm->draw(&ui);
     /* 排序后：cycle(10) / action(20) / toggle(30)；值栏应含 "S10"（cycle 选项0）
@@ -2234,6 +2280,8 @@ static int t_cmd_page(int argc, char **argv)
     /* leave 后目标清空；重新激活并移除定义。 */
     CHECK(a7c_ui_cmd_activate(owner) == 0);
     CHECK(pm->leave(&ui) == (int32_t)ZVC_UI_LEAVE_CLOSE_TO_TAB7);
+    a7c_ui_services_set_current(0);
+    a7c_ui_owner_leave();
     a7c_ui_cmd_remove(owner);
     CHECK(a7c_ui_cmd_count(owner) == 0u);
     CHECK(a7c_ui_cmd_activate(owner) != 0);
@@ -2553,7 +2601,7 @@ static int t_dev(int argc, char **argv)
     /* --- owner/rollback --- */
     const void *tok = (const void *)0xAA00;
     dev_owner_begin(0, tok, 4096u);
-    uint32_t tid = a7c_ui_title_register("dcn", "dtw", "den");
+    uint32_t tid = a7c_ui_title_register("dcn");
     CHECK(tid != A7C_UI_TITLE_FAIL);
     CHECK(a7c_ui_hook_add(A7C_HOOK_EVT_PUSH, (void *)hook_cb0, 1u) == 0);
     dev_owner_end(0);
@@ -2566,7 +2614,7 @@ static int t_dev(int argc, char **argv)
     /* --- mod_add retarget / busy / remove --- */
     const A7cUiModule *m2 = mk_mod("dev_m2");
     dev_owner_begin(0, tok, 0);
-    uint32_t tid2 = a7c_ui_title_register("d2cn", "d2tw", "d2en");
+    uint32_t tid2 = a7c_ui_title_register("d2cn");
     CHECK(tid2 != A7C_UI_TITLE_FAIL);
     CHECK(a7c_ui_hook_add(A7C_HOOK_EVT_PUSH, (void *)hook_cb1, 2u) == 0);
     dev_owner_end(0);
@@ -2860,6 +2908,16 @@ static int32_t t_net_status_cb(int32_t fd, uint32_t *flags)
     return 0;
 }
 
+static int g_mem_base_calls;
+static int32_t t_mem_base_cb(const char *name, uint32_t *base)
+{
+    g_mem_base_calls++;
+    if (!name || !base || strcmp(name, "libInfraDlnaControl.so") != 0)
+        return -1;
+    *base = 0x12345000u;
+    return 0;
+}
+
 static int t_services(int argc, char **argv)
 {
     (void)argc; (void)argv;
@@ -2878,6 +2936,22 @@ static int t_services(int argc, char **argv)
     CHECK(a7c_ui_service_get(A7C_UI_SVC_SD, 1u) != 0);
     CHECK(a7c_ui_service_get(A7C_UI_SVC_KMOD, 1u) != 0);
     CHECK(a7c_ui_service_get(A7C_UI_SVC_MEM, 1u) != 0);
+    const A7cUiService *msvc = a7c_ui_service_get(A7C_UI_SVC_MEM, 2u);
+    CHECK(msvc != 0 && msvc->id == A7C_UI_SVC_MEM && msvc->version == 2u);
+    CHECK(msvc->size == (uint32_t)sizeof(A7cUiService) && msvc->reserved == 0u);
+    CHECK(msvc->vt != 0);
+    CHECK(a7c_ui_service_get(A7C_UI_SVC_MEM, 3u) == 0);
+    const A7cUiMemVt *mvt = (const A7cUiMemVt *)msvc->vt;
+    uint32_t mbase = 99u;
+    CHECK(mvt->module_base != 0);
+    CHECK(mvt->module_base(0, &mbase) == -1);
+    CHECK(mvt->module_base("x", 0) == -1);
+    CHECK(mvt->module_base("x", &mbase) == -1);
+    a7c_ui_svc_test_mem_base = t_mem_base_cb;
+    CHECK(mvt->module_base("libInfraDlnaControl.so", &mbase) == 0);
+    CHECK(mbase == 0x12345000u && g_mem_base_calls == 1);
+    CHECK(mvt->module_base("other.so", &mbase) == -1);
+    a7c_ui_svc_test_mem_base = 0;
     const A7cUiService *tsvc = a7c_ui_service_get(A7C_UI_SVC_TOUCH, 1u);
     CHECK(tsvc != 0 && tsvc->id == A7C_UI_SVC_TOUCH && tsvc->version == 1u);
     CHECK(tsvc->size == (uint32_t)sizeof(A7cUiService) && tsvc->reserved == 0u);

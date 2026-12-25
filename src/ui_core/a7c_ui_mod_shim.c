@@ -178,9 +178,9 @@ const char *a7c_ui_text(uint32_t id)
     return zvc_sd_lang_text(id);
 }
 
-uint32_t a7c_ui_title_register(const char *cn, const char *tw, const char *en)
+uint32_t a7c_ui_title_register(const char *txt)
 {
-    return g_host ? g_host->title_register(cn, tw, en) : A7C_UI_TITLE_FAIL;
+    return g_host ? g_host->title_register(txt) : A7C_UI_TITLE_FAIL;
 }
 
 int32_t a7c_ui_hook_add(uint32_t kind, void *fn, uint32_t arg)

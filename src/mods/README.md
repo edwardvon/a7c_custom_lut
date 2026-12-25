@@ -8,11 +8,11 @@
 
 | 模块 id | SD 文件 | 源码 | 策略 | 形态 / page7 入口 | 资源预算 | 当前容器 / md5 | 说明文档 |
 |---|---|---|---|---|---:|---|---|
-| `lutsel` | `LUTSEL.7CM` | `src/mods/lutsel/` | **boot**（`flags=1`，导出 `a7c_mod_init`） | `VIEW`「LUT选择」route=1 order=10 | 4096 | 32172 B / `b03e7e2a4580a3c5e627ff22e0e8734b` | [lutsel/README.md](lutsel/README.md) |
-| `lutmgr` | `LUTMGR.7CM` | `src/mods/lutmgr/` | on_demand | `PAGE`「LUT管理」route=0 order=20 | 12288 | 27964 B / `5c6dbca7c8fa6cc0c7783787f1efe527` | [lutmgr/README.md](lutmgr/README.md) |
-| `lcd_cal` | `LCDCAL.7CM` | `src/mods/lcd_cal/` | **boot**（`flags=1`，导出 `a7c_mod_init`；开机首帧恢复校准，HUD 仅进入时构建） | `HUD` / page7「LCD校准」PAGE order=30 | 0 | 21464 B / `79a384db6ab957e4a1e530bc2fd2a321` | [lcd_cal/README.md](lcd_cal/README.md) |
-| `wifi_shell` | `WIFI.7CM` | `src/mods/wifi_shell/` | on_demand | `PAGE` / page7「Wi-Fi」route=0 order=40 | 12288 | 33340 B / `3765e9d9aba37cae59ebff94139af33f` | [wifi_shell/README.md](wifi_shell/README.md) |
-| `dlna_raw` | `DLNARAW.7CM` | `src/mods/dlna_raw/` | on_demand | `CMD` / page7「DLNA RAW」route=0 order=50 | 0 | 9160 B / `4619d42b4f0e546849bfec5fda080927` | [dlna_raw/README.md](dlna_raw/README.md) |
+| `lutsel` | `LUTSEL.7CM` | `src/mods/lutsel/` | **boot**（`flags=1`，导出 `a7c_mod_init`） | `VIEW`「LUT选择」route=1 order=10 | 4096 | 32608 B / `f621a1484c80aa631349190970334d47` | [lutsel/README.md](lutsel/README.md) |
+| `lutmgr` | `LUTMGR.7CM` | `src/mods/lutmgr/` | on_demand | `PAGE`「LUT管理」route=0 order=20 | 12288 | 60920 B / `1be370b2e0861738113f4c4a7cd8d305` | [lutmgr/README.md](lutmgr/README.md) |
+| `lcd_cal` | `LCDCAL.7CM` | `src/mods/lcd_cal/` | **boot**（`flags=1`，导出 `a7c_mod_init`；开机首帧恢复校准，HUD 仅进入时构建） | `HUD` / page7「LCD校准」PAGE order=30 | 0 | 23120 B / `15d2a4eaa53bac0ddd303a85f7eb9c0a` | [lcd_cal/README.md](lcd_cal/README.md) |
+| `wifi_shell` | `WIFI.7CM` | `src/mods/wifi_shell/` | **boot**（`flags=1`，导出 `a7c_mod_init`；首次进菜单加载时按 `autostart` 延迟分步拉起后台，面板仅进入时构建） | `PAGE` / page7「Wi-Fi」route=0 order=40 | 12288 | 94744 B / `18d43f0de564194e13646363a2aeb213` | [wifi_shell/README.md](wifi_shell/README.md) |
+| `dlna_raw` | `DLNARAW.7CM` | `src/mods/dlna_raw/` | on_demand | `CMD` / page7「DLNA RAW」route=0 order=50 | 0 | 10940 B / `58fdfcddbd536a6800672b509bc159cc` | [dlna_raw/README.md](dlna_raw/README.md) |
 
 > 入口 ≤3 条时直列；5 条入口时 page7 显示 `LUT选择`、`LUT管理` +「更多功能」，hub 列出
 > `LUT管理`/`LCD校准`/`Wi-Fi`/`DLNA RAW`（VIEW-only 的 `LUT选择` 不进入 hub）。无模块时第 7 页签仍保留并显示
@@ -35,7 +35,7 @@
 3. **红线**：只 include `ui_core` 公共头（`zvc_ui.h`/`zvc_ui_widget.h`/`zvc_ui_theme.h`/`a7c_ui_mod.h`）及
    checker 白名单内的共享头（`src/zvc_lang.h` 等，见 [docs/41 §1](../../docs/40-UI与菜单/41-自绘菜单模块接口说明.md)），
    不互相 include/调用；不用 libc/浮点/线程/阻塞 I/O/VLA；动态内存仅 `a7c_ui_mem_alloc` 且不超 `ram_budget`；
-   文案三语（`ZVC_TXT_*` 或 `title_register`）；控件数不超描述符预算。
+   文案简中单语（`ZVC_TXT_*` 或 `title_register`）；控件数不超描述符预算。
 4. **构建**：
    ```powershell
    python tools\build_all.py --prebuilt            # 全链重建并统一打包 prebuilt/sd/7CM/

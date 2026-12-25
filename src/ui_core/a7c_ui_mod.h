@@ -197,9 +197,10 @@ typedef int32_t (*A7cUiHookFn)(uint32_t mgr, uint32_t ev, uint32_t flag, uint32_
  * 回调内可更新模块状态并重绘控件（属于 UI 线程合法上下文）。 */
 typedef int32_t (*A7cUiTouchFn)(const ZvcUiTouchEvent *ev, uint32_t arg);
 
-/* ---------------- 业务服务组 v2（docs/40-UI与菜单/42 §7.1）：共享 LUT 状态与包存储 ----------------
- * 宿主是 pack_store/pack_import/g_lv 的唯一状态所有者；模块不得持有这些服务的
- * 内部指针，只做即时调用（大缓冲/缓存由宿主在调用内临时映射并回收）。 */
+/* ---------------- 业务服务组 v2（已废弃，仅保留源码/ABI 兼容） ----------------
+ * v7 宿主已将 A7cUiHost 中这些字段（lv_xxx / pack_xxx）置 NULL，能力改由 LUT 模块
+ * 自行经通用服务（FS/SD/MEM 等）实现；新模块禁止调用下列入口（静态门禁
+ * check_ui_modules.py 会拒绝 a7c_ui_lv_/a7c_ui_pack_ 符号）。 */
 #define A7C_LUT_SLOTS      19u
 #define A7C_LUT_NAME_SZ    32u
 #define A7C_PACK_NAME_BYTES 256u
@@ -256,7 +257,7 @@ enum {
 #define A7C_UI_SVC_LOG  0x0004u /* 诊断日志（A7cUiLogVt） */
 #define A7C_UI_SVC_SD   0x0005u /* SD 卡（B:）Fsys 文件原语（A7cUiSdVt） */
 #define A7C_UI_SVC_KMOD 0x0006u /* 通用内核模块加载/控制通道（A7cUiKmodVt） */
-#define A7C_UI_SVC_MEM  0x0007u /* 进程内存/临时工作区原语（A7cUiMemVt） */
+#define A7C_UI_SVC_MEM  0x0007u /* 进程内存/工作区/库基址原语（A7cUiMemVt，v2） */
 #define A7C_UI_SVC_HOOK 0x0008u /* 声明式原生钩子运行期控制（A7cUiHookSvcVt） */
 #define A7C_UI_SVC_PROC 0x0009u /* 通用进程启动/存活/信号（A7cUiProcVt） */
 #define A7C_UI_SVC_TOUCH 0x000Au /* 触摸屏原始状态（A7cUiTouchVt，v1） */
@@ -361,16 +362,20 @@ typedef struct A7cUiKmodVt {
     int32_t (*ctrl)(uint32_t fd, uint32_t a, uint32_t b);
 } A7cUiKmodVt;
 
-/* --- MEM v1（通用进程内存/临时工作区原语） ---
+/* --- MEM v2（v1 前缀 + 运行期库基址解析） ---
  * workspace_alloc/free：匿名 RW 临时缓冲（可大于模块静态预算，用于导入/扫描）；
  * read/write：按运行期 VA 读写本进程内存；write 负责临时代码/数据页写权限并在
- * 写入后校验；protect(va,len,prot) 供模块做页面保护/还原。 */
+ * 写入后校验；protect(va,len,prot) 供模块做页面保护/还原。
+ * v2：read 先按 /proc/self/maps 校验区间可读，未映射/不可读返回 -1（不解引用，
+ * 避免崩 im.elf）；追加 module_base(name, base)：按 soname 从 /proc/self/maps
+ * 解析该库可执行段（r-xp、文件偏移 0）的运行期基址，0=找到写入 *base，-1=未映射。 */
 typedef struct A7cUiMemVt {
     void *(*workspace_alloc)(uint32_t bytes);
     void (*workspace_free)(void *p, uint32_t bytes);
     int32_t (*read)(uint32_t va, void *buf, uint32_t len);
     int32_t (*write)(uint32_t va, const void *buf, uint32_t len);
     int32_t (*protect)(uint32_t va, uint32_t len, uint32_t prot);
+    int32_t (*module_base)(const char *name, uint32_t *base);
 } A7cUiMemVt;
 
 /* --- HOOK v1（声明式原生钩子运行期控制，index 为本模块 a7c_mod_hooks 下标） ---
@@ -548,9 +553,9 @@ typedef struct A7cUiHost {
     void *(*pool)(ZvcUi *ui, uint32_t bytes);
     int32_t (*launch)(ZvcUi *ui, const A7cUiModule *mod);
 
-    /* --- 语言服务组 --- */
+    /* --- 语言服务组（单语简中；旧三参调用仅首参生效） --- */
     const char *(*text)(uint32_t id); /* 同 zvc_sd_lang_text */
-    uint32_t (*title_register)(const char *cn, const char *tw, const char *en);
+    uint32_t (*title_register)(const char *txt);
 
     /* --- 资源服务组（配额内存，仅 enter 作用域可用） --- */
     void *(*mem_alloc)(uint32_t bytes, uint32_t align);
@@ -560,7 +565,7 @@ typedef struct A7cUiHost {
     int32_t (*hook_add)(uint32_t kind, void *fn, uint32_t arg);
     int32_t (*hook_del)(uint32_t kind, void *fn);
 
-    /* --- 业务服务组 v2（追加；pack/lv，见 docs/40-UI与菜单/42 §7.1） --- */
+    /* --- 业务服务组 v2（已废弃；v7 宿主全部置 NULL，仅保留旧 .7CM 偏移兼容） --- */
     uint32_t (*view_base)(void); /* viewUnified2 运行期基址（原生视图站点用） */
     int32_t (*lv_reload_bundle)(void);
     uint32_t (*lv_get)(uint32_t field);
@@ -600,12 +605,13 @@ const A7cUiModule *a7c_mod_entry(const A7cUiHost *host, uint32_t host_abi);
 
 /* 静态直连与动态 shim 同名的模块侧服务入口。 */
 const char *a7c_ui_text(uint32_t id);
-uint32_t a7c_ui_title_register(const char *cn, const char *tw, const char *en);
+uint32_t a7c_ui_title_register(const char *txt);
 int32_t a7c_ui_hook_add(uint32_t kind, void *fn, uint32_t arg);
 int32_t a7c_ui_hook_del(uint32_t kind, void *fn);
 
-/* 业务服务组 v2 模块侧入口（动态构建由 a7c_ui_mod_shim.c 转发到 Host；
- * 静态核心实现见 a7c_ui_biz.c）。返回值约定：0/非负成功，-22 参数非法。 */
+/* 业务服务组 v2 模块侧入口（已废弃；动态构建由 a7c_ui_mod_shim.c 转发，
+ * v7 宿主字段为 NULL 将返回失败；静态实现 a7c_ui_biz.c 已删除）。
+ * 仅保留给旧模块源码兼容，新模块禁止使用。 */
 uint32_t a7c_ui_view_base(void);
 int32_t a7c_ui_lv_reload_bundle(void);
 uint32_t a7c_ui_lv_get(uint32_t field);

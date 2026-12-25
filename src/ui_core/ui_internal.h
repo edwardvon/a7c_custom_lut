@@ -81,6 +81,7 @@ void a7c_ui_cmd_remove(const A7cUiModule *m);
 uint32_t a7c_ui_cmd_count(const A7cUiModule *m);
 int32_t a7c_ui_cmd_activate(const A7cUiModule *m);
 const A7cUiModule *a7c_ui_cmd_page_module(void);
+const A7cUiModule *a7c_ui_cmd_page_target(void);
 
 /* 历史兼容规则（armed==2 旧路径，docs/40-UI与菜单/42 §7.1）：从非 0 armed 路由进入的
  * 非 hub PAGE 模块按 HUD 方式在 enter/draw 后合成 MENU 关闭宿主视图；hub 自身与 route=0

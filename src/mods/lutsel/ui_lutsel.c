@@ -19,8 +19,11 @@ static int g_lutsel_ready;
 __attribute__((visibility("default")))
 int32_t a7c_mod_init(void)
 {
-    if (lutsel_services_ready() != 0)
-        return -1;
+    if (lutsel_services_ready() != 0) {
+        /* 服务缺失时降级保留模块（入口存在但 enter 拒绝），不因 init 负值被整体卸载。 */
+        g_lutsel_ready = 0;
+        return 0;
+    }
     /* 1) viewUnified2 面板站点注入（失败由模块自行逆序回滚）。 */
     int prc = lutsel_init_panel();
     if (prc != 0) {
@@ -60,7 +63,11 @@ static void lutsel_draw(ZvcUi *ui)
 static int32_t lutsel_leave(ZvcUi *ui)
 {
     (void)ui;
-    if (lutsel_take_close_to_view())
+    uint32_t close_to_view = lutsel_take_close_to_view();
+    /* 核心在 VIEW_EXIT（sel_on_exit 已回滚/还原）之后才调用 leave，
+     * 此时会话内交互已结束，释放 5 个 VIEW_* 钩子（下次 enter 重新原子注册）。 */
+    lut_select_hooks_del();
+    if (close_to_view)
         return (int32_t)ZVC_UI_LEAVE_CLOSE_TO_VIEW;
     return (int32_t)ZVC_UI_LEAVE_CLOSE_TO_TAB7;
 }

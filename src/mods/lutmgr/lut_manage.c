@@ -985,5 +985,6 @@ int32_t lut_manage_leave(ZvcUi *ui)
     mg_ui_hide();
     g_mg = 0;
     g_mg_active = 0u;
-    return (int32_t)ZVC_UI_LEAVE_CLOSE_TO_HUB;
+    /* 退出统一回第 7 页签（原 CLOSE_TO_HUB 无实际“停在 hub”语义，已收敛）。 */
+    return (int32_t)ZVC_UI_LEAVE_CLOSE_TO_TAB7;
 }

@@ -23,6 +23,9 @@ typedef struct A7cNativeHookOps {
     void *(*alloc_stub)(void *ctx, uint32_t bytes);
     /* 当前上下文所属模块（HOOK 服务按本站归属解析 index）。 */
     const void *(*current_owner)(void *ctx);
+    /* 可选：查询目标页当前保护位（1=R 2=W 4=X），供临时改权限后精确恢复；
+     * 返回 0 成功写 *prot，负值失败（此时回退按 mode 推断：代码=R-X、数据=RW）。 */
+    int32_t (*mem_prot_query)(void *ctx, uint32_t va, uint32_t *prot);
 } A7cNativeHookOps;
 
 typedef struct A7cNativeHookDiag {
@@ -41,7 +44,9 @@ void a7c_native_hooks_reset(void);
 int32_t a7c_native_hooks_reserve(uint32_t base_kind, uint32_t offset, uint32_t len);
 
 /* 安装模块 a7c_mod_hooks 整表（全成或全回滚）。owner 为模块描述符指针，
- * base/span 为模块镜像范围（用于校验 handler 落在模块可执行镜像内）。 */
+ * base/span 为模块镜像范围（用于校验 handler 落在模块可执行镜像内）。
+ * 约束：REPLACE/WORD_PATCH 写入 Thumb 跳转或 32 位字，目标须为 Thumb 代码/
+ * 对齐数据；不自动识别 ARM 状态指令。 */
 int32_t a7c_native_hooks_install(const A7cUiModule *owner,
                                  const A7cNativeHookDef *def,
                                  uint32_t base, uint32_t span);

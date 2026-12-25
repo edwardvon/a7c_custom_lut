@@ -261,25 +261,60 @@ static void *g_touch_hook;
 static uint32_t g_touch_hook_arg;
 static int g_touch_add_calls;
 static int g_touch_del_calls;
+static void *g_pump_hook;
+static uint32_t g_pump_hook_arg;
+static int g_pump_add_calls;
+static int g_pump_del_calls;
+static int g_fail_pump_hook;
 
 int32_t a7c_ui_hook_add(uint32_t kind, void *fn, uint32_t arg)
 {
-    if (kind != A7C_HOOK_TOUCH || !fn)
+    if (!fn)
         return -1;
-    g_touch_hook = fn;
-    g_touch_hook_arg = arg;
-    g_touch_add_calls++;
-    return 0;
+    if (kind == A7C_HOOK_TOUCH) {
+        g_touch_hook = fn;
+        g_touch_hook_arg = arg;
+        g_touch_add_calls++;
+        return 0;
+    }
+    if (kind == A7C_HOOK_FRAME_PUMP) {
+        if (g_fail_pump_hook)
+            return -1;
+        g_pump_hook = fn;
+        g_pump_hook_arg = arg;
+        g_pump_add_calls++;
+        return 0;
+    }
+    return -1;
 }
 
 int32_t a7c_ui_hook_del(uint32_t kind, void *fn)
 {
-    if (kind != A7C_HOOK_TOUCH)
-        return -1;
-    if (g_touch_hook == fn)
-        g_touch_hook = 0;
-    g_touch_del_calls++;
-    return 0;
+    if (kind == A7C_HOOK_TOUCH) {
+        if (g_touch_hook == fn)
+            g_touch_hook = 0;
+        g_touch_del_calls++;
+        return 0;
+    }
+    if (kind == A7C_HOOK_FRAME_PUMP) {
+        if (g_pump_hook != fn)
+            return -1;
+        g_pump_hook = 0;
+        g_pump_del_calls++;
+        return 0;
+    }
+    return -1;
+}
+
+/* 模拟核心帧泵分发 FRAME_PUMP 钩子（每 tick 一次 UI 帧）。 */
+static void pump_fire(uint32_t ticks)
+{
+    for (uint32_t i = 0u; i < ticks; i++) {
+        void *fn = g_pump_hook;
+        if (!fn)
+            return;
+        ((void (*)(void))fn)();
+    }
 }
 
 static int32_t touch_fire(uint32_t phase, int16_t x, int16_t y,
@@ -307,16 +342,15 @@ static void touch_tap(int16_t x, int16_t y)
 static char g_dyn[64][96];
 static uint32_t g_dyn_n;
 
-uint32_t a7c_ui_title_register(const char *cn, const char *tw, const char *en)
+uint32_t a7c_ui_title_register(const char *txt)
 {
-    (void)tw; (void)en;
     for (uint32_t i = 0u; i < g_dyn_n; i++) {
-        if (strcmp(g_dyn[i], cn ? cn : "") == 0)
+        if (strcmp(g_dyn[i], txt ? txt : "") == 0)
             return 1000u + i;
     }
     if (g_dyn_n >= 64u)
         return A7C_UI_TITLE_FAIL;
-    snprintf(g_dyn[g_dyn_n], sizeof(g_dyn[g_dyn_n]), "%s", cn ? cn : "");
+    snprintf(g_dyn[g_dyn_n], sizeof(g_dyn[g_dyn_n]), "%s", txt ? txt : "");
     return 1000u + g_dyn_n++;
 }
 
@@ -340,12 +374,26 @@ static int f_shell;
 static int f_save_psk;
 static int f_auto_reconnect;
 static int f_allow_sleep;
+static int f_autostart;
 static int f_daemon_disabled;
 static int f_daemon_off_writes;
 static int f_daemon_off_removes;
 static char f_active_port[8];
 static char f_active_bind[20];
 static int f_active_files;
+static char f_conf_extra[128];
+static char f_conf_written[1024];
+static int f_legacy_no_jseq;
+static int f_stat_cache_mode;
+static uint32_t f_stat_mtime;
+static int f_read_calls;
+static int f_read_status;
+static int f_read_job;
+static int f_read_scan;
+static int f_read_prof;
+static int f_read_conf;
+static int f_read_port;
+static int f_read_bind;
 
 /* --- fake 通用服务（FS/IPC）：把 f_* 夹具序列化成 daemon 文本快照 --- */
 static char f_gen[8192];
@@ -366,7 +414,27 @@ static void f_hex_append(char *dst, size_t cap, const char *s)
 static int f_build_status(char *b, size_t cap)
 {
     const A7cWifiSnap *s = &f_snap;
-    int n = snprintf(
+    if (f_legacy_no_jseq) {
+        return snprintf(
+            b, cap,
+            "{\"schema\":%u,\"seq\":%u,"
+            "\"daemon\":{\"running\":%s,\"pid\":1234,\"port\":7778},"
+            "\"wifi\":{\"present\":%s,\"connected\":%s,\"stale_ip\":%s,"
+            "\"freq\":%d,\"signal\":%d,\"prefix\":%d,"
+            "\"ssid\":\"%s\",\"bssid\":\"%s\",\"ip\":\"%s\",\"gw\":\"%s\","
+            "\"wpa_state\":\"%s\",\"operstate\":\"%s\"},"
+            "\"job\":{\"name\":\"%s\",\"state\":\"%s\",\"error\":\"%s\","
+            "\"seq\":%u}}",
+            s->schema, s->seq,
+            (s->flags & A7C_WIFI_FLAG_ONLINE) ? "true" : "false",
+            (s->flags & A7C_WIFI_FLAG_PRESENT) ? "true" : "false",
+            (s->flags & A7C_WIFI_FLAG_CONNECTED) ? "true" : "false",
+            (s->flags & A7C_WIFI_FLAG_STALE_IP) ? "true" : "false",
+            s->freq, s->signal, s->prefix, s->ssid, s->bssid, s->ip, s->gw,
+            s->wpa_state, s->operstate, s->job_name, s->job_state,
+            s->job_error, s->job_seq);
+    }
+    return snprintf(
         b, cap,
         "{\"schema\":%u,\"seq\":%u,"
         "\"daemon\":{\"running\":%s,\"pid\":1234,\"port\":7778},"
@@ -375,7 +443,7 @@ static int f_build_status(char *b, size_t cap)
         "\"ssid\":\"%s\",\"bssid\":\"%s\",\"ip\":\"%s\",\"gw\":\"%s\","
         "\"wpa_state\":\"%s\",\"operstate\":\"%s\"},"
         "\"job\":{\"name\":\"%s\",\"state\":\"%s\",\"error\":\"%s\","
-        "\"seq\":%u}}",
+        "\"jseq\":%u,\"seq\":%u}}",
         s->schema, s->seq,
         (s->flags & A7C_WIFI_FLAG_ONLINE) ? "true" : "false",
         (s->flags & A7C_WIFI_FLAG_PRESENT) ? "true" : "false",
@@ -383,8 +451,7 @@ static int f_build_status(char *b, size_t cap)
         (s->flags & A7C_WIFI_FLAG_STALE_IP) ? "true" : "false",
         s->freq, s->signal, s->prefix, s->ssid, s->bssid, s->ip, s->gw,
         s->wpa_state, s->operstate, s->job_name, s->job_state, s->job_error,
-        s->job_seq);
-    return n;
+        s->job_seq, s->job_seq);
 }
 
 static int f_build_job(char *b, size_t cap)
@@ -448,9 +515,10 @@ static int f_build_conf(char *b, size_t cap)
 {
     return snprintf(b, cap,
                     "port=%s\nbind=%s\nwifi_mgmt=%d\nshell=%d\nsave_psk=%d\n"
-                    "auto_reconnect=%d\nallow_sleep=%d\n",
+                    "auto_reconnect=%d\nallow_sleep=%d\nautostart=%d\n%s",
                     f_conf_port, f_conf_bind, f_wifi_mgmt, f_shell,
-                    f_save_psk, f_auto_reconnect, f_allow_sleep);
+                    f_save_psk, f_auto_reconnect, f_allow_sleep, f_autostart,
+                    f_conf_extra);
 }
 
 static int f_build_file(const char *path, char *b, size_t cap)
@@ -508,6 +576,22 @@ static int32_t fake_fs_stat(const char *path, A7cUiFsStat *out)
         out->size = 1u;
         return A7C_UI_FS_OK;
     }
+    if (f_stat_cache_mode &&
+        (strcmp(path, "/tmp/wifi_shell/state/status") == 0 ||
+         strcmp(path, "/tmp/wifi_shell/state/scan") == 0 ||
+         strcmp(path, "/tmp/wifi_shell/profiles.conf") == 0 ||
+         strcmp(path, "/tmp/wifi_shell/wifi_shell.conf") == 0 ||
+         strcmp(path, "/tmp/wifi_shell/wifi_shell.port") == 0 ||
+         strcmp(path, "/tmp/wifi_shell/wifi_shell.bind") == 0)) {
+        char tmp[8192];
+        int n = f_build_file(path, tmp, sizeof tmp);
+        if (n < 0)
+            return A7C_UI_FS_ERR_NOTFOUND;
+        out->size = (uint32_t)n;
+        out->mtime = f_stat_mtime;
+        out->is_dir = 0u;
+        return A7C_UI_FS_OK;
+    }
     return A7C_UI_FS_ERR_NOTFOUND;
 }
 
@@ -525,6 +609,23 @@ static int32_t fake_fs_read(const char *path, uint32_t off, void *buf,
 {
     if (!buf || !out_len || cap == 0u)
         return A7C_UI_FS_ERR_ARG;
+    if (off == 0u && path) {
+        f_read_calls++;
+        if (strcmp(path, "/tmp/wifi_shell/state/status") == 0)
+            f_read_status++;
+        else if (strcmp(path, "/tmp/wifi_shell/state/job") == 0)
+            f_read_job++;
+        else if (strcmp(path, "/tmp/wifi_shell/state/scan") == 0)
+            f_read_scan++;
+        else if (strcmp(path, "/tmp/wifi_shell/profiles.conf") == 0)
+            f_read_prof++;
+        else if (strcmp(path, "/tmp/wifi_shell/wifi_shell.conf") == 0)
+            f_read_conf++;
+        else if (strcmp(path, "/tmp/wifi_shell/wifi_shell.port") == 0)
+            f_read_port++;
+        else if (strcmp(path, "/tmp/wifi_shell/wifi_shell.bind") == 0)
+            f_read_bind++;
+    }
     if (strcmp(path, "/tmp/wifi_shell/.backend_ver") == 0) {
         if (!f_marker[0])
             return A7C_UI_FS_ERR_NOTFOUND;
@@ -588,6 +689,20 @@ static int32_t fake_fs2_write(const char *path, const void *buf, uint32_t len)
     if (strcmp(path, "/tmp/wifi_shell/state/daemon_off") == 0) {
         f_daemon_disabled = 1;
         f_daemon_off_writes++;
+        return A7C_UI_FS_OK;
+    }
+    if (strcmp(path, "/tmp/wifi_shell/wifi_shell.conf") == 0) {
+        /* 离线切换 autostart：抓取写入文本并回填夹具 */
+        char t[1024];
+        uint32_t n = len < sizeof t - 1u ? len : (uint32_t)sizeof t - 1u;
+        memcpy(t, buf, n);
+        t[n] = 0;
+        snprintf(f_conf_written, sizeof(f_conf_written), "%s", t);
+        {
+            const char *q = strstr(t, "autostart=");
+            if (q)
+                f_autostart = (q[10] == '1') ? 1 : 0;
+        }
         return A7C_UI_FS_OK;
     }
     return A7C_UI_FS_OK;
@@ -893,6 +1008,7 @@ static void fixture_common(void)
     f_save_psk = 1;
     f_auto_reconnect = 0;
     f_allow_sleep = 1;
+    f_autostart = 0;
     f_daemon_disabled = 0;
     f_daemon_off_writes = 0;
     f_daemon_off_removes = 0;
@@ -902,10 +1018,22 @@ static void fixture_common(void)
     f_cmd_calls = 0;
     f_cmd_ret = A7C_WIFI_OK;
     f_last_cmd[0] = 0;
+    f_legacy_no_jseq = 0;
+    f_conf_extra[0] = 0;
+    f_conf_written[0] = 0;
+    f_stat_cache_mode = 0;
+    f_stat_mtime = 100u;
+    f_read_calls = f_read_status = f_read_job = f_read_scan = 0;
+    f_read_prof = f_read_conf = f_read_port = f_read_bind = 0;
     g_touch_hook = 0;
     g_touch_hook_arg = 0u;
     g_touch_add_calls = 0;
     g_touch_del_calls = 0;
+    g_pump_hook = 0;
+    g_pump_hook_arg = 0u;
+    g_pump_add_calls = 0;
+    g_pump_del_calls = 0;
+    g_fail_pump_hook = 0;
     memset(g_panel_rect, 0, sizeof(g_panel_rect));
     memset(g_label_rect, 0, sizeof(g_label_rect));
 }
@@ -1394,6 +1522,8 @@ static int test_pages(void)
     CHECK(strcmp(g_labels[LB_STAT(2)], "全部网络") == 0);
     CHECK(strcmp(g_labels[LB_NAME(3)], "重启后台") == 0);
     CHECK(g_labels[LB_STAT(3)][0] == 0);
+    CHECK(strcmp(g_labels[LB_NAME(4)], "开机自启") == 0);
+    CHECK(strcmp(g_labels[LB_STAT(4)], "关") == 0);
     CHECK(strcmp(g_labels[LB_BAR], "上下选择　OK切换/编辑　左返回") == 0);
     CHECK(f_cmd_calls == 3);
 
@@ -1538,19 +1668,30 @@ static int test_embed(void)
     CHECK(strcmp(g_labels[LB_NAME(0)], "后台服务") == 0);
     CHECK(strcmp(g_labels[LB_STAT(0)], "STOPPED") == 0);
     CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_OK) == 1);
+    CHECK(strcmp(g_labels[LB_BAR], "启动中") == 0); /* 异步启动先给反馈 */
+    CHECK(strcmp(g_labels[LB_STAT(0)], "启动中") == 0); /* 行 0 状态列同步显示 */
+    CHECK(f_replace_calls == 0 && f_spawn_calls == 0 && f_chmod_calls == 0);
+    pump_fire(1u); /* tick1: prepare（解压/落盘/marker） */
     CHECK(f_replace_calls == 1);
     CHECK(f_deploy_size == WIFI_EMBED_RAW_SIZE);
     CHECK(f_deploy_bin[0] == 0x7fu && f_deploy_bin[1] == 'E' &&
           f_deploy_bin[2] == 'L' && f_deploy_bin[3] == 'F');
     CHECK(f_mkdir_calls >= 2);
     CHECK(strcmp(f_marker, WIFI_EMBED_ID) == 0);
+    CHECK(f_ws_active == 0);
+    CHECK(f_spawn_calls == 0 && f_chmod_calls == 0);
+    /* 启动中再次 OK 行 0：保持「启动中」，不重复调度/重置状态 */
+    CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_OK) == 1);
+    CHECK(strcmp(g_labels[LB_BAR], "启动中") == 0);
+    CHECK(strcmp(g_labels[LB_STAT(0)], "启动中") == 0);
+    CHECK(f_replace_calls == 1 && f_spawn_calls == 0);
+    pump_fire(1u); /* tick2: spawn + 完成刷新 */
     CHECK(f_spawn_calls == 1);
     CHECK(f_chmod_calls == 1 && f_chmod_mode == 0755u);
     CHECK(strcmp(f_chmod_path, "/tmp/wifi_shell/wifi_shell") == 0);
     CHECK(strcmp(f_spawn_path, "/tmp/wifi_shell/wifi_shell") == 0);
     CHECK(strcmp(f_spawn_argv0, "wifi_shell") == 0);
     CHECK(strcmp(f_spawn_argv1, "run") == 0);
-    CHECK(f_ws_active == 0);
     CHECK(strcmp(g_labels[LB_BAR], "运行中") == 0); /* notice 橙条反馈 */
     CHECK(mod_leave() == (int32_t)ZVC_UI_LEAVE_CLOSE_TO_TAB7);
 
@@ -1571,10 +1712,162 @@ static int test_embed(void)
     CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_OK) == 1);
     CHECK(strcmp(g_labels[LB_TITLE], "< 后台服务") == 0);
     CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_OK) == 1);
+    pump_fire(2u); /* prepare + spawn（spawn 缺 PROC 失败） */
+    CHECK(f_replace_calls == 2 && f_spawn_calls == 1 && f_chmod_calls == 1);
+    CHECK(strcmp(g_labels[LB_BAR], "ERR_FAIL") == 0);
+    CHECK(strcmp(g_labels[LB_META], "STOPPED") == 0);
+    CHECK(mod_leave() == (int32_t)ZVC_UI_LEAVE_CLOSE_TO_TAB7);
+
+    /* autostart=1 只影响冷开机 a7c_mod_init：进入页面仍不自动 ensure/拉起 */
+    f_svc_mask = 15u; /* FS v2 + IPC + MEM + PROC */
+    f_autostart = 1;
+    f_marker[0] = 0;
+    f_deploy_size = 0u;
+    f_alive_pid = 0;
+    CHECK(mod_enter() == 1);
     CHECK(f_replace_calls == 2 && f_spawn_calls == 1 && f_chmod_calls == 1);
     CHECK(strcmp(g_labels[LB_META], "STOPPED") == 0);
     CHECK(mod_leave() == (int32_t)ZVC_UI_LEAVE_CLOSE_TO_TAB7);
     printf("embed ok\n");
+    return 0;
+}
+
+/* 开机自启：冷开机 a7c_mod_init 按 autostart 决定是否拉起后端并安装休眠保护钩子。 */
+extern int32_t a7c_mod_init(void);
+static int test_boot(void)
+{
+    fixture_common();
+    f_svc_mask = 31u; /* FS v2 + IPC + MEM + PROC + PM */
+    f_svc_version = 2u;
+    f_svc_corrupt = 0;
+    g_pool = 0;
+    f_deploy_size = 0u;
+    f_marker[0] = 0;
+    f_alive_pid = 0;
+    f_pm_install_calls = 0;
+    f_autostart = 0;
+
+    /* 默认关：不 ensure、不装 PM 钩子 */
+    a7c_mod_init();
+    CHECK(f_replace_calls == 0 && f_spawn_calls == 0 && f_chmod_calls == 0);
+    CHECK(f_pm_install_calls == 0);
+    CHECK(f_deploy_size == 0u);
+
+    /* 残留显式关闭标记不应拦住开机自启：init 清标记、装 PM 钩子并预约帧泵延迟启动 */
+    f_daemon_disabled = 1;
+    f_autostart = 1;
+    a7c_mod_init();
+    CHECK(f_daemon_disabled == 0);
+    CHECK(f_pm_install_calls == 1);
+    CHECK(f_replace_calls == 0 && f_chmod_calls == 0 && f_spawn_calls == 0);
+    CHECK(g_pump_hook != 0 && g_pump_add_calls == 1);
+    pump_fire(15u); /* 延迟期内不启动 */
+    CHECK(f_replace_calls == 0 && f_spawn_calls == 0);
+    pump_fire(1u); /* prepare */
+    CHECK(f_replace_calls == 1 && f_spawn_calls == 0);
+    pump_fire(1u); /* spawn + 完成（无活跃页，摘除帧泵钩子） */
+    CHECK(f_chmod_calls == 1 && f_spawn_calls == 1);
+    CHECK(f_deploy_size == WIFI_EMBED_RAW_SIZE);
+    CHECK(strcmp(f_marker, WIFI_EMBED_ID) == 0);
+    CHECK(strcmp(f_spawn_argv0, "wifi_shell") == 0);
+    CHECK(strcmp(f_spawn_argv1, "run") == 0);
+    CHECK(g_pump_hook == 0 && g_pump_del_calls == 1);
+
+    /* 帧泵钩子不可用：回退同步 ensure，保证开机自启不失效 */
+    fixture_common();
+    f_svc_mask = 31u;
+    f_svc_version = 2u;
+    g_fail_pump_hook = 1;
+    f_daemon_disabled = 1;
+    f_autostart = 1;
+    a7c_mod_init();
+    CHECK(f_replace_calls == 1 && f_chmod_calls == 1 && f_spawn_calls == 1);
+    CHECK(g_pump_hook == 0);
+    printf("boot ok\n");
+    return 0;
+}
+
+/* 后台服务页「开机自启」选项：默认关；OK 切换写 config set autostart 并刷新显示。 */
+static int test_autostart(void)
+{
+    fixture_common();
+    f_svc_mask = 3u; /* FS v2 + IPC（离线写 wifi_shell.conf 需要 FS v2） */
+    f_svc_version = 2u;
+    f_svc_corrupt = 0;
+    g_pool = 0;
+    CHECK(f_autostart == 0);
+    CHECK(mod_enter() == 1);
+    for (int i = 0; i < 3; i++)
+        CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_DOWN) == 1);
+    CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_OK) == 1);
+    CHECK(strcmp(g_labels[LB_TITLE], "< 后台服务") == 0);
+    CHECK(strcmp(g_labels[LB_NAME(4)], "开机自启") == 0);
+    CHECK(strcmp(g_labels[LB_STAT(4)], "关") == 0);
+    for (int i = 0; i < 4; i++)
+        CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_DOWN) == 1);
+    CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_OK) == 1);
+    CHECK(f_cmd_calls == 1 &&
+          strcmp(f_last_cmd, "config set autostart 1") == 0);
+    CHECK(strcmp(g_labels[LB_BAR], "SAVED") == 0);
+    f_autostart = 1;
+    CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_RIGHT) == 1);
+    CHECK(strcmp(g_labels[LB_STAT(4)], "开") == 0);
+    CHECK(strcmp(g_labels[LB_BAR], "上下选择　OK切换/编辑　左返回") == 0);
+    /* DOWN 边界停在行 4；UP 可回行 3 */
+    CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_DOWN) == 1);
+    CHECK(strcmp(g_labels[LB_STAT(4)], "开") == 0);
+    CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_UP) == 1);
+    CHECK(strcmp(g_labels[LB_NAME(3)], "重启后台") == 0);
+    /* 回到行 4；后台停止时也能切换：经 FS v2 原子写 wifi_shell.conf */
+    CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_DOWN) == 1);
+    f_snap.flags = A7C_WIFI_FLAG_PRESENT;
+    CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_RIGHT) == 1);
+    CHECK(strcmp(g_labels[LB_STAT(4)], "开") == 0);
+    snprintf(f_conf_extra, sizeof(f_conf_extra),
+             "# user comment\nfuture_key=keepme\n");
+    CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_OK) == 1);
+    CHECK(f_autostart == 0);
+    CHECK(f_cmd_calls == 1); /* 不经过 IPC */
+    CHECK(f_replace_calls >= 1);
+    CHECK(strstr(f_conf_written, "future_key=keepme") != 0);
+    CHECK(strstr(f_conf_written, "# user comment") != 0);
+    CHECK(strstr(f_conf_written, "port=7778") != 0);
+    CHECK(strstr(f_conf_written, "autostart=0") != 0);
+    CHECK(strcmp(g_labels[LB_BAR], "SAVED") == 0);
+    CHECK(strcmp(g_labels[LB_STAT(4)], "关") == 0);
+    CHECK(mod_leave() == (int32_t)ZVC_UI_LEAVE_CLOSE_TO_TAB7);
+    printf("autostart ok\n");
+    return 0;
+}
+
+/* 后端停止时后台服务页行 3「重启后台」等价于显式启动（清标记 + ensure + 错误提示）。 */
+static int test_restart_offline(void)
+{
+    fixture_common();
+    f_svc_mask = 15u;
+    f_svc_version = 2u;
+    f_svc_corrupt = 0;
+    f_snap.flags = A7C_WIFI_FLAG_PRESENT; /* 离线 */
+    f_daemon_disabled = 1;
+    f_deploy_size = 0u;
+    f_marker[0] = 0;
+    g_pool = 0;
+    CHECK(mod_enter() == 1);
+    CHECK(f_replace_calls == 0 && f_spawn_calls == 0);
+    for (int i = 0; i < 3; i++)
+        CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_DOWN) == 1);
+    CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_OK) == 1);
+    for (int i = 0; i < 3; i++)
+        CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_DOWN) == 1);
+    CHECK(strcmp(g_labels[LB_NAME(3)], "重启后台") == 0);
+    CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_OK) == 1);
+    CHECK(f_daemon_disabled == 0);
+    CHECK(strcmp(g_labels[LB_BAR], "启动中") == 0);
+    pump_fire(2u);
+    CHECK(f_replace_calls == 1 && f_spawn_calls == 1 && f_chmod_calls == 1);
+    CHECK(strcmp(g_labels[LB_BAR], "运行中") == 0);
+    CHECK(mod_leave() == (int32_t)ZVC_UI_LEAVE_CLOSE_TO_TAB7);
+    printf("restart_offline ok\n");
     return 0;
 }
 
@@ -2108,9 +2401,118 @@ static int test_actions_sw(void)
     CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_OK) == 1);
     CHECK(f_daemon_disabled == 0);
     CHECK(f_daemon_off_removes == 1);
+    pump_fire(2u);
     CHECK(f_spawn_calls == 1);
     CHECK(mod_leave() == (int32_t)ZVC_UI_LEAVE_CLOSE_TO_TAB7);
     printf("actions_sw ok\n");
+    return 0;
+}
+
+/* 同步精简/缓存/旧后端回退：按页读取、去重 job、stat 缓存、退出不读。 */
+static int test_sync(void)
+{
+    int rc;
+    fixture_common();
+    g_pool = 0;
+
+    /* 首页：只读 status(含 jseq)/profiles/conf，不读 scan/job */
+    CHECK(mod_enter() == 1);
+    CHECK(g_pump_hook != 0);
+    CHECK(f_read_status == 1 && f_read_job == 0);
+    CHECK(f_read_scan == 0);
+    CHECK(f_read_prof == 1 && f_read_conf == 1);
+    /* 退出不再做无用全量同步，并摘除帧泵钩子 */
+    rc = f_read_calls;
+    CHECK(mod_leave() == (int32_t)ZVC_UI_LEAVE_CLOSE_TO_TAB7);
+    CHECK(f_read_calls == rc);
+    CHECK(g_pump_hook == 0 && g_pump_del_calls == 1);
+
+    /* 已保存网络页：导航只读 status+profiles，不读 scan/conf */
+    fixture_common();
+    CHECK(mod_enter() == 1);
+    CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_DOWN) == 1);
+    CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_DOWN) == 1);
+    CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_OK) == 1);
+    CHECK(strcmp(g_labels[LB_TITLE], "< 已保存网络") == 0);
+    rc = f_read_calls;
+    f_read_status = f_read_prof = f_read_conf = f_read_scan = 0;
+    CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_DOWN) == 1);
+    CHECK(f_read_status == 1 && f_read_prof == 1);
+    CHECK(f_read_conf == 0 && f_read_scan == 0);
+    rc = f_read_calls;
+    CHECK(mod_leave() == (int32_t)ZVC_UI_LEAVE_CLOSE_TO_TAB7);
+    CHECK(f_read_calls == rc);
+
+    /* stat 缓存：size/mtime 未变时跳过 conf/profiles 读取，变化后重读 */
+    fixture_common();
+    f_stat_cache_mode = 1;
+    CHECK(mod_enter() == 1);
+    f_read_calls = 0;
+    f_read_status = f_read_conf = f_read_prof = f_read_scan = 0;
+    CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_REFRESH) == 1);
+    CHECK(f_read_status == 1);
+    CHECK(f_read_conf == 0 && f_read_prof == 0 && f_read_scan == 0);
+    f_stat_mtime++;
+    CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_REFRESH) == 1);
+    CHECK(f_read_conf == 1 && f_read_prof == 1);
+    CHECK(mod_leave() == (int32_t)ZVC_UI_LEAVE_CLOSE_TO_TAB7);
+
+    /* 选中归一化：已保存数量归零后刷新/重绘自动夹紧，不残留悬空焦点 */
+    fixture_common();
+    CHECK(mod_enter() == 1);
+    CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_DOWN) == 1);
+    CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_DOWN) == 1);
+    CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_OK) == 1);
+    CHECK(strcmp(g_labels[LB_TITLE], "< 已保存网络") == 0);
+    f_prof.count = 0u;
+    CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_REFRESH) == 1);
+    CHECK(strcmp(g_labels[LB_NAME(0)], "暂无已保存网络") == 0);
+    CHECK(mod_leave() == (int32_t)ZVC_UI_LEAVE_CLOSE_TO_TAB7);
+
+    /* 旧后端 status 无 jseq：回退读 state/job */
+    fixture_common();
+    f_legacy_no_jseq = 1;
+    CHECK(mod_enter() == 1);
+    CHECK(f_read_job >= 1);
+    CHECK(mod_leave() == (int32_t)ZVC_UI_LEAVE_CLOSE_TO_TAB7);
+    printf("sync ok\n");
+    return 0;
+}
+
+/* 页内定时刷新：扫描完成无需按键，FRAME_PUMP 节流轮询自动落焦点并重绘。 */
+static int test_pump(void)
+{
+    fixture_common();
+    f_scan.count = 0u; /* 无缓存结果 -> 进入网络页自动扫描一次 */
+    g_pool = 0;
+    CHECK(mod_enter() == 1);
+    CHECK(g_pump_hook != 0);
+    /* 首页空闲：连续 pump 不读文件 */
+    {
+        int rc = f_read_calls;
+        pump_fire(30u);
+        CHECK(f_read_calls == rc);
+    }
+    CHECK(zvc_mod_wifi_shell.action(g_ui, ZVC_UI_KEY_OK) == 1);
+    CHECK(strcmp(g_labels[LB_TITLE], "< NET") == 0);
+    CHECK(f_cmd_calls == 1 && strcmp(f_last_cmd, "scan") == 0);
+    CHECK(strcmp(g_labels[LB_STAT(0)], "0 个结果") == 0);
+    /* 模拟扫描完成：等待节流轮询自动推进，无需按键 */
+    f_scan.count = 2u;
+    f_snap.job_seq = 1u;
+    snprintf(f_snap.job_name, sizeof(f_snap.job_name), "scan");
+    snprintf(f_snap.job_state, sizeof(f_snap.job_state), "done");
+    f_read_calls = 0;
+    pump_fire(14u);
+    CHECK(f_read_calls == 0);
+    pump_fire(1u);
+    CHECK(f_read_status >= 1 && f_read_scan >= 1);
+    CHECK(strcmp(g_labels[LB_NAME(1)], "catkin") == 0);
+    CHECK(strcmp(g_labels[LB_NAME(2)], "open") == 0);
+    CHECK(g_panel_rect[PN_MARK][1] == 146); /* 焦点自动落到已连接 AP */
+    CHECK(mod_leave() == (int32_t)ZVC_UI_LEAVE_CLOSE_TO_TAB7);
+    CHECK(g_pump_hook == 0 && g_pump_del_calls == 1);
+    printf("pump ok\n");
     return 0;
 }
 
@@ -2124,6 +2526,12 @@ int main(int argc, char **argv)
         return test_pages();
     if (strcmp(argv[1], "embed") == 0)
         return test_embed();
+    if (strcmp(argv[1], "autostart") == 0)
+        return test_autostart();
+    if (strcmp(argv[1], "boot") == 0)
+        return test_boot();
+    if (strcmp(argv[1], "restart_offline") == 0)
+        return test_restart_offline();
     if (strcmp(argv[1], "fail_pool") == 0)
         return test_fail_pool();
     if (strcmp(argv[1], "fail_layer") == 0)
@@ -2150,5 +2558,9 @@ int main(int argc, char **argv)
         return test_pm();
     if (strcmp(argv[1], "actions_sw") == 0)
         return test_actions_sw();
+    if (strcmp(argv[1], "sync") == 0)
+        return test_sync();
+    if (strcmp(argv[1], "pump") == 0)
+        return test_pump();
     return 2;
 }

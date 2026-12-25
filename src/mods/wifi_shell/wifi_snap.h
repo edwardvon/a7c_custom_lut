@@ -87,6 +87,7 @@ typedef struct A7cWifiConf {
     uint32_t save_psk;
     uint32_t auto_reconnect;
     uint32_t allow_sleep; /* 1=连接后允许休眠（默认 1）；0=连接期间禁止自动关机 */
+    uint32_t autostart;   /* 1=首次进菜单加载 boot 模块时自动拉起后台且豁免 60s 自动关闭（默认 0） */
     uint32_t has_active;
 } A7cWifiConf;
 
@@ -109,5 +110,9 @@ int32_t wifi_backend_profiles(const WifiBackend *be, char *rd, uint32_t rcap,
                               A7cWifiProfiles *out);
 int32_t wifi_backend_config(const WifiBackend *be, char *rd, uint32_t rcap,
                             A7cWifiConf *out);
+/* 后端未运行时经 FS v2 原子写 wifi_shell.conf（仅用于切换 autostart）：
+ * 已有文件只替换/追加 autostart 行，保留其它键值/注释；缺失时才生成默认配置。 */
+int wifi_backend_write_conf(const WifiBackend *be, char *buf, uint32_t cap,
+                            const A7cWifiConf *c, uint32_t autostart);
 int32_t wifi_backend_cmd(const WifiBackend *be, const char *cmd);
 void wifi_backend_poll(const WifiBackend *be);

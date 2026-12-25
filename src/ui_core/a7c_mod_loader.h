@@ -32,6 +32,11 @@ typedef struct A7cModOps {
     void (*unmap_image)(void *ctx, uint8_t *img, uint32_t span);
     uint32_t (*image_base)(void *ctx, uint8_t *img);
     void (*flush_image)(void *ctx, uint8_t *img, uint32_t span);
+    /* 可选：按页应用最终权限（page_prot 长度 page_count，值 1=R 2=W 4=X）。
+     * 装载器在重定位完成后调用，使代码页 R-X、数据页 RW，避免全局 RWX；
+     * 返回 0 成功，负值装载器弃载该模块。 */
+    int32_t (*protect_image)(void *ctx, uint8_t *img, uint32_t span,
+                             const uint8_t *page_prot, uint32_t page_count);
     /* 调用入口并返回描述符（NULL=入口拒绝/返回空）；abi 为容器声明的
      * Host 视图 ABI，实现需取对应只读兼容视图传给入口。 */
     const A7cUiModule *(*call_entry)(void *ctx, uint8_t *img, uint32_t base,

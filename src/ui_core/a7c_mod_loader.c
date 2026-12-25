@@ -74,6 +74,40 @@ static int loaded_has(const char *id)
     return 0;
 }
 
+#define ML_PF_X 1u
+#define ML_PF_W 2u
+
+/* 按 PT_LOAD 段权限生成逐页权限表并交给平台 op；未覆盖的填充页只读。
+ * 无 protect_image op（主机假 ops）时跳过。返回 1=成功/可继续，0=失败。 */
+static int image_apply_protect(const A7cModPlan *plan, uint8_t *img)
+{
+    const A7cModOps *ops = g_ml.ops;
+    if (!ops || !ops->protect_image)
+        return 1;
+    uint32_t pages = plan->span >> 12;
+    if (pages == 0u || pages > (A7C_MOD_MAX_SPAN >> 12))
+        return 0;
+    uint8_t prots[A7C_MOD_MAX_SPAN >> 12];
+    for (uint32_t i = 0; i < pages; i++)
+        prots[i] = 1u;
+    for (uint32_t i = 0; i < plan->seg_count; i++) {
+        const A7cModSeg *s = &plan->segs[i];
+        uint8_t sp = 1u;
+        if (s->flags & ML_PF_X)
+            sp |= 4u;
+        if (s->flags & ML_PF_W)
+            sp |= 2u;
+        uint32_t p0 = s->vaddr >> 12;
+        uint32_t p1 = (s->vaddr + s->memsz + 0xfffu) >> 12;
+        if (p1 > pages)
+            p1 = pages;
+        for (uint32_t p = p0; p < p1; p++)
+            prots[p] |= sp;
+    }
+    return ops->protect_image(ops->ctx, img, plan->span, prots, pages) == 0
+               ? 1 : 0;
+}
+
 /* 目录列表指纹（id+size）：用于检测 SD 卡热插拔/文件变更，避免重复读取。 */
 static uint32_t list_sig_of(const A7cModFileEnt *ents, int32_t n)
 {
@@ -222,6 +256,12 @@ static uint32_t ensure_scan(uint32_t boot_only)
         a7c_mod_build_image(tmp, &plan, img, base);
         if (ops->flush_image)
             ops->flush_image(ops->ctx, img, plan.span);
+        if (!image_apply_protect(&plan, img)) {
+            fail_record(A7C_MOD_FAIL_NOMEM, id);
+            if (ops->unmap_image)
+                ops->unmap_image(ops->ctx, img, plan.span);
+            continue;
+        }
 
         const void *token = (const void *)img;
         if (ops->owner_begin)
@@ -262,9 +302,16 @@ static uint32_t ensure_scan(uint32_t boot_only)
                 }
             }
         }
-        if (added && plan.init_vaddr && ops->call_init)
-            (void)ops->call_init(ops->ctx, img, base, plan.init_vaddr,
-                                 plan.host_abi);
+        if (added && plan.init_vaddr && ops->call_init) {
+            /* init 返回负值视为模块初始化失败：按装载失败整体回滚（不让半初始化
+             * 模块驻留注册表/钩子表）。 */
+            int32_t irc = ops->call_init(ops->ctx, img, base, plan.init_vaddr,
+                                         plan.host_abi);
+            if (irc < 0) {
+                add_rc = A7C_MOD_FAIL_REJECTED;
+                added = 0;
+            }
+        }
         /* 声明式命令模块：call_init 之后注册（动态文案已可用）。 */
         if (added && plan.cmds_vaddr && plan.cmds_count) {
             if (!ops->mod_cmds) {

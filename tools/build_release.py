@@ -38,7 +38,7 @@ FORBIDDEN_TOP = {"docs", "training", "tmp", "baseline", "reports"}
 SKIP_PARTS = {"build", "__pycache__", ".pytest_cache"}
 SKIP_SUFFIX = {".pyc", ".pyo", ".o", ".obj", ".dll", ".pdb"}
 TESTS = ("test_look_v2.py", "test_pack_offline.py", "test_upstream_import.py",
-         "test_install.py", "test_prebuilt.py")
+         "test_install.py", "test_prebuilt.py", "test_ui_modules.py")
 
 
 def run(cmd, cwd=ROOT):

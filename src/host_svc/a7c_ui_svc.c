@@ -123,6 +123,7 @@ static void os_mem_free(void *p, uint32_t bytes);
 static int32_t os_mem_read(uint32_t va, void *buf, uint32_t len);
 static int32_t os_mem_write(uint32_t va, const void *buf, uint32_t len);
 static int32_t os_mem_protect(uint32_t va, uint32_t len, uint32_t prot);
+static int32_t os_mem_module_base(const char *name, uint32_t *base);
 static int32_t os_proc_spawn(const char *path, const char *const *argv,
                              const char *const *envp, int32_t *out_pid);
 static int32_t os_proc_alive(int32_t pid);
@@ -313,6 +314,67 @@ static int fs2_path_ok(const char *path, int write)
     return path_under(path, "/setting/a7c") || path_under(path, "/setting/zvc");
 }
 
+/* SD（B:）路径校验：必须以 B:/ 开头，拒绝控制字符、反斜杠、"."/".."/空段与尾 /。
+ * 根目录 "B:/" 允许（list 用）。 */
+static int svc_sd_path_ok(const char *path)
+{
+    if (!path)
+        return 0;
+    uint32_t n = 0;
+    while (path[n]) {
+        unsigned char c = (unsigned char)path[n];
+        if (c < 0x20u || c == 0x7fu || c == '\\')
+            return 0;
+        n++;
+        if (n >= 160u)
+            return 0;
+    }
+    if (n < 3u || (path[0] != 'B' && path[0] != 'b') || path[1] != ':' ||
+        path[2] != '/')
+        return 0;
+    if (n == 3u)
+        return 1; /* "B:/" */
+    uint32_t i = 2u;
+    while (i < n) {
+        if (path[i] != '/')
+            return 0;
+        i++;
+        uint32_t s = i;
+        while (i < n && path[i] != '/')
+            i++;
+        uint32_t sl = i - s;
+        if (sl == 0u)
+            return 0;
+        if (sl == 1u && path[s] == '.')
+            return 0;
+        if (sl == 2u && path[s] == '.' && path[s + 1u] == '.')
+            return 0;
+    }
+    return 1;
+}
+
+/* KMOD 加载路径：仅 SD（B:/）与只读根下模块目录 / 临时区。 */
+static int svc_kmod_path_ok(const char *path)
+{
+    if (!svc_sd_path_ok(path)) {
+        if (!path_syntax_ok(path, 192u))
+            return 0;
+        if (!path_under(path, "/tmp/wifi_shell") &&
+            !path_under(path, "/setting/a7c") &&
+            !path_under(path, "/setting/zvc"))
+            return 0;
+    }
+    return 1;
+}
+
+/* PROC spawn/chmod 路径：仅绝对路径（/tmp/wifi_shell 与 /setting/a7c）。 */
+static int svc_proc_path_ok(const char *path)
+{
+    if (!path_syntax_ok(path, 192u))
+        return 0;
+    return path_under(path, "/tmp/wifi_shell") || path_under(path, "/setting/a7c");
+}
+
 static int32_t svc_fs2_stat(const char *path, A7cUiFsStat *out)
 {
     if (!out || !path)
@@ -409,6 +471,8 @@ static int32_t svc_sd_list(const char *dir, A7cUiSdEnt *out, uint32_t cap,
 {
     if (!dir || !out || !count || cap == 0u || cap > A7C_UI_SD_MAX_LIST)
         return A7C_UI_SD_ERR_ARG;
+    if (!svc_sd_path_ok(dir))
+        return A7C_UI_SD_ERR_ARG;
     *count = 0u;
     int32_t rc = os_sd_list(dir, out, cap, count);
     if (rc == A7C_UI_SD_OK && *count > cap)
@@ -416,10 +480,17 @@ static int32_t svc_sd_list(const char *dir, A7cUiSdEnt *out, uint32_t cap,
     return rc;
 }
 
+static int32_t svc_sd_stat(const char *path, uint32_t *size)
+{
+    if (!path || !svc_sd_path_ok(path))
+        return A7C_UI_SD_ERR_ARG;
+    return os_sd_stat(path, size);
+}
+
 static int32_t svc_sd_read(const char *path, uint32_t off, void *buf,
                            uint32_t cap, uint32_t *out_len)
 {
-    if (!path || !buf || !out_len)
+    if (!path || !buf || !out_len || !svc_sd_path_ok(path))
         return A7C_UI_SD_ERR_ARG;
     *out_len = 0u;
     int32_t rc = os_sd_read(path, off, buf, cap, out_len);
@@ -430,14 +501,14 @@ static int32_t svc_sd_read(const char *path, uint32_t off, void *buf,
 
 static int32_t svc_sd_write(const char *path, const void *buf, uint32_t len)
 {
-    if (!path || (!buf && len))
+    if (!path || (!buf && len) || !svc_sd_path_ok(path))
         return A7C_UI_SD_ERR_ARG;
     return os_sd_write(path, buf, len);
 }
 
 static int32_t svc_sd_remove(const char *path)
 {
-    if (!path)
+    if (!path || !svc_sd_path_ok(path))
         return A7C_UI_SD_ERR_ARG;
     return os_sd_remove(path);
 }
@@ -457,7 +528,7 @@ static void svc_ws_free(void *p, uint32_t bytes)
 
 static int32_t svc_kmod_load(const char *path)
 {
-    if (!path)
+    if (!path || !svc_kmod_path_ok(path))
         return -1;
     return os_kmod_load(path);
 }
@@ -472,6 +543,14 @@ static int32_t svc_kmod_loaded(const char *name)
 static int32_t svc_kmod_ctrl(uint32_t fd, uint32_t a, uint32_t b)
 {
     return os_kmod_ctrl(fd, a, b);
+}
+
+static int32_t svc_mem_module_base(const char *name, uint32_t *base)
+{
+    if (!name || !name[0] || !base)
+        return -1;
+    *base = 0u;
+    return os_mem_module_base(name, base);
 }
 
 static const A7cUiFsVt g_fs_vt = {
@@ -494,7 +573,7 @@ static const A7cUiFsV2Vt g_fs2_vt = {
 static const A7cUiSdVt g_sd_vt = {
     .mounted = os_sd_mounted,
     .list = svc_sd_list,
-    .stat = os_sd_stat,
+    .stat = svc_sd_stat,
     .read = svc_sd_read,
     .write = svc_sd_write,
     .remove = svc_sd_remove,
@@ -512,6 +591,7 @@ static const A7cUiMemVt g_mem_vt = {
     .read = os_mem_read,
     .write = os_mem_write,
     .protect = os_mem_protect,
+    .module_base = svc_mem_module_base,
 };
 
 static const A7cUiTimeVt g_time_vt = {
@@ -539,11 +619,39 @@ static const A7cUiHookSvcVt g_hook_vt = {
     .state = a7c_ui_hook_svc_state,
 };
 
+static int32_t svc_proc_spawn(const char *path, const char *const *argv,
+                              const char *const *envp, int32_t *out_pid)
+{
+    if (!path || !out_pid || !svc_proc_path_ok(path))
+        return A7C_UI_PROC_ERR_ARG;
+    return os_proc_spawn(path, argv, envp, out_pid);
+}
+
+static int32_t svc_proc_alive(int32_t pid)
+{
+    if (pid <= 0)
+        return 0;
+    return os_proc_alive(pid);
+}
+
+static int32_t svc_proc_kill(int32_t pid, int32_t sig)
+{
+    if (pid <= 1 || sig <= 0)
+        return A7C_UI_PROC_ERR_ARG; /* 禁止触碰 init/内核线程 */
+    return os_proc_kill(pid, sig);
+}
+
+static int32_t svc_proc_chmod(const char *path, uint32_t mode)
+{
+    if (!path || !svc_proc_path_ok(path))
+        return A7C_UI_PROC_ERR_ARG;
+    return os_proc_chmod(path, mode);
+}
 static const A7cUiProcVt g_proc_vt = {
-    .spawn = os_proc_spawn,
-    .alive = os_proc_alive,
-    .kill = os_proc_kill,
-    .chmod = os_proc_chmod,
+    .spawn = svc_proc_spawn,
+    .alive = svc_proc_alive,
+    .kill = svc_proc_kill,
+    .chmod = svc_proc_chmod,
 };
 
 /* ---------------- NET v1（参数校验 + 转发 os_net_*） ---------------- */
@@ -658,7 +766,7 @@ static const A7cUiService g_svc_kmod = {
     A7C_UI_SVC_KMOD, 1u, (uint32_t)sizeof(A7cUiService), 0u, &g_kmod_vt,
 };
 static const A7cUiService g_svc_mem = {
-    A7C_UI_SVC_MEM, 1u, (uint32_t)sizeof(A7cUiService), 0u, &g_mem_vt,
+    A7C_UI_SVC_MEM, 2u, (uint32_t)sizeof(A7cUiService), 0u, &g_mem_vt,
 };
 static const A7cUiService g_svc_hook = {
     A7C_UI_SVC_HOOK, 1u, (uint32_t)sizeof(A7cUiService), 0u, &g_hook_vt,
@@ -756,6 +864,13 @@ static long svc_sys(long n, long a, long b, long c, long d, long e, long f)
     return (long)r0;
 }
 
+/* 单参数 close 封装：避免每处内联 7 参 syscall 的寄存器/栈清零样板（控制在 preload 体积预算内）。 */
+__attribute__((noinline))
+static long svc_close(long fd)
+{
+    return svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+}
+
 static uint32_t s_rd32(const uint8_t *p)
 {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
@@ -840,7 +955,7 @@ static int32_t os_fs_list(const char *path, A7cUiFsEnt *out, uint32_t cap,
         if (nr < 0) {
             if (nr == -4L)
                 continue; /* EINTR */
-            (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+            svc_close(fd);
             return s_map_err(nr);
         }
         if (nr == 0)
@@ -883,7 +998,7 @@ static int32_t os_fs_list(const char *path, A7cUiFsEnt *out, uint32_t cap,
             pos += reclen;
         }
     }
-    (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+    svc_close(fd);
     *count = n_out;
     return A7C_UI_FS_OK;
 }
@@ -902,7 +1017,7 @@ static int32_t os_fs_read(const char *path, uint32_t off, void *buf,
         return s_map_err(fd);
     long sr = svc_sys(S_NR_lseek, fd, (long)off, 0L, 0L, 0L, 0L);
     if (sr < 0) {
-        (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+        svc_close(fd);
         return s_map_err(sr);
     }
     uint32_t got = 0u;
@@ -912,14 +1027,14 @@ static int32_t os_fs_read(const char *path, uint32_t off, void *buf,
         if (nr < 0) {
             if (nr == -4L)
                 continue;
-            (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+            svc_close(fd);
             return s_map_err(nr);
         }
         if (nr == 0)
             break;
         got += (uint32_t)nr;
     }
-    (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+    svc_close(fd);
     *out_len = got;
     return A7C_UI_FS_OK;
 }
@@ -969,7 +1084,7 @@ static void os_log_write(uint32_t level, const char *msg)
             break;
         off += (uint32_t)w;
     }
-    (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+    svc_close(fd);
 }
 
 /* ---------------- IPC 设备后端（通道 WIFI 非阻塞状态机） ---------------- */
@@ -1004,7 +1119,7 @@ static uint32_t g_ipc_seq;
 static void ipc_reset(void)
 {
     if (g_ipc.fd >= 0)
-        (void)svc_sys(S_NR_close, (long)g_ipc.fd, 0L, 0L, 0L, 0L, 0L);
+        svc_close((long)g_ipc.fd);
     g_ipc.fd = -1;
     g_ipc.state = IPC_ST_IDLE;
     g_ipc.frame_off = 0u;
@@ -1039,7 +1154,7 @@ static int ipc_read_port(void)
     if (fd < 0)
         return 7778;
     long n = svc_sys(S_NR_read, fd, (long)b, 15L, 0L, 0L, 0L);
-    (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+    svc_close(fd);
     if (n <= 0)
         return 7778;
     int v = 0, any = 0;
@@ -1219,7 +1334,7 @@ static int32_t ipc_ensure_loopback(void)
             rc = svc_sys(S_NR_ioctl, fd, 0x8914L, (long)ifr, 0L, 0L, 0L);
         }
     }
-    (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+    svc_close(fd);
     if (rc == 0L) {
         s_lo_ready = 1;
         return 0;
@@ -1278,7 +1393,7 @@ static int32_t os_ipc_send(uint32_t chan, const void *req, uint32_t len)
     } else if (rc == -115L) { /* EINPROGRESS */
         g_ipc.state = IPC_ST_CONNECTING;
     } else {
-        (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+        svc_close(fd);
         return A7C_UI_IPC_ERR_DOWN;
     }
     g_ipc.fd = (int32_t)fd;
@@ -1361,7 +1476,7 @@ static int32_t os_fs2_write(const char *path, const void *buf, uint32_t len)
         if (w == -4L)
             continue;
         if (w <= 0) {
-            (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+            svc_close(fd);
             return A7C_UI_FS_ERR_IO;
         }
         off += (uint32_t)w;
@@ -1369,11 +1484,11 @@ static int32_t os_fs2_write(const char *path, const void *buf, uint32_t len)
     if (len > 0u) {
         long s = svc_sys(S_NR_fsync, fd, 0L, 0L, 0L, 0L, 0L);
         if (s < 0) {
-            (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+            svc_close(fd);
             return A7C_UI_FS_ERR_IO;
         }
     }
-    (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+    svc_close(fd);
     return A7C_UI_FS_OK;
 }
 
@@ -1394,7 +1509,7 @@ static int32_t os_fs2_sync(const char *path)
     if (fd < 0)
         return s_map_err(fd);
     long rc = svc_sys(S_NR_fsync, fd, 0L, 0L, 0L, 0L, 0L);
-    (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+    svc_close(fd);
     return rc < 0 ? A7C_UI_FS_ERR_IO : A7C_UI_FS_OK;
 }
 
@@ -1587,7 +1702,7 @@ static int32_t arm_read_file(const char *path, uint8_t *buf, uint32_t cap)
             break;
         got += (uint32_t)n;
     }
-    (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+    svc_close(fd);
     return (int32_t)got;
 }
 
@@ -1616,7 +1731,7 @@ static int32_t os_kmod_loaded(const char *name)
     if (fd < 0)
         return 0;
     long n = svc_sys(S_NR_read, fd, (long)buf, (long)sizeof(buf) - 1, 0L, 0L, 0L);
-    (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+    svc_close(fd);
     if (n <= 0)
         return 0;
     buf[n] = 0;
@@ -1654,15 +1769,127 @@ static void os_mem_free(void *p, uint32_t bytes)
     arm_free((uint8_t *)p, bytes);
 }
 
+/* 区间 [va, va+len) 是否全部落在可读映射内（逐页查 /proc/self/maps）。 */
+static int os_mem_readable(uint32_t va, uint32_t len)
+{
+    if (!len)
+        return 1;
+    if (va + len < va)
+        return 0;
+    uint32_t last = va + len - 1u;
+    uint32_t pg = va & ~0xFFFu;
+    uint32_t endpg = last & ~0xFFFu;
+    for (;;) {
+        uint32_t p = 0u;
+        if (a7c_ui_os_page_prot(pg, &p) != 0 || (p & 1u) == 0u)
+            return 0;
+        if (pg >= endpg)
+            break;
+        pg += 0x1000u;
+    }
+    return 1;
+}
+
 static int32_t os_mem_read(uint32_t va, void *buf, uint32_t len)
 {
     if (!va || (!buf && len))
+        return -1;
+    if (!len)
+        return 0;
+    if (!os_mem_readable(va, len))
         return -1;
     const volatile uint8_t *s = (const volatile uint8_t *)(uintptr_t)va;
     uint8_t *d = (uint8_t *)buf;
     for (uint32_t i = 0; i < len; i++)
         d[i] = s[i];
     return 0;
+}
+
+/* 解析 /proc/self/maps 查询 va 所在页保护位（1=R 2=W 4=X）；失败 -1。 */
+int32_t a7c_ui_os_page_prot(uint32_t va, uint32_t *prot)
+{
+    if (!prot)
+        return -1;
+    *prot = 0u;
+    static const char path[] = "/proc/self/maps";
+    long fd = svc_sys(S_NR_open, (long)(uintptr_t)path, 0L, 0L, 0L, 0L, 0L);
+    if (fd < 0)
+        return -1;
+    char buf[256];
+    uint32_t len = 0u;
+    int found = 0;
+    for (;;) {
+        long n;
+        do {
+            n = svc_sys(S_NR_read, fd, (long)(uintptr_t)(buf + len),
+                        (long)(sizeof(buf) - 1u - len), 0L, 0L, 0L);
+        } while (n == -4L);
+        if (n <= 0)
+            break;
+        len += (uint32_t)n;
+        uint32_t pos = 0u;
+        while (pos < len) {
+            uint32_t nl = pos;
+            while (nl < len && buf[nl] != '\n')
+                nl++;
+            if (nl >= len)
+                break;
+            uint32_t a = 0u, b = 0u;
+            uint32_t i = pos;
+            while (i < nl) {
+                char c = buf[i];
+                uint32_t v;
+                if (c >= '0' && c <= '9')
+                    v = (uint32_t)(c - '0');
+                else if (c >= 'a' && c <= 'f')
+                    v = (uint32_t)(c - 'a' + 10);
+                else if (c >= 'A' && c <= 'F')
+                    v = (uint32_t)(c - 'A' + 10);
+                else
+                    break;
+                a = (a << 4) | v;
+                i++;
+            }
+            if (i < nl && buf[i] == '-') {
+                i++;
+                while (i < nl) {
+                    char c = buf[i];
+                    uint32_t v;
+                    if (c >= '0' && c <= '9')
+                        v = (uint32_t)(c - '0');
+                    else if (c >= 'a' && c <= 'f')
+                        v = (uint32_t)(c - 'a' + 10);
+                    else if (c >= 'A' && c <= 'F')
+                        v = (uint32_t)(c - 'A' + 10);
+                    else
+                        break;
+                    b = (b << 4) | v;
+                    i++;
+                }
+                if (b > a && va >= a && va < b && i < nl && buf[i] == ' ') {
+                    i++;
+                    uint32_t p = 0u;
+                    if (i < nl && buf[i] == 'r') p |= 1u;
+                    if (i + 1u < nl && buf[i + 1u] == 'w') p |= 2u;
+                    if (i + 2u < nl && buf[i + 2u] == 'x') p |= 4u;
+                    *prot = p;
+                    found = 1;
+                    break;
+                }
+            }
+            pos = nl + 1u;
+        }
+        if (found)
+            break;
+        uint32_t rem = len - pos;
+        for (uint32_t i = 0u; i < rem; i++)
+            buf[i] = buf[pos + i];
+        len = rem;
+        if (len >= sizeof(buf) - 1u)
+            len = 0u;
+    }
+    svc_close(fd);
+    return found ? 0 : -1;
 }
 
 static int32_t os_mem_write(uint32_t va, const void *buf, uint32_t len)
@@ -1673,6 +1900,16 @@ static int32_t os_mem_write(uint32_t va, const void *buf, uint32_t len)
         return 0;
     uint32_t page = va & ~0xFFFu;
     uint32_t end = (va + len + 0xFFFu) & ~0xFFFu;
+    if (end <= page || (end - page) > 0x10000u)
+        return -1;
+    uint32_t pages = (end - page) >> 12;
+    uint32_t saved[16];
+    for (uint32_t i = 0; i < pages; i++) {
+        uint32_t p = 0u;
+        saved[i] = 7u;
+        if (a7c_ui_os_page_prot(page + i * 0x1000u, &p) == 0 && p != 0u)
+            saved[i] = p;
+    }
     if (svc_sys(S_NR_mprotect, (long)page, (long)(end - page), 7L, 0L, 0L, 0L) != 0)
         return -1;
     volatile uint8_t *d = (volatile uint8_t *)(uintptr_t)va;
@@ -1681,10 +1918,18 @@ static int32_t os_mem_write(uint32_t va, const void *buf, uint32_t len)
         d[i] = s[i];
     __sync_synchronize();
     (void)svc_sys(S_NR_cacheflush, (long)page, (long)end, 0L, 0L, 0L, 0L);
+    int32_t rc = 0;
     for (uint32_t i = 0; i < len; i++)
-        if (d[i] != s[i])
-            return -1;
-    return 0;
+        if (d[i] != s[i]) {
+            rc = -1;
+            break;
+        }
+    for (uint32_t i = 0; i < pages; i++) {
+        if (svc_sys(S_NR_mprotect, (long)(page + i * 0x1000u), 0x1000L,
+                    (long)saved[i], 0L, 0L, 0L) != 0 && rc == 0)
+            rc = -1;
+    }
+    return rc;
 }
 
 static int32_t os_mem_protect(uint32_t va, uint32_t len, uint32_t prot)
@@ -1698,117 +1943,298 @@ static int32_t os_mem_protect(uint32_t va, uint32_t len, uint32_t prot)
     return rc < 0 ? (int32_t)rc : 0;
 }
 
-/* ---------------- PROC 设备实现（裸 syscall，启动后脱离并关闭继承 fd） ---------------- */
+static int maps_hex(char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+/* 单行 /proc/self/maps 匹配：可执行段（r-xp）、文件偏移 0、路径 basename==name。
+ * 命中写入行首 VA 并返回 1。 */
+static int maps_lib_line(const char *line, uint32_t n, const char *name,
+                         uint32_t nl, uint32_t *base)
+{
+    uint32_t i = 0u;
+    uint32_t start = 0u;
+    for (; i < n; i++) {
+        int v = maps_hex(line[i]);
+        if (v < 0)
+            break;
+        start = (start << 4) | (uint32_t)v;
+    }
+    if (i == 0u || i >= n || line[i] != '-' || start == 0u)
+        return 0;
+    uint32_t j = 0u;
+    for (; j + 5u < n; j++) {
+        if (line[j] == ' ' && line[j + 1u] == 'r' && line[j + 2u] == '-' &&
+            line[j + 3u] == 'x' && line[j + 4u] == 'p' && line[j + 5u] == ' ')
+            break;
+    }
+    if (j + 5u >= n)
+        return 0;
+    uint32_t k = j + 6u;
+    uint32_t off = 0u;
+    uint32_t digits = 0u;
+    for (; k < n; k++) {
+        int v = maps_hex(line[k]);
+        if (v < 0)
+            break;
+        off = (off << 4) | (uint32_t)v;
+        digits++;
+    }
+    if (digits == 0u || off != 0u || k >= n || line[k] != ' ')
+        return 0;
+    for (uint32_t p = k + 1u; p + nl <= n; p++) {
+        if (line[p - 1u] != '/')
+            continue;
+        uint32_t m = 0u;
+        while (m < nl && line[p + m] == name[m])
+            m++;
+        if (m == nl && (p + nl == n || line[p + nl] == ' '))
+            return (*base = start, 1);
+    }
+    return 0;
+}
+
+static int32_t os_mem_module_base(const char *name, uint32_t *base)
+{
+    if (!name || !name[0] || !base)
+        return -1;
+    uint32_t nl = 0u;
+    while (name[nl]) {
+        if (nl >= 96u)
+            return -1;
+        nl++;
+    }
+    static const char path[] = "/proc/self/maps";
+    long fd = svc_sys(S_NR_open, (long)(uintptr_t)path, 0L, 0L, 0L, 0L, 0L);
+    if (fd < 0)
+        return -1;
+    char line[320];
+    char chunk[128];
+    uint32_t ll = 0u;
+    int found = 0;
+    while (!found) {
+        long n;
+        do {
+            n = svc_sys(S_NR_read, fd, (long)(uintptr_t)chunk,
+                        (long)sizeof(chunk), 0L, 0L, 0L);
+        } while (n == -4L);
+        if (n <= 0)
+            break;
+        for (long k = 0; k < n; k++) {
+            char c = chunk[k];
+            if (c != '\n') {
+                if (ll + 1u < sizeof(line))
+                    line[ll++] = c;
+                continue;
+            }
+            line[ll] = 0;
+            if (maps_lib_line(line, ll, name, nl, base)) {
+                found = 1;
+                break;
+            }
+            ll = 0u;
+        }
+    }
+    svc_close(fd);
+    return found ? 0 : -1;
+}
+
+/* ---------------- PROC 设备实现（裸 syscall，启动后脱离并关闭继承 fd） ----------------
+ * 两路 socketpair：pid 通道（中间进程回传孙进程 pid）+ exec 状态通道
+ * （孙进程 exec 前设 FD_CLOEXEC；exec 成功内核关闭写端 → 父读到 EOF；失败写
+ * 负 errno）。所有读取带 poll 超时，不在 UI 线程无限阻塞；仅 exec 成功才
+ * 返回 PROC_OK。 */
+typedef struct {
+    int32_t fd;
+    int16_t events;
+    int16_t revents;
+} OsProcPoll;
+
+static void proc_write_all(int32_t fd, const void *buf, uint32_t len)
+{
+    const uint8_t *p = (const uint8_t *)buf;
+    uint32_t off = 0u;
+    while (off < len) {
+        long n;
+        do {
+            n = svc_sys(S_NR_write, (long)fd, (long)(p + off),
+                        (long)(len - off), 0L, 0L, 0L);
+        } while (n == -4L);
+        if (n <= 0)
+            return;
+        off += (uint32_t)n;
+    }
+}
+
+static int32_t proc_poll_read(int32_t fd, int32_t timeout_ms)
+{
+    OsProcPoll p;
+    p.fd = fd;
+    p.events = 1; /* POLLIN */
+    p.revents = 0;
+    long rc;
+    do {
+        rc = svc_sys(S_NR_poll, (long)(uintptr_t)&p, 1L, (long)timeout_ms,
+                     0L, 0L, 0L);
+    } while (rc == -4L);
+    if (rc <= 0)
+        return 0;
+    return (p.revents & 0x39) != 0 ? 1 : 0; /* IN|ERR|HUP|NVAL */
+}
+
+/* 最多等待 timeout_ms；返回已读字节数（0=EOF），超时/错误返回 -1。 */
+static int32_t proc_read_timeout(int32_t fd, void *buf, uint32_t len,
+                                 int32_t timeout_ms)
+{
+    uint8_t *d = (uint8_t *)buf;
+    uint32_t got = 0u;
+    while (got < len) {
+        if (!proc_poll_read(fd, timeout_ms))
+            return -1;
+        long n;
+        do {
+            n = svc_sys(S_NR_read, (long)fd, (long)(d + got),
+                        (long)(len - got), 0L, 0L, 0L);
+        } while (n == -4L);
+        if (n < 0)
+            return -1;
+        if (n == 0)
+            return (int32_t)got; /* EOF */
+        got += (uint32_t)n;
+    }
+    return (int32_t)got;
+}
+
 static int32_t os_proc_spawn(const char *path, const char *const *argv,
                              const char *const *envp, int32_t *out_pid)
 {
-    int sv[2];
+    int sv_pid[2], sv_exec[2];
     long p, p2;
     if (!path || !path[0] || path[0] != '/' || !out_pid)
         return A7C_UI_PROC_ERR_ARG;
     *out_pid = 0;
-    if (svc_sys(S_NR_socketpair, 1L, 2L, 0L, (long)sv, 0L, 0L) < 0)
+    /* AF_UNIX=1, SOCK_STREAM=1：exec 状态通道依赖流式 write 端关闭产生的 EOF，
+     * 不能沿用旧单消息通道的 SOCK_DGRAM(2)。 */
+    if (svc_sys(S_NR_socketpair, 1L, 1L, 0L, (long)sv_pid, 0L, 0L) < 0)
         return A7C_UI_PROC_ERR_FAIL;
+    if (svc_sys(S_NR_socketpair, 1L, 1L, 0L, (long)sv_exec, 0L, 0L) < 0) {
+        svc_close((long)sv_pid[0]);
+        svc_close((long)sv_pid[1]);
+        return A7C_UI_PROC_ERR_FAIL;
+    }
     p = svc_sys(S_NR_fork, 0L, 0L, 0L, 0L, 0L, 0L);
     if (p < 0) {
-        (void)svc_sys(S_NR_close, (long)sv[0], 0L, 0L, 0L, 0L, 0L);
-        (void)svc_sys(S_NR_close, (long)sv[1], 0L, 0L, 0L, 0L, 0L);
+        svc_close((long)sv_pid[0]);
+        svc_close((long)sv_pid[1]);
+        svc_close((long)sv_exec[0]);
+        svc_close((long)sv_exec[1]);
         return A7C_UI_PROC_ERR_FAIL;
     }
     if (p == 0) {
-        (void)svc_sys(S_NR_close, (long)sv[0], 0L, 0L, 0L, 0L, 0L);
+        /* 中间子进程：脱离会话后二次 fork，只回传孙进程 pid 并退出。 */
+        svc_close((long)sv_pid[0]);
+        svc_close((long)sv_exec[0]);
         (void)svc_sys(S_NR_setsid, 0L, 0L, 0L, 0L, 0L, 0L);
         p2 = svc_sys(S_NR_fork, 0L, 0L, 0L, 0L, 0L, 0L);
-        if (p2 != 0) {
-            if (p2 < 0)
-                (void)svc_sys(S_NR_exit, 127L, 0L, 0L, 0L, 0L, 0L);
-            (void)svc_sys(S_NR_exit, 0L, 0L, 0L, 0L, 0L, 0L);
-        }
-        {
-            long dn = svc_sys(S_NR_open, (long)"/dev/null", 2L, 0L, 0L, 0L, 0L);
-            if (dn >= 0) {
-                (void)svc_sys(S_NR_dup2, dn, 0L, 0L, 0L, 0L, 0L);
-                (void)svc_sys(S_NR_dup2, dn, 1L, 0L, 0L, 0L, 0L);
-                (void)svc_sys(S_NR_dup2, dn, 2L, 0L, 0L, 0L, 0L);
-                if (dn > 2)
-                    (void)svc_sys(S_NR_close, dn, 0L, 0L, 0L, 0L, 0L);
-            }
-        }
-        for (long fd = 3; fd < 256; fd++) {
-            if ((int)fd != sv[1])
-                (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
-        }
-        {
-            char pb[16];
-            int n = 0;
-            long pid = svc_sys(S_NR_getpid, 0L, 0L, 0L, 0L, 0L, 0L);
-            if (pid <= 0)
-                pid = 1;
+        if (p2 == 0) {
+            /* 孙进程：exec 前 CLOEXEC 状态通道；成功 EOF，失败写 -errno。 */
+            svc_close((long)sv_pid[1]);
+            (void)svc_sys(S_NR_fcntl, (long)sv_exec[1], 2L /* F_SETFD */,
+                          1L /* FD_CLOEXEC */, 0L, 0L, 0L);
             {
-                char t[12];
-                int k = 0;
-                unsigned long v = (unsigned long)pid;
-                while (v && k < 11) {
-                    t[k++] = (char)('0' + (v % 10UL));
-                    v /= 10UL;
+                long dn = svc_sys(S_NR_open, (long)"/dev/null", 2L, 0L, 0L,
+                                  0L, 0L);
+                if (dn >= 0) {
+                    (void)svc_sys(S_NR_dup2, dn, 0L, 0L, 0L, 0L, 0L);
+                    (void)svc_sys(S_NR_dup2, dn, 1L, 0L, 0L, 0L, 0L);
+                    (void)svc_sys(S_NR_dup2, dn, 2L, 0L, 0L, 0L, 0L);
+                    if (dn > 2)
+                        svc_close(dn);
                 }
-                while (k > 0)
-                    pb[n++] = t[--k];
             }
-            if (n > 0)
-                (void)svc_sys(S_NR_write, (long)sv[1], (long)pb, (long)n,
-                              0L, 0L, 0L);
-            (void)svc_sys(S_NR_close, (long)sv[1], 0L, 0L, 0L, 0L, 0L);
+            for (long fd = 3; fd < 256; fd++) {
+                if ((int)fd != sv_exec[1])
+                    svc_close(fd);
+            }
+            {
+                const char *def_argv[2];
+                const char *const *av = argv;
+                static const char *const def_env[] = {
+                    "PATH=/bin:/sbin:/usr/bin:/usr/sbin",
+                    "HOME=/",
+                    "TERM=dumb",
+                    "LD_LIBRARY_PATH=/lib:/usr/lib",
+                    0
+                };
+                const char *const *ev = envp ? envp : def_env;
+                if (!av) {
+                    def_argv[0] = path;
+                    def_argv[1] = 0;
+                    av = def_argv;
+                }
+                long erc = svc_sys(S_NR_execve, (long)path, (long)av,
+                                   (long)ev, 0L, 0L, 0L);
+                int32_t msg = (int32_t)(erc < 0 ? erc : -1L);
+                proc_write_all(sv_exec[1], &msg, 4u);
+            }
+            svc_close((long)sv_exec[1]);
+            (void)svc_sys(S_NR_exit, 127L, 0L, 0L, 0L, 0L, 0L);
         }
+        /* 中间进程关闭状态通道自身副本，避免拖延 EOF。 */
+        svc_close((long)sv_exec[1]);
         {
-            const char *def_argv[2];
-            const char *const *av = argv;
-            static const char *const def_env[] = {
-                "PATH=/bin:/sbin:/usr/bin:/usr/sbin",
-                "HOME=/",
-                "TERM=dumb",
-                "LD_LIBRARY_PATH=/lib:/usr/lib",
-                0
-            };
-            const char *const *ev = envp ? envp : def_env;
-            if (!av) {
-                def_argv[0] = path;
-                def_argv[1] = 0;
-                av = def_argv;
-            }
-            (void)svc_sys(S_NR_execve, (long)path, (long)av, (long)ev,
-                          0L, 0L, 0L);
+            int32_t pidmsg = (p2 > 0) ? (int32_t)p2 : 0;
+            proc_write_all(sv_pid[1], &pidmsg, 4u);
         }
-        (void)svc_sys(S_NR_exit, 127L, 0L, 0L, 0L, 0L, 0L);
+        svc_close((long)sv_pid[1]);
+        (void)svc_sys(S_NR_exit, p2 > 0 ? 0L : 127L, 0L, 0L, 0L, 0L, 0L);
+    }
+    /* 父进程：先收 pid（超时 1s），再收 exec 状态（超时 2s）。 */
+    svc_close((long)sv_pid[1]);
+    svc_close((long)sv_exec[1]);
+    int32_t pidmsg = 0;
+    int32_t pr = proc_read_timeout(sv_pid[0], &pidmsg, 4u, 1000);
+    svc_close((long)sv_pid[0]);
+    {
+        /* 短轮询回收中间子进程（已写完 pid 即将退出），不无限阻塞。 */
+        long st = 0;
+        for (int i = 0; i < 200; i++) {
+            long wr = svc_sys(S_NR_waitpid, p, (long)&st, 1L /* WNOHANG */,
+                              0L, 0L, 0L);
+            if (wr == p || (wr < 0 && wr != -4L))
+                break;
+            struct {
+                uint32_t sec;
+                uint32_t nsec;
+            } ts = { 0u, 1000000u };
+            (void)svc_sys(S_NR_nanosleep, (long)&ts, 0L, 0L, 0L, 0L, 0L);
+        }
+    }
+    if (pr != 4 || pidmsg <= 0) {
+        svc_close((long)sv_exec[0]);
+        if (pidmsg > 1)
+            (void)svc_sys(S_NR_kill, (long)pidmsg, 9L, 0L, 0L, 0L, 0L);
         return A7C_UI_PROC_ERR_FAIL;
     }
-    (void)svc_sys(S_NR_close, (long)sv[1], 0L, 0L, 0L, 0L, 0L);
     {
-        long st = 0;
-        while (svc_sys(S_NR_waitpid, p, (long)&st, 0L, 0L, 0L, 0L) == -4L)
-            ;
-    }
-    {
-        char rb[16];
-        long n;
-        do {
-            n = svc_sys(S_NR_read, (long)sv[0], (long)rb, 15L, 0L, 0L, 0L);
-        } while (n == -4L);
-        if (n > 0) {
-            long pid = 0;
-            for (long i = 0; i < n; i++) {
-                if (rb[i] < '0' || rb[i] > '9')
-                    break;
-                pid = pid * 10L + (long)(rb[i] - '0');
-            }
-            if (pid > 0 && pid <= 0x7FFFFFFFL) {
-                *out_pid = (int32_t)pid;
-                (void)svc_sys(S_NR_close, (long)sv[0], 0L, 0L, 0L, 0L, 0L);
-                return A7C_UI_PROC_OK;
-            }
+        int32_t stmsg = 0;
+        int32_t sr = proc_read_timeout(sv_exec[0], &stmsg, 4u, 2000);
+        svc_close((long)sv_exec[0]);
+        if (sr == 0) {
+            /* EOF：exec 成功，CLOEXEC 关闭了写端。 */
+            *out_pid = pidmsg;
+            return A7C_UI_PROC_OK;
         }
     }
-    (void)svc_sys(S_NR_close, (long)sv[0], 0L, 0L, 0L, 0L, 0L);
+    /* exec 失败或超时：清理已脱离的孙进程，返回失败。 */
+    (void)svc_sys(S_NR_kill, (long)pidmsg, 9L, 0L, 0L, 0L, 0L);
     return A7C_UI_PROC_ERR_FAIL;
 }
 
@@ -1879,7 +2305,7 @@ static int32_t os_net_listen(uint32_t port)
     if (rc == 0L && s_net_nonblock(fd) != 0)
         rc = -5L;
     if (rc < 0) {
-        (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+        svc_close(fd);
         return s_net_map(rc);
     }
     return (int32_t)fd;
@@ -1891,7 +2317,7 @@ static int32_t os_net_accept(int32_t lfd)
     if (rc < 0)
         return s_net_map(rc);
     if (s_net_nonblock(rc) != 0) {
-        (void)svc_sys(S_NR_close, rc, 0L, 0L, 0L, 0L, 0L);
+        svc_close(rc);
         return A7C_UI_NET_ERR_IO;
     }
     return (int32_t)rc;
@@ -1919,7 +2345,7 @@ static int32_t os_net_send(int32_t cfd, const void *buf, uint32_t len)
 
 static int32_t os_net_close(int32_t fd)
 {
-    long rc = svc_sys(S_NR_close, (long)fd, 0L, 0L, 0L, 0L, 0L);
+    long rc = svc_close((long)fd);
     return rc < 0 ? s_net_map(rc) : 0;
 }
 
@@ -1935,7 +2361,7 @@ static int32_t os_net_local_ip(char *buf, uint32_t cap)
         ifr[i] = (uint8_t)ifn[i];
     long rc = svc_sys(S_NR_ioctl, fd, 0x8915L /* SIOCGIFADDR */, (long)ifr,
                       0L, 0L, 0L);
-    (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+    svc_close(fd);
     if (rc < 0 || s_rd16(ifr + 16u) != 2u)
         return 0;
     uint8_t oct[4];
@@ -2034,7 +2460,7 @@ static int pm_file_exists(const char *path)
     long fd = svc_sys(S_NR_open, (long)path, 0L, 0L, 0L, 0L, 0L);
     if (fd < 0)
         return 0;
-    (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+    svc_close(fd);
     return 1;
 }
 
@@ -2044,7 +2470,7 @@ static void pm_write_flag(const char *path, const char *s)
     if (fd < 0)
         return;
     (void)svc_sys(S_NR_write, fd, (long)s, (long)svc_len(s), 0L, 0L, 0L);
-    (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+    svc_close(fd);
 }
 
 static long pm_read_int(const char *path)
@@ -2055,7 +2481,7 @@ static long pm_read_int(const char *path)
     if (fd < 0)
         return -1;
     n = svc_sys(S_NR_read, fd, (long)b, (long)sizeof(b) - 1L, 0L, 0L, 0L);
-    (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+    svc_close(fd);
     if (n <= 0)
         return -1;
     while (i < n && (b[i] < '0' || b[i] > '9'))
@@ -2105,7 +2531,7 @@ static int pm_maps_has(const char *needle)
             while (j < nl && buf[i + j] == needle[j])
                 j++;
             if (j == nl) {
-                (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+                svc_close(fd);
                 return 1;
             }
         }
@@ -2115,7 +2541,7 @@ static int pm_maps_has(const char *needle)
         for (i = 0; i < carry; i++)
             buf[i] = buf[total - carry + i];
     }
-    (void)svc_sys(S_NR_close, fd, 0L, 0L, 0L, 0L, 0L);
+    svc_close(fd);
     return 0;
 }
 
@@ -2290,6 +2716,7 @@ void (*a7c_ui_svc_test_mem_free)(void *p, uint32_t bytes);
 int32_t (*a7c_ui_svc_test_mem_read)(uint32_t va, void *buf, uint32_t len);
 int32_t (*a7c_ui_svc_test_mem_write)(uint32_t va, const void *buf, uint32_t len);
 int32_t (*a7c_ui_svc_test_mem_protect)(uint32_t va, uint32_t len, uint32_t prot);
+int32_t (*a7c_ui_svc_test_mem_base)(const char *name, uint32_t *base);
 int32_t (*a7c_ui_svc_test_proc_spawn)(const char *path,
                                       const char *const *argv,
                                       const char *const *envp,
@@ -2308,6 +2735,14 @@ int32_t (*a7c_ui_svc_test_net_status)(int32_t fd, uint32_t *flags);
 int32_t (*a7c_ui_svc_test_pm_install)(void);
 int32_t (*a7c_ui_svc_test_pm_inhibit)(void);
 int32_t (*a7c_ui_svc_test_pm_release)(void);
+
+int32_t a7c_ui_os_page_prot(uint32_t va, uint32_t *prot)
+{
+    (void)va;
+    if (prot)
+        *prot = 0u;
+    return -1;
+}
 
 static int32_t os_touch_poll(A7cUiTouchRaw *out)
 {
@@ -2495,6 +2930,12 @@ static int32_t os_mem_protect(uint32_t va, uint32_t len, uint32_t prot)
 {
     return a7c_ui_svc_test_mem_protect
                ? a7c_ui_svc_test_mem_protect(va, len, prot) : -1;
+}
+
+static int32_t os_mem_module_base(const char *name, uint32_t *base)
+{
+    return a7c_ui_svc_test_mem_base
+               ? a7c_ui_svc_test_mem_base(name, base) : -1;
 }
 
 static int32_t os_proc_spawn(const char *path, const char *const *argv,

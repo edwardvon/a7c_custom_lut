@@ -76,6 +76,11 @@ UI_MODULE_SECTION = "a7c_ui_modules"
 UI_MODULE_SYMS = ("zvc_mod_hub",)
 UI_MODULE_COUNT = len(UI_MODULE_SYMS)
 
+# 交付 ELF 用 --strip-all 裁掉整张 .symtab/.strtab（约 5 KB，符号均隐藏可见性，
+# 不能进 .dynsym 以免引入 PLT/GLOB_DAT）；verify() 的符号取值改对照同参数链接的
+# 符号版（仅 build 目录中间产物，不随 prebuilt 交付），并逐段比对已加载字节一致。
+SO_SYM = OUT / "libzvc_preload.sym.so"
+
 
 def zig_path():
     env = os.environ.get("ZVC_ZIG")
@@ -111,6 +116,7 @@ def build_commands():
                 "-nostdlib", "-shared",
                 "-Wl,-init,zvc_preload_init", "-Wl,-soname,libzvc_preload.so",
                 "-Wl,--build-id=none", "-Wl,--no-rosegment",
+                "-Wl,--discard-all",  # GCC 分支保留符号表（体积优化仅 Zig 路径做 strip）
                 str(SRC_PRELOAD), str(SRC_RUNTIME),
                 str(SRC_UI_WIDGET), str(SRC_UI_CORE), str(SRC_UI_REGISTRY),
                 str(SRC_UI_HUB),
@@ -156,6 +162,17 @@ def build_commands():
         "-fno-stack-protector", "-fno-unwind-tables",
         "-fno-asynchronous-unwind-tables", "-nostdlib", "-c",
     ]
+    objs = [
+        str(arm_obj), str(rt_obj), str(ui_obj), str(core_obj), str(reg_obj),
+        str(hub_obj), str(parse_obj), str(loader_obj), str(arena_obj),
+        str(svc_obj), str(nhook_obj), str(cmd_obj), str(wifi_obj),
+        str(svc_gen_obj), str(lv_obj), str(fsys_obj), str(huikh_obj),
+        str(pmhook_obj),
+    ]
+    link = [
+        str(zig), "ld.lld", "-m", "armelf_linux_eabi", "-shared", "--no-rosegment",
+        "--init=zvc_preload_init", "--soname=libzvc_preload.so", "--build-id=none",
+    ]
     return [
         arm_flags + [str(SRC_PRELOAD), "-o", str(arm_obj)],
         arm_flags + [str(SRC_RUNTIME), "-o", str(rt_obj)],
@@ -172,29 +189,40 @@ def build_commands():
         thumb_flags + inc + cfg_flags + [str(SRC_UI_WIFI), "-o", str(wifi_obj)],
         thumb_flags + inc + cfg_flags + [str(SRC_UI_SVC), "-o", str(svc_gen_obj)],
         thumb_flags + inc + cfg_flags + [str(SRC_LUT_VIEW), "-o", str(lv_obj)],
-        arm_flags + inc + [str(SRC_FSYS), "-o", str(fsys_obj)],
+        thumb_flags + inc + [str(SRC_FSYS), "-o", str(fsys_obj)],
         thumb_flags + [str(SRC_UI_EVT_HOOK), "-o", str(huikh_obj)],
         thumb_flags + [str(SRC_PM_HOOK), "-o", str(pmhook_obj)],
-        [
-            str(zig), "ld.lld", "-m", "armelf_linux_eabi", "-shared", "--no-rosegment",
-            "--init=zvc_preload_init", "--soname=libzvc_preload.so", "--build-id=none",
-            "-o", str(SO), str(arm_obj), str(rt_obj), str(ui_obj),
-            str(core_obj), str(reg_obj), str(hub_obj),
-            str(parse_obj), str(loader_obj), str(arena_obj), str(svc_obj),
-            str(nhook_obj), str(cmd_obj),
-            str(wifi_obj), str(svc_gen_obj), str(lv_obj),
-            str(fsys_obj), str(huikh_obj), str(pmhook_obj),
-        ],
+        link + ["--strip-all", "-o", str(SO), *objs],      # 交付件：无 .symtab/.strtab
+        link + ["--discard-all", "-o", str(SO_SYM), *objs],  # verify 取证用符号版
     ]
 
 
-def verify(path: Path):
+def verify(path: Path, sym_path: Path = None):
+    import io
     from elftools.elf.elffile import ELFFile
     from elftools.elf.dynamic import DynamicSection
     from elftools.elf.sections import SymbolTableSection
 
+    raw = path.read_bytes()
+    elf = ELFFile(io.BytesIO(raw))
+    sym_elf = elf
+    if sym_path is not None:
+        raw_sym = sym_path.read_bytes()
+        sym_elf = ELFFile(io.BytesIO(raw_sym))
+        # strip 只应移除非加载的符号表；逐 PT_LOAD 比对布局与已加载字节，确保符号取值可套用到交付件。
+        seg = lambda e: [(ph["p_type"], ph["p_offset"], ph["p_vaddr"],
+                          ph["p_filesz"], ph["p_memsz"], ph["p_flags"])
+                         for ph in e.iter_segments()]
+        assert seg(elf) == seg(sym_elf), "stripped/symbolized preload layout differs"
+        for ph in elf.iter_segments():
+            if ph["p_type"] == "PT_LOAD":
+                off, sz = ph["p_offset"], ph["p_filesz"]
+                # 首个 PT_LOAD 覆盖 ELF 头；e_shoff/e_shnum/e_shstrndx 随符号表增减变化，
+                # 运行期不读这些字段，故从 ELF 头之后（52 B）起比对。
+                beg = max(off, 52)
+                assert raw[beg:off + sz] == raw_sym[beg:off + sz], \
+                    "loaded bytes differ between stripped and symbolized preload"
     with path.open("rb") as fh:
-        elf = ELFFile(fh)
         assert elf["e_machine"] == "EM_ARM", f"not an ARM ELF: {elf['e_machine']}"
         assert elf["e_type"] == "ET_DYN", f"not ET_DYN: {elf['e_type']}"
         assert elf["e_flags"] & 0xFF000000 == 0x05000000, "not EABI version 5"
@@ -227,12 +255,13 @@ def verify(path: Path):
         assert "DT_INIT" in tags, "missing DT_INIT"
         assert "DT_NEEDED" not in tags, "unexpected DT_NEEDED"
 
-        symtab = next((s for s in elf.iter_sections()
+        symtab = next((s for s in sym_elf.iter_sections()
                        if isinstance(s, SymbolTableSection) and s.name == ".symtab"), None)
-        assert symtab is not None, "no .symtab"
+        assert symtab is not None, "no .symtab in symbolized preload"
+        symsrc = symtab
         all_syms = {}
-        for sym in symtab.iter_symbols():
-            if sym.name:
+        for sym in symsrc.iter_symbols():
+            if sym.name and sym["st_shndx"] not in (SHN_UNDEF, "SHN_UNDEF"):
                 all_syms[sym.name] = {
                     "value": sym["st_value"],
                     "size": sym["st_size"],
@@ -321,7 +350,6 @@ def verify(path: Path):
                   if ph["p_vaddr"] <= ui_start and ui_stop <= ph["p_vaddr"] + ph["p_filesz"]]
         assert ui_seg, \
             f"{UI_MODULE_SECTION} [{ui_start:#x},{ui_stop:#x}) not in file-backed writable PT_LOAD"
-        raw = path.read_bytes()
 
         def read_u32(va):
             for ph in loads:
@@ -372,10 +400,18 @@ def verify(path: Path):
 
 def main():
     OUT.mkdir(exist_ok=True)
+    try:
+        SO_SYM.unlink()
+    except OSError:
+        pass
     for cmd in build_commands():
         print("+", " ".join(cmd))
         subprocess.run(cmd, check=True)
-    info = verify(SO)
+    info = verify(SO, SO_SYM if SO_SYM.exists() else None)
+    try:
+        SO_SYM.unlink()
+    except OSError:
+        pass
     data = SO.read_bytes()
     manifest = {
         "file": SO.name,

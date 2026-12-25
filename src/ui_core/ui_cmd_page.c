@@ -9,8 +9,8 @@ typedef uint16_t u16;
 typedef uint32_t u32;
 typedef int32_t i32;
 
-#define CMD_PANEL_N 5u
-#define CMD_LABEL_N 14u
+#define CMD_PANEL_N ZVC_CMD_PANELS
+#define CMD_LABEL_N ZVC_CMD_LABELS
 #define CMD_ROWS    6u
 
 enum {
@@ -203,6 +203,10 @@ uint32_t a7c_ui_cmd_count(const A7cUiModule *m)
 
 int32_t a7c_ui_cmd_activate(const A7cUiModule *m)
 {
+    if (!m) {
+        g_cmd_target = 0; /* NULL = 清空当前目标（enter 失败回滚） */
+        return 0;
+    }
     if (!cmd_slot_of(m))
         return -1;
     g_cmd_target = m;
@@ -337,8 +341,9 @@ static int32_t cmd_enter(ZvcUi *ui, uint32_t route)
     if (!cmd_slot_of(g_cmd_target))
         return 0;
     if (!g_cmd.built) {
-        void *pool = zvc_ui_pool_alloc(
-            ZVC_UI_BYTES(CMD_PANEL_N, CMD_LABEL_N));
+        /* 走核心统一 owner 控件池记账（owner=命令页伪模块，预算 5+14 已计入
+         * ZVC_UI_MAX_* 预留，不再绕过 g_pool_total 直接分配）。 */
+        void *pool = zvc_ui_pool(ui, ZVC_UI_BYTES(CMD_PANEL_N, CMD_LABEL_N));
         if (!pool)
             return 0;
         g_cmd.pool = pool;
@@ -509,8 +514,8 @@ static A7cUiModule g_cmd_page_mod = {
     .title = 0u,
     .route = 0u,
     .kind = (uint32_t)ZVC_UI_KIND_PAGE,
-    .panel_budget = 0u,
-    .label_budget = 0u,
+    .panel_budget = (uint16_t)ZVC_CMD_PANELS,
+    .label_budget = (uint16_t)ZVC_CMD_LABELS,
     .order = 0,
     .enter = cmd_enter,
     .action = cmd_action,
@@ -521,4 +526,9 @@ static A7cUiModule g_cmd_page_mod = {
 const A7cUiModule *a7c_ui_cmd_page_module(void)
 {
     return &g_cmd_page_mod;
+}
+
+const A7cUiModule *a7c_ui_cmd_page_target(void)
+{
+    return g_cmd_target;
 }

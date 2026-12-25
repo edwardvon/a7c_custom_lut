@@ -19,9 +19,7 @@ typedef uint32_t u32;
 #define A7C_TITLE_MAX 48u
 
 typedef struct {
-    const char *cn;
-    const char *tw;
-    const char *en;
+    const char *txt;
     const void *owner;
     u8 used;
 } A7cTitleEnt;
@@ -31,7 +29,10 @@ static A7cTitleEnt g_titles[A7C_TITLE_MAX];
 static u32 g_title_count; /* 已使用过的最大槽位高水位 */
 
 /* ================= 钩子节点表 ================= */
-#define A7C_HOOK_MAX 8u
+/* 2026-12-25 扩容 8→16：boot 守卫（2）+ 会话钩子（LUTSEL VIEW 5 / LCD HUD 2 /
+ * WIFI TOUCH 1 / LUTMGR FRAME_PUMP 1 / hub 或命令页 TOUCH 1）峰值可达 11；
+ * 各模块仍须成对 add/del，不得依赖常驻占用。 */
+#define A7C_HOOK_MAX 16u
 
 typedef struct {
     u32 kind;
@@ -42,6 +43,24 @@ typedef struct {
 
 static A7cHookNode g_hooks[A7C_HOOK_MAX];
 static u32 g_hook_count;
+/* 事件线程（EVT 分发）与 UI 线程（enter/leave add/del）共享钩子表：
+ * 用极短自旋锁只保护表读写与快照复制，回调一律在锁外执行（允许回调内
+ * 再次 add/del 自身钩子，避免递归死锁）。 */
+static volatile int g_hook_lock;
+
+static void hooks_lock(void)
+{
+    while (__sync_lock_test_and_set(&g_hook_lock, 1)) {
+        while (g_hook_lock)
+            __sync_synchronize();
+    }
+}
+
+static void hooks_unlock(void)
+{
+    __sync_synchronize();
+    __sync_lock_release(&g_hook_lock);
+}
 
 /* ================= 按 owner 的 UI 池分槽 ================= */
 typedef struct {
@@ -50,7 +69,8 @@ typedef struct {
     u32 bytes;
 } A7cPoolSlot;
 
-static A7cPoolSlot g_pools[A7C_UI_MAX_MODULES];
+#define A7C_POOL_OWNERS (A7C_UI_MAX_MODULES + 1u) /* 模块 + 核心命令页伪 owner */
+static A7cPoolSlot g_pools[A7C_POOL_OWNERS];
 static u32 g_pool_total;
 
 /* ================= 归属上下文 ================= */
@@ -61,6 +81,25 @@ static const void *g_owner_stack[8];
 static u32 g_owner_depth;
 static const A7cUiModule *g_current_mod;
 static volatile int g_lifecycle_busy;
+
+/* EVT 钩子回调可能运行在输入线程：用独立 dispatch owner + gettid 识别线程，
+ * 不写全局 owner 栈，避免与 UI 线程 enter/leave 的归属上下文互相覆盖。 */
+static struct {
+    volatile long tid;
+    const void *volatile owner;
+} g_ds;
+
+static long hooks_gettid(void)
+{
+#if defined(__arm__)
+    register uint32_t r7 __asm__("r7") = 224u;
+    register uint32_t r0 __asm__("r0") = 0u;
+    __asm__ volatile("svc 0" : "+r"(r0) : "r"(r7) : "memory");
+    return (long)r0;
+#else
+    return 1L;
+#endif
+}
 
 static void owner_push(const void *o)
 {
@@ -88,6 +127,9 @@ static const void *cur_owner(void)
      * 在卸载/回滚时能按模块回收。 */
     if (g_load_owner)
         return g_load_owner_mod ? (const void *)g_load_owner_mod : g_load_owner;
+    const void *d = g_ds.owner;
+    if (d && hooks_gettid() == g_ds.tid)
+        return d;
     return g_active_owner;
 }
 
@@ -101,14 +143,13 @@ static int str_eq(const char *a, const char *b)
 }
 
 /* ---------------- 标题 ---------------- */
-uint32_t a7c_ui_title_register(const char *cn, const char *tw, const char *en)
+uint32_t a7c_ui_title_register(const char *txt)
 {
-    if (!cn || !tw || !en)
+    if (!txt)
         return A7C_UI_TITLE_FAIL;
     for (u32 i = 0; i < g_title_count; i++) {
         const A7cTitleEnt *e = &g_titles[i];
-        if (e->used && str_eq(e->cn, cn) && str_eq(e->tw, tw) &&
-            str_eq(e->en, en))
+        if (e->used && str_eq(e->txt, txt))
             return (u32)ZVC_TXT_COUNT + i;
     }
     u32 slot = g_title_count;
@@ -124,9 +165,7 @@ uint32_t a7c_ui_title_register(const char *cn, const char *tw, const char *en)
         g_title_count++;
     }
     A7cTitleEnt *e = &g_titles[slot];
-    e->cn = cn;
-    e->tw = tw;
-    e->en = en;
+    e->txt = txt;
     e->owner = cur_owner();
     e->used = 1u;
     return (u32)ZVC_TXT_COUNT + slot;
@@ -148,12 +187,7 @@ const char *a7c_ui_text(uint32_t id)
     if (idx >= g_title_count || !g_titles[idx].used)
         return "";
     const A7cTitleEnt *e = &g_titles[idx];
-    int mode = zvc_lang_mode();
-    if (mode == ZVC_LANG_ZH_CN)
-        return e->cn ? e->cn : "";
-    if (mode == ZVC_LANG_ZH_TW)
-        return e->tw ? e->tw : "";
-    return e->en ? e->en : "";
+    return e->txt ? e->txt : "";
 }
 
 static void titles_remove_owner(const void *owner)
@@ -162,9 +196,7 @@ static void titles_remove_owner(const void *owner)
         A7cTitleEnt *e = &g_titles[i];
         if (!e->used || e->owner != owner)
             continue;
-        e->cn = 0;
-        e->tw = 0;
-        e->en = 0;
+        e->txt = 0;
         e->owner = 0;
         e->used = 0u;
     }
@@ -183,28 +215,56 @@ int32_t a7c_ui_hook_add(uint32_t kind, void *fn, uint32_t arg)
 {
     if (!fn || kind < A7C_HOOK_EVT_PUSH || kind > A7C_HOOK_TOUCH)
         return -1;
+    hooks_lock();
     for (u32 i = 0; i < g_hook_count; i++) {
         if (g_hooks[i].kind == kind && g_hooks[i].fn == fn) {
             g_hooks[i].arg = arg;
+            hooks_unlock();
             return 0;
         }
     }
-    if (g_hook_count >= A7C_HOOK_MAX)
+    if (g_hook_count >= A7C_HOOK_MAX) {
+        hooks_unlock();
         return -1;
-    /* 首个同类钩子到达时安装核心唯一跳板；安装失败则拒绝本次注册。
-     * TOUCH 复用 UI 帧泵站点做按帧轮询（与 FRAME_PUMP 共用唯一跳板）。 */
-    if (kind == A7C_HOOK_EVT_PUSH) {
-        if (a7c_ui_evt_hook_install() != 0)
-            return -1;
-    } else if (kind == A7C_HOOK_FRAME_PUMP || kind == A7C_HOOK_TOUCH) {
-        if (a7c_ui_pump_hook_install() != 0)
-            return -1;
+    }
+    int need_install = 1;
+    for (u32 i = 0; i < g_hook_count; i++) {
+        if (g_hooks[i].kind == kind) {
+            need_install = 0;
+            break;
+        }
+    }
+    hooks_unlock();
+    /* 跳板安装涉及 mprotect/写码，放在表锁之外执行（仅首个同类节点安装），
+     * 避免输入线程在表锁上自旋等待较长操作。 */
+    if (need_install) {
+        if (kind == A7C_HOOK_EVT_PUSH) {
+            if (a7c_ui_evt_hook_install() != 0)
+                return -1;
+        } else if (kind == A7C_HOOK_FRAME_PUMP || kind == A7C_HOOK_TOUCH) {
+            if (a7c_ui_pump_hook_install() != 0)
+                return -1;
+        }
+    }
+    hooks_lock();
+    /* 安装期间表可能已被其它线程修改：重新检查去重与容量。 */
+    for (u32 i = 0; i < g_hook_count; i++) {
+        if (g_hooks[i].kind == kind && g_hooks[i].fn == fn) {
+            g_hooks[i].arg = arg;
+            hooks_unlock();
+            return 0;
+        }
+    }
+    if (g_hook_count >= A7C_HOOK_MAX) {
+        hooks_unlock();
+        return -1;
     }
     A7cHookNode *n = &g_hooks[g_hook_count++];
     n->kind = kind;
     n->fn = fn;
     n->arg = arg;
     n->owner = cur_owner();
+    hooks_unlock();
     return 0;
 }
 
@@ -212,23 +272,33 @@ int32_t a7c_ui_hook_del(uint32_t kind, void *fn)
 {
     if (!fn)
         return -1;
+    /* 必须在模块 owner 上下文内摘除自己的节点；无 owner 上下文拒绝，
+     * 避免核心/宿主路径误删其它模块钩子（docs/40-UI与菜单/42）。 */
     const void *me = cur_owner();
+    if (!me)
+        return -1;
+    hooks_lock();
     for (u32 i = 0; i < g_hook_count; i++) {
         A7cHookNode *n = &g_hooks[i];
         if (n->kind != kind || n->fn != fn)
             continue;
-        if (me && n->owner && n->owner != me)
+        if (n->owner != me) {
+            hooks_unlock();
             return -1;
+        }
         for (u32 j = i + 1u; j < g_hook_count; j++)
             g_hooks[j - 1u] = g_hooks[j];
         g_hook_count--;
+        hooks_unlock();
         return 0;
     }
+    hooks_unlock();
     return -1;
 }
 
 static void hooks_remove_owner(const void *owner)
 {
+    hooks_lock();
     u32 w = 0;
     for (u32 i = 0; i < g_hook_count; i++) {
         if (g_hooks[i].owner == owner)
@@ -238,14 +308,17 @@ static void hooks_remove_owner(const void *owner)
         w++;
     }
     g_hook_count = w;
+    hooks_unlock();
 }
 
 static void hooks_retarget(const void *from, const void *to)
 {
+    hooks_lock();
     for (u32 i = 0; i < g_hook_count; i++) {
         if (g_hooks[i].owner == from)
             g_hooks[i].owner = to;
     }
+    hooks_unlock();
 }
 
 int32_t a7c_ui_hooks_evt_dispatch(uint32_t mgr, uint32_t ev, uint32_t flag)
@@ -254,6 +327,7 @@ int32_t a7c_ui_hooks_evt_dispatch(uint32_t mgr, uint32_t ev, uint32_t flag)
     u32 args[A7C_HOOK_MAX];
     const void *owners[A7C_HOOK_MAX];
     u32 n = 0;
+    hooks_lock();
     for (u32 i = 0; i < g_hook_count && n < A7C_HOOK_MAX; i++) {
         if (g_hooks[i].kind != A7C_HOOK_EVT_PUSH)
             continue;
@@ -262,10 +336,14 @@ int32_t a7c_ui_hooks_evt_dispatch(uint32_t mgr, uint32_t ev, uint32_t flag)
         owners[n] = g_hooks[i].owner;
         n++;
     }
+    hooks_unlock();
     for (u32 i = 0; i < n; i++) {
-        owner_push(owners[i]);
+        g_ds.tid = hooks_gettid();
+        __sync_synchronize();
+        g_ds.owner = owners[i];
         int32_t rc = fns[i](mgr, ev, flag, args[i]);
-        owner_pop();
+        __sync_synchronize();
+        g_ds.owner = 0;
         if (rc)
             return rc;
     }
@@ -278,6 +356,7 @@ void a7c_ui_hooks_pump_dispatch(void)
     u32 args[A7C_HOOK_MAX];
     const void *owners[A7C_HOOK_MAX];
     u32 n = 0;
+    hooks_lock();
     for (u32 i = 0; i < g_hook_count && n < A7C_HOOK_MAX; i++) {
         if (g_hooks[i].kind != A7C_HOOK_FRAME_PUMP)
             continue;
@@ -286,6 +365,7 @@ void a7c_ui_hooks_pump_dispatch(void)
         owners[n] = g_hooks[i].owner;
         n++;
     }
+    hooks_unlock();
     for (u32 i = 0; i < n; i++) {
         owner_push(owners[i]);
         (void)fns[i](0u, 0u, 0u, args[i]);
@@ -296,32 +376,39 @@ void a7c_ui_hooks_pump_dispatch(void)
 /* 触摸钩子：是否注册、向当前活跃模块分发（返回 1=消费/停止）。 */
 int a7c_ui_hooks_touch_active(void)
 {
+    int active = 0;
+    hooks_lock();
     for (u32 i = 0; i < g_hook_count; i++) {
-        if (g_hooks[i].kind == A7C_HOOK_TOUCH)
-            return 1;
+        if (g_hooks[i].kind == A7C_HOOK_TOUCH) {
+            active = 1;
+            break;
+        }
     }
-    return 0;
+    hooks_unlock();
+    return active;
 }
 
 int32_t a7c_ui_hooks_touch_dispatch(const ZvcUiTouchEvent *ev)
 {
-    if (!ev)
+    if (!ev || !g_current_mod)
         return 0;
     A7cUiTouchFn fns[A7C_HOOK_MAX];
     u32 args[A7C_HOOK_MAX];
     const void *owners[A7C_HOOK_MAX];
     u32 n = 0;
+    hooks_lock();
     for (u32 i = 0; i < g_hook_count && n < A7C_HOOK_MAX; i++) {
         if (g_hooks[i].kind != A7C_HOOK_TOUCH)
             continue;
-        if (g_current_mod && g_hooks[i].owner &&
-            g_hooks[i].owner != (const void *)g_current_mod)
+        /* 仅当前活跃模块的节点参与分发；无活跃模块不广播。 */
+        if (g_hooks[i].owner != (const void *)g_current_mod)
             continue;
         fns[n] = (A7cUiTouchFn)g_hooks[i].fn;
         args[n] = g_hooks[i].arg;
         owners[n] = g_hooks[i].owner;
         n++;
     }
+    hooks_unlock();
     for (u32 i = 0; i < n; i++) {
         owner_push(owners[i]);
         int32_t rc = fns[i](ev, args[i]);
@@ -333,26 +420,38 @@ int32_t a7c_ui_hooks_touch_dispatch(const ZvcUiTouchEvent *ev)
 }
 
 /* 原生 view 五站点同步回调（v4）：首个匹配钩子执行并返回其值。
- * 核心只向当前活跃 VIEW 模块（g_current_mod）的钩子分发，模块无需自判 armed。 */
+ * 核心只向当前活跃 VIEW 模块（g_current_mod）的钩子分发，模块无需自判 armed；
+ * 无活跃模块时一律不派发（enter 失败/退出后残留节点不会误接管原厂视图）。 */
 int32_t a7c_ui_hooks_view_call(uint32_t kind, uint32_t a, uint32_t b,
                                uint32_t c, int32_t *out)
 {
     if (out)
         *out = 0;
+    if (!g_current_mod)
+        return 0;
+    A7cUiHookFn fn = 0;
+    u32 arg = 0u;
+    const void *owner = 0;
+    hooks_lock();
     for (u32 i = 0; i < g_hook_count; i++) {
         if (g_hooks[i].kind != kind)
             continue;
-        if (g_current_mod && g_hooks[i].owner &&
-            g_hooks[i].owner != (const void *)g_current_mod)
+        if (g_hooks[i].owner != (const void *)g_current_mod)
             continue;
-        owner_push(g_hooks[i].owner);
-        int32_t rc = ((A7cUiHookFn)g_hooks[i].fn)(a, b, c, g_hooks[i].arg);
-        owner_pop();
-        if (out)
-            *out = rc;
-        return 1;
+        fn = (A7cUiHookFn)g_hooks[i].fn;
+        arg = g_hooks[i].arg;
+        owner = g_hooks[i].owner;
+        break;
     }
-    return 0;
+    hooks_unlock();
+    if (!fn)
+        return 0;
+    owner_push(owner);
+    int32_t rc = fn(a, b, c, arg);
+    owner_pop();
+    if (out)
+        *out = rc;
+    return 1;
 }
 
 /* ---------------- UI 池分槽 ---------------- */
@@ -363,7 +462,7 @@ void *a7c_ui_pool_get(const A7cUiModule *m, uint32_t bytes)
     u32 cap = ZVC_UI_BYTES(m->panel_budget, m->label_budget);
     if (bytes > cap)
         return 0;
-    for (u32 i = 0; i < A7C_UI_MAX_MODULES; i++) {
+    for (u32 i = 0; i < A7C_POOL_OWNERS; i++) {
         A7cPoolSlot *s = &g_pools[i];
         if (s->owner == m)
             return s->bytes >= bytes ? s->ptr : 0;
@@ -371,14 +470,14 @@ void *a7c_ui_pool_get(const A7cUiModule *m, uint32_t bytes)
     if (g_pool_total + bytes >
         ZVC_UI_BYTES(ZVC_UI_MAX_PANELS, ZVC_UI_MAX_LABELS))
         return 0;
-    u32 slot = A7C_UI_MAX_MODULES;
-    for (u32 i = 0; i < A7C_UI_MAX_MODULES; i++) {
+    u32 slot = A7C_POOL_OWNERS;
+    for (u32 i = 0; i < A7C_POOL_OWNERS; i++) {
         if (!g_pools[i].owner) {
             slot = i;
             break;
         }
     }
-    if (slot >= A7C_UI_MAX_MODULES)
+    if (slot >= A7C_POOL_OWNERS)
         return 0;
     void *p = zvc_ui_pool_alloc(bytes);
     if (!p)
@@ -394,7 +493,7 @@ void a7c_ui_pool_release(const A7cUiModule *m)
 {
     if (!m)
         return;
-    for (u32 i = 0; i < A7C_UI_MAX_MODULES; i++) {
+    for (u32 i = 0; i < A7C_POOL_OWNERS; i++) {
         A7cPoolSlot *s = &g_pools[i];
         if (s->owner != m)
             continue;
@@ -488,6 +587,23 @@ static void dev_cacheflush(uint32_t start, uint32_t end)
 {
     (void)svc6(0x0f0002L, (long)start, (long)end, 0L, 0L, 0L, 0L);
 }
+
+static int32_t dev_protect_image(void *ctx, uint8_t *img, uint32_t span,
+                                 const uint8_t *prots, uint32_t pages)
+{
+    (void)ctx;
+    (void)span;
+    if (!img || !prots)
+        return -1;
+    uint32_t base = (uint32_t)(uintptr_t)img;
+    for (uint32_t i = 0; i < pages; i++) {
+        uint32_t p = prots[i] ? (uint32_t)prots[i] : 1u;
+        if (svc6(125L, (long)(base + i * 0x1000u), 0x1000L, (long)p,
+                 0L, 0L, 0L) != 0)
+            return -1;
+    }
+    return 0;
+}
 #else
 static uint32_t dev_map(uint32_t size, int prot)
 {
@@ -504,6 +620,12 @@ static void dev_cacheflush(uint32_t start, uint32_t end)
 {
     (void)start;
     (void)end;
+}
+static int32_t dev_protect_image(void *ctx, uint8_t *img, uint32_t span,
+                                 const uint8_t *prots, uint32_t pages)
+{
+    (void)ctx; (void)img; (void)span; (void)prots; (void)pages;
+    return 0;
 }
 #endif
 
@@ -838,6 +960,12 @@ static void dev_nh_cacheflush(void *ctx, uint32_t start, uint32_t end)
     dev_cacheflush(start, end);
 }
 
+static int dev_nh_prot_query(void *ctx, uint32_t va, uint32_t *prot)
+{
+    (void)ctx;
+    return a7c_ui_os_page_prot(va, prot);
+}
+
 static void *dev_nh_alloc_stub(void *ctx, uint32_t bytes)
 {
     (void)ctx;
@@ -888,6 +1016,13 @@ static void dev_nh_cacheflush(void *ctx, uint32_t start, uint32_t end)
 {
     (void)ctx; (void)start; (void)end;
 }
+static int32_t dev_nh_prot_query(void *ctx, uint32_t va, uint32_t *prot)
+{
+    (void)ctx; (void)va;
+    if (prot)
+        *prot = 0u;
+    return -1;
+}
 static void *dev_nh_alloc_stub(void *ctx, uint32_t bytes)
 {
     (void)ctx; (void)bytes;
@@ -916,6 +1051,7 @@ static const A7cNativeHookOps g_nh_ops = {
     .cacheflush = dev_nh_cacheflush,
     .alloc_stub = dev_nh_alloc_stub,
     .current_owner = dev_nh_current_owner,
+    .mem_prot_query = dev_nh_prot_query,
 };
 
 static void dev_owner_begin(void *ctx, const void *token, uint32_t ram_budget);
@@ -945,6 +1081,7 @@ static const A7cModOps g_mod_ops = {
     .unmap_image = dev_unmap_image,
     .image_base = dev_image_base,
     .flush_image = dev_flush_image,
+    .protect_image = dev_protect_image,
     .call_entry = dev_call_entry,
     .call_init = dev_call_init,
     .owner_begin = dev_owner_begin,
@@ -1077,8 +1214,10 @@ static int32_t dev_mod_busy(void *ctx, const A7cUiModule *m)
     (void)ctx;
     if (!m)
         return 0;
+    /* CMD 模块的命令页打开期间 g_cmd_target 指向它（当前模块为命令页伪模块），
+     * 也视为忙，防止卸载留下悬空 def 指针。 */
     return (g_current_mod == m || g_active_owner == (const void *)m ||
-            g_lifecycle_busy) ? 1 : 0;
+            a7c_ui_cmd_page_target() == m || g_lifecycle_busy) ? 1 : 0;
 }
 
 /* ================= 宿主函数表 ================= */

@@ -59,10 +59,10 @@ python -m unittest discover -s tools -p "test_*.py"
 
 当前离线产物（2026-12-18 Host ABI v7 重编，page7 直列入口）：
 
-- `prebuilt/sd/7CM/MODS/LCDCAL.7CM`（中间产物 `build/ui_mods/lcd_cal.7CM`）：21464 B、span 24576、重定位 7、`ram_budget` 0、`flags=1`（boot），含 68 B `a7c_mod_page7`
-- 文件 md5：`79a384db6ab957e4a1e530bc2fd2a321`
-- 需与含 boot 自启帧泵的 preload/prebuilt 配套（prebuilt `libzvc_preload.so` 78280 B、`zvc_boot.elf` 18132 B、`page7.bin` 4858 B；旧 v5/v6 `.7CM` 经只读兼容视图运行，更早/越界版本按头部拒绝）
-- `check_ui_modules.py`（preload text 42364 B / bss 29416 B）、`test_ui_modules.py`（26 项）、`test_prebuilt.py`（3 项）、`test_ui_mod_loader.py`（25 项）与 boot gates 通过
+- `prebuilt/sd/7CM/MODS/LCDCAL.7CM`（中间产物 `build/ui_mods/lcd_cal.7CM`）：23120 B、span 24576、重定位 7、`ram_budget` 0、`flags=1`（boot），含 68 B `a7c_mod_page7`
+- 文件 md5：`15d2a4eaa53bac0ddd303a85f7eb9c0a`
+- 需与含 boot 自启帧泵的 preload/prebuilt 配套（prebuilt `libzvc_preload.so` 55240 B、`zvc_boot.elf` 18128 B、`page7.bin` 4858 B、`lut_view.bin` 1908 B；旧 v5/v6 `.7CM` 经只读兼容视图运行，更早/越界版本按头部拒绝）
+- `check_ui_modules.py`（preload text 43252 B / bss 统计 31684 B）、`test_ui_modules.py`（26 项）、`test_prebuilt.py`（3 项）、`test_ui_mod_loader.py`（25 项）与 boot gates 通过
 
 部署方式：执行 `python tools/build_all.py --prebuilt`；因 boot 自启机制位于 preload，需同时按 L4 备份并更新 `/setting/zvc/` 的 `prebuilt/libzvc_preload.so`、`prebuilt/zvc_boot.elf`（`persist.py install`，配套 `page7.bin`/`lut_view.bin` 未变），并把 `prebuilt/sd/7CM/MODS/LCDCAL.7CM` 覆盖 SD 卡 `B:/7CM/MODS/LCDCAL.7CM` 后重启；回退用旧载荷或卸载。
 

@@ -6,10 +6,16 @@
 
 #include <stdint.h>
 
-/* 显式启动内嵌后端（解压落盘并拉起 daemon）；成功/已运行返回 1，缺服务或失败返回 0。
- * 后台默认不启动：仅后台服务页行 0 OK 开启时调用；UI enter/refresh 不自动调用。
- * 若 state/daemon_off 存在（用户显式关闭标记），直接返回 0。 */
+/* 启动内嵌后端（解压落盘并拉起 daemon）；成功/已运行返回 1，缺服务或失败返回 0。
+ * 后台默认不启动：由后台服务页行 0 OK 显式调用；配置 autostart=1（开机自启）时
+ * 冷开机首帧由 boot 模块 a7c_mod_init 调用。若 state/daemon_off 存在（显式关闭标记），返回 0。 */
 int wifi_embed_ensure(void);
+
+/* 分步启动（供 UI 帧泵状态机避免一次阻塞）：
+ * prepare = 解压+校验+落盘+marker（已部署/已禁用返回 0/1 语义同 ensure）；
+ * spawn   = 检查存活、chmod 0755、PROC spawn 并校验 out_pid > 0。 */
+int wifi_embed_prepare(void);
+int wifi_embed_spawn(void);
 
 /* 后台服务开关（持久标记 /tmp/wifi_shell/state/daemon_off）：1=启用（默认）。 */
 int wifi_embed_enabled(void);

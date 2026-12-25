@@ -374,6 +374,17 @@ static uint32_t parse_elf(const uint8_t *buf, A7cModPlan *plan)
     }
     if (plan->seg_count == 0u || max_end == 0u)
         return A7C_MOD_FAIL_ELF;
+    /* PT_LOAD 段区间不得重叠（各段 vaddr+memsz 已在上面做过溢出校验）。 */
+    for (uint32_t i = 0; i < plan->seg_count; i++) {
+        uint32_t a0 = plan->segs[i].vaddr;
+        uint32_t a1 = a0 + plan->segs[i].memsz;
+        for (uint32_t j = i + 1u; j < plan->seg_count; j++) {
+            uint32_t b0 = plan->segs[j].vaddr;
+            uint32_t b1 = b0 + plan->segs[j].memsz;
+            if (a0 < b1 && b0 < a1)
+                return A7C_MOD_FAIL_ELF;
+        }
+    }
     uint32_t span = (max_end + 0xfffu) & ~0xfffu;
     if (max_end > 0xffffffffu - 0xfffu || span == 0u || span > A7C_MOD_MAX_SPAN)
         return A7C_MOD_FAIL_NOMEM;

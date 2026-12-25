@@ -467,7 +467,11 @@ static void touch_cancel(void)
 
 void a7c_ui_touch_pump(void)
 {
-    if (!a7c_ui_hooks_touch_active()) {
+    /* 仅当处于自绘模块会话（armed 为 page7 token/hub 且 g_ui.mod 活跃）且存在
+     * TOUCH 钩子时才轮询触摸硬件；原厂取景/回放/退出瞬态不读触摸，避免抢占。 */
+    uint32_t armed = zvc_ui_route_state.armed;
+    if (!g_ui.mod || armed == 0u || armed == 3u ||
+        !a7c_ui_hooks_touch_active()) {
         g_touch.active = 0u;
         return;
     }
@@ -641,14 +645,19 @@ static int32_t ui_launch_route(ZvcUi *ui, const A7cUiModule *mod, uint32_t route
     a7c_ui_registry_init();
     if (!ui || !mod || mod->struct_size != (uint32_t)sizeof(A7cUiModule))
         return 0;
+    int is_cmd = 0;
     if (mod->kind == (uint32_t)ZVC_UI_KIND_CMD) {
         /* 命令型模块由核心通用命令页接管渲染与交互。 */
         if (a7c_ui_cmd_activate(mod) != 0)
             return 0;
         mod = a7c_ui_cmd_page_module();
+        is_cmd = 1;
     }
-    if (!mod || !mod->enter)
+    if (!mod || !mod->enter) {
+        if (is_cmd)
+            (void)a7c_ui_cmd_activate(0);
         return 0;
+    }
     const A7cUiModule *prev = ui->mod;
     g_pending_hub = 0u;
     ui->mod = mod;
@@ -658,6 +667,10 @@ static int32_t ui_launch_route(ZvcUi *ui, const A7cUiModule *mod, uint32_t route
     int32_t er = mod->enter(ui, route);
     a7c_ui_enter_end();
     if (er == 0) {
+        /* 命令页 enter 失败时清目标，避免 dev_mod_busy 永久占用该模块。 */
+        if (is_cmd)
+            (void)a7c_ui_cmd_activate(0);
+        a7c_ui_pool_release(mod);
         a7c_ui_leave_scope(mod);
         ui->mod = prev;
         a7c_ui_services_set_current(prev);
@@ -677,8 +690,9 @@ static int32_t ui_launch_route(ZvcUi *ui, const A7cUiModule *mod, uint32_t route
                 a7c_ui_owner_enter(mod);
                 (void)mod->leave(ui);
                 a7c_ui_owner_leave();
-                a7c_ui_leave_scope(mod);
             }
+            a7c_ui_pool_release(mod);
+            a7c_ui_leave_scope(mod);
             ui->mod = prev;
             a7c_ui_services_set_current(prev);
             a7c_ui_services_set_busy(0);
@@ -769,6 +783,7 @@ static const A7cUiModule *direct_view_enter(uint32_t view, const A7cUiModule *m,
     int32_t er = m->enter(&g_ui, route);
     a7c_ui_enter_end();
     if (er == 0) {
+        a7c_ui_pool_release(m);
         a7c_ui_leave_scope(m);
         g_ui.mod = 0;
         g_ui.view = 0;
@@ -837,6 +852,7 @@ int32_t zvc_ui_on_action(uint32_t view, uint32_t raw)
             int32_t er = m->enter(&g_ui, armed);
             a7c_ui_enter_end();
             if (er == 0) {
+                a7c_ui_pool_release(m);
                 a7c_ui_leave_scope(m);
                 g_ui.mod = 0;
                 g_ui.view = 0;
@@ -859,6 +875,7 @@ int32_t zvc_ui_on_action(uint32_t view, uint32_t raw)
                         (void)m->leave(&g_ui);
                         a7c_ui_owner_leave();
                     }
+                    a7c_ui_pool_release(m);
                     a7c_ui_leave_scope(m);
                     g_ui.mod = 0;
                     g_ui.view = 0;
@@ -986,6 +1003,7 @@ void zvc_ui_on_exit(uint32_t view)
     zvc_ui_route_state.armed = 0u;
     g_pending_hub = 0u;
     g_menu_cons = 0u;
+    /* CLOSE_TO_HUB(3) 为历史遗留值，语义与 CLOSE_TO_TAB7 一致：统一回第 7 页签。 */
     if (rc == (int32_t)ZVC_UI_LEAVE_CLOSE_TO_TAB7 ||
         rc == (int32_t)ZVC_UI_LEAVE_CLOSE_TO_HUB)
         zvc_ui_reopen_menu_tab7();

@@ -218,6 +218,7 @@ typedef struct {
     int save_psk;       /* 1=允许保存密码（默认 1） */
     int auto_reconnect; /* 1=断线自动重连上次已保存网络（默认 0） */
     int allow_sleep;    /* 1=连接后允许相机正常休眠（默认 1）；0=连接期间禁止自动关机 */
+    int autostart;      /* 1=首次进入菜单加载 boot 模块时自动拉起 daemon，且豁免 60s 未连接自动关闭（默认 0）；进入页面/刷新不因此拉起 */
 } ws_conf_t;
 void conf_load(ws_conf_t *c);
 int conf_save(const ws_conf_t *c);

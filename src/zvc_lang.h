@@ -2,8 +2,7 @@
 
 #include <stdint.h>
 
-/* 相机当前 UI 语言，来自 libObj.so 的 LkmLanguageIF::GetMode()。
- * 与上游一致：只有 7（简中）/ 8（繁中）显示中文，其余语言回退 ASCII 英文。 */
+/* 历史语言常量（保留宏定义兼容）；当前构建仅编入简中文案。 */
 #define ZVC_LANG_ZH_CN 7
 #define ZVC_LANG_ZH_TW 8
 
@@ -91,7 +90,7 @@ enum {
     ZVC_TXT_NO_PACKS,
     ZVC_TXT_NO_IMPORTS,
     ZVC_TXT_NO_MODULES,
-    /* wifi_shell 模块三语文案（2026-12-18）。 */
+    /* wifi_shell 模块文案（简中；2026-12-18）。 */
     ZVC_TXT_WIFI,
     ZVC_TXT_WIFI_STATUS,
     ZVC_TXT_WIFI_SCAN,
@@ -153,6 +152,7 @@ enum {
     ZVC_TXT_COUNT
 };
 
+/* 文案表：每项仍保留三列 (name, 简中, 繁中, 英文)，当前仅编入简中列。 */
 #define ZVC_UI_STRINGS(X) \
     X(TITLE, "LUT管理 · ", "LUT管理 · ", "LUT Manage · ") \
     X(PACKS, "包列表", "包列表", "Packs") \
@@ -294,4 +294,3 @@ enum {
     X(DLNA_ST_ENABLED, "已启用", "已啟用", "Enabled")
 
 const char *zvc_sd_lang_text(uint32_t id);
-int zvc_lang_mode(void);
