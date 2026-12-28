@@ -43,7 +43,11 @@ GEN_LUTSEL = ROOT / "tools" / "gen_lutsel_plan.py"
 
 # SD UI modules built via their existing tool (intermediate output is ignored;
 # make_prebuilt.py copies them into prebuilt/sd/7CM/MODS/ with 8.3 names).
-UI_MODULES = ("lutsel", "lutmgr", "lcd_cal", "wifi_shell", "dlna_raw")
+# W1：发布链不构建/打包 wifi_shell（仅保留为开发可选工具）；新增 PHONELINK；
+# 独立 Wi-Fi Shell Lite（SHELL.7CM，仅启停/端口/开机自启）纳入发布链；
+# DLNARAW 已合并进 PHONELINK（不再单独构建/打包）。
+UI_MODULES = ("lutsel", "lutmgr", "lcd_cal", "phonelink",
+              "wifi_shell_lite")
 BUILD_UI_MOD = ROOT / "tools" / "build_ui_mod.py"
 UI_MOD_OUT = ROOT / "build" / "ui_mods"
 

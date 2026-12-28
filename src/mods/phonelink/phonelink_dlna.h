@@ -3,7 +3,8 @@
 /* ILCE-7C fw 2.02：libInfraDlnaControl.so 固定段偏移与两处补丁偏移。
  * 该库由固件按需加载（进入 Send to Smartphone 等），运行期基址不固定；
  * 模块经 MEM v2 module_base() 从 /proc/self/maps 实时解析基址，写入前校验
- * 门禁字节，固件/库不符时拒绝修改。 */
+ * 门禁字节，固件/库不符时拒绝修改。
+ * 合并后由 PHONELINK 会话自动 armed，不再提供独立 DLNARAW 命令入口。 */
 #define DLNA_RAW_LIB_NAME        "libInfraDlnaControl.so"
 #define DLNA_RAW_OFF_GATE        0x3bd4cu
 #define DLNA_RAW_GATE_LEN        12u

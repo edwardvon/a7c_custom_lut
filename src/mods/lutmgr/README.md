@@ -14,8 +14,9 @@
 | 加载策略 | **on_demand**（`flags=0`，无常驻 `a7c_mod_init`）；首次打开菜单 `ensure_loaded()` 时装载 |
 | page7 入口 | 「LUT管理」`PAGE`，`route=0`，order=20（同时进入 hub 的 PAGE 模块列表） |
 | Host ABI | 7（`required_abi=7`）；服务依赖 FS v2 / SD v1 / MEM v1 |
-| 资源 | `ram_budget=12288`，span 57344，重定位 11；当前容器 60920 B，md5 `1be370b2e0861738113f4c4a7cd8d305` |
-| 控件预算 | 16 Panel + 21 Label（四代新菜单风格） |
+| 资源 | `ram_budget=12288`，span 57344，重定位 11；C3 瘦身后当前容器 28396 B（原含网页页/7790 为 60920 B） |
+| 控件预算 | 15 Panel + 20 Label（三页签；原 16+21） |
+| 通信职责 | C3 起网页页/7790 HTTP/token 已迁入 `PHONELINK.7CM`；本模块仅保留包库 UI/存储，不依赖 TIME/NET |
 
 ## 文件职责
 

@@ -458,6 +458,8 @@ static int feed_catalog(const u8 *looks, u32 n, u32 sel,
             goto abort_hot;
         g_fl4_digest = digest;
         apply_mask(v2);
+        lutsel_exif_sync(sel, sel ? &g_sel.adjust[sel] : 0,
+                         (int32_t)g_sel.sharpness[sel]);
         return 0;
     abort_hot:
         (void)lutsel_kmod_ctrl(ZVC_FD_CATALOG, 0u, ZVC_CATALOG_HOT_ABORT);
@@ -681,7 +683,8 @@ static void clear_active_state(void)
     g_sel_path[0] = 0;
     {
         ZvcLookAdjust t = { 0, 0, 0, 0, 0u, 10u };
-        (void)lutsel_kmod_ctrl(ZVC_FD_APPLY, zvc_pack_adjust(t), 0u);
+        if (lutsel_kmod_ctrl(ZVC_FD_APPLY, zvc_pack_adjust(t), 0u) == 0)
+            lutsel_exif_sync(0u, 0, 127);
     }
 }
 

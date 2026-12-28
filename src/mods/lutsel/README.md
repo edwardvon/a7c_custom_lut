@@ -15,7 +15,7 @@
 | 加载策略 | **boot**（`A7C_UI_MOD_POLICY=1`，容器 `flags=1`；导出 `a7c_mod_init`） |
 | page7 入口 | 「LUT选择」`VIEW`，`route=1`，order=10（VIEW-only，不进入 hub） |
 | Host ABI | 7（`required_abi=7`）；服务依赖 FS v2 / SD v1 / KMOD v1 / MEM v1 |
-| 资源 | `ram_budget=4096`，span 40960，重定位 28；当前容器 32608 B，md5 `f621a1484c80aa631349190970334d47` |
+| 资源 | `ram_budget=4096`，span 49152，重定位 31；当前容器 37764 B，md5 `1b1a20f3b576e3a20611303cbc9e7b27` |
 | 私有状态 | `lutsel_state.h`：LUT 选择状态 1444 B（不再位于基座/VIEW 壳） |
 
 ## 文件职责
@@ -25,6 +25,7 @@
 | `ui_lutsel.c` | 模块描述符、`a7c_mod_init`、page7 入口、VIEW 生命周期胶水 |
 | `lut_select.c` | 原生 `ViewCreativeStyle` 面板接管：五站点 `VIEW_*` 钩子、槽选择/微调与提交/取消交互 |
 | `lutsel_backend.c` | `look.conf` 读取与回退、`ZVLOOK01` 包校验、FL4 加载、catalog 灌入、FD 应用与 `a7c.cfg` |
+| `lutsel_exif.c` | 直出 JPG 元数据：`libmpr.so` XMP 模板 P4 指针改写（不挂代码钩子） |
 | `lutsel_plan.h` | 构建期由 `tools/gen_lutsel_plan.py` 从 `lut_view_v2_manifest.json` + `viewUnified2.so` 生成：五站点偏移、原厂字节与补丁 |
 | `lutsel_state.h` | LUT 选择/微调/选中记忆等模块私有状态（1444 B） |
 | `look_bundle.h` / `lutsel_internal.h` | 包格式/字段定义与模块内部声明 |
@@ -51,6 +52,11 @@
      关窗，直接停在取景画面（`leave` 返回 `ZVC_UI_LEAVE_CLOSE_TO_VIEW`，核心不再合成 MENU）；
      `MENU`/半按/取消回滚到已保存值并重新应用。
    - `MENU`/半按/取消退出经核心统一路由回第 7 页签（`armed=3` 标记）。
+   - **直出 JPG 元数据（XMP）**（`lutsel_exif.c`）：经 MEM v2 `module_base("libmpr.so")` 定位后做原指针/原字节门禁，
+     仅在本进程内改 `libmpr + 0x453694` 的 P4 开标签模板指针到模块常驻缓冲（不写 flash、不挂代码钩子），
+     输出 `a7clut:Applied/Slot/LookId/Look/Pack/Adjust/Sharpness` 命名空间，保留 `xmp:Rating`；
+     模板自动 padding，XMP 段长不变。状态在 `apply_slot`（预览/确认/回滚）、锐度微调、HOT 切包发布及关闭态
+     同步更新；门禁不符或服务缺失时静默跳过，不影响 LUT 主链。EXIF UserComment 暂不实现（二期）。
 3. **失败隔离**：`look.conf`/包/FL4/PATCH/APPLY 任一失败只置错误状态，不阻塞开机、基座菜单与其他模块。
 
 ## 构建与部署

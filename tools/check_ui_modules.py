@@ -383,6 +383,18 @@ def analyze(sources: dict):
         elif n > 1:
             errors.append(f"descriptor {sym} registered {n} times")
 
+    # 仅开发工具、不随发布 SD 部署的模块（W1：wifi_shell）：仍做单模块校验，
+    # 但不计入发布态的全局 Panel/Label 预算合计。
+    dev_only_mods = set()
+    for rel, text in _iter_sources(sources):
+        if not rel.startswith(UI_MODULES + "/"):
+            continue
+        parts_p = rel.split("/")
+        if len(parts_p) >= 4 and re.search(
+                r"^\s*#\s*define\s+A7C_UI_MOD_DEV_ONLY\s+\(?\s*1[uUlL]*\s*\)?",
+                strip_comments(text), flags=re.M):
+            dev_only_mods.add(parts_p[2])
+
     # 描述符字段与全局约束。
     modules = []
     seen_ids = {}
@@ -468,8 +480,11 @@ def analyze(sources: dict):
         for cb in ("action", "draw", "leave"):
             if cb in fields and not re.match(r"^[A-Za-z_]\w*$", fields[cb].strip()):
                 errors.append(f"{rel}: {sym} .{cb} must be a function")
-        total_panels += max(panels, 0)
-        total_labels += max(labels, 0)
+        rel_parts = rel.split("/")
+        is_dev_only = rel.startswith(UI_MODULES + "/") and len(rel_parts) >= 4 and rel_parts[2] in dev_only_mods
+        if not is_dev_only:
+            total_panels += max(panels, 0)
+            total_labels += max(labels, 0)
         modules.append((sym, mod_id, route, kind, panels, labels, order))
 
     if not modules:

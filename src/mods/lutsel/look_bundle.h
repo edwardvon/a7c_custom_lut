@@ -28,6 +28,7 @@ typedef struct {
     uint32_t crc;
     char name[BUNDLE_SLOTS][32];
     char code[BUNDLE_SLOTS][5];
+    char idstr[BUNDLE_SLOTS][32]; /* look id 原文（EXIF XMP/UserComment 用） */
     uint32_t id[BUNDLE_SLOTS];
     uint32_t recipe_crc[BUNDLE_SLOTS];
     ZvcLookAdjust adjust[BUNDLE_SLOTS];
@@ -185,6 +186,8 @@ static inline int zvc_parse_bundle_meta(const uint8_t *bytes, int size,
             zvc_copy(idbuf, e, 32);
             idbuf[32] = 0;
             zvc_make_look_code(idbuf, meta->code[i]);
+            zvc_copy(meta->idstr[i], idbuf, 32);
+            meta->idstr[i][31] = 0;
         }
         for (uint32_t j = 1; j < i; j++)
             if (meta->id[j] == meta->id[i])

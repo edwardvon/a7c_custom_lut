@@ -690,10 +690,17 @@ class UiModHostTest(unittest.TestCase):
             ],
             "lutmgr": [
                 {"id": 0x0001, "version": 2},  # A7C_UI_SVC_FS v2
-                {"id": 0x0002, "version": 1},  # A7C_UI_SVC_TIME
                 {"id": 0x0005, "version": 1},  # A7C_UI_SVC_SD
                 {"id": 0x0007, "version": 1},  # A7C_UI_SVC_MEM
+            ],
+            "phonelink": [
+                {"id": 0x0001, "version": 2},  # A7C_UI_SVC_FS v2
+                {"id": 0x0002, "version": 1},  # A7C_UI_SVC_TIME
+                {"id": 0x0005, "version": 1},  # A7C_UI_SVC_SD
+                {"id": 0x0007, "version": 2},  # A7C_UI_SVC_MEM v2
+                {"id": 0x0008, "version": 1},  # A7C_UI_SVC_HOOK
                 {"id": 0x000C, "version": 1},  # A7C_UI_SVC_NET
+                {"id": 0x000D, "version": 1},  # A7C_UI_SVC_PM
             ],
             "lcd_cal": [
                 {"id": 0x0005, "version": 1},  # A7C_UI_SVC_SD
@@ -707,7 +714,7 @@ class UiModHostTest(unittest.TestCase):
                 {"id": 0x000D, "version": 1},  # A7C_UI_SVC_PM
             ],
         }
-        for mod_id in ("lutsel", "lutmgr", "lcd_cal", "wifi_shell"):
+        for mod_id in ("lutsel", "lutmgr", "lcd_cal", "phonelink", "wifi_shell"):
             meta = build_ui_mod.build_module(
                 ROOT / "src" / "mods" / mod_id, self.work / "out_real" / mod_id
             )

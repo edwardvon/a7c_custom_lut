@@ -32,8 +32,11 @@ int32_t a7c_mod_init(void)
         return 0;
     }
     g_lutsel_ready = 1;
-    /* 2) look.conf → 活动包 → FL4 ko + catalog。 */
+    /* 2) 直出 JPG 元数据注入（libmpr 模板/EXIF UserComment 钩子，失败不影响主链）。 */
+    (void)lutsel_exif_init();
+    /* 3) look.conf → 活动包 → FL4 ko + catalog。初始提交不自动 apply，先标关闭态。 */
     (void)lutsel_reload_active();
+    lutsel_exif_sync(0u, 0, 127);
     return 0;
 }
 

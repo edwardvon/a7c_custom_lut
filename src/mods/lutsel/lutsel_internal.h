@@ -54,3 +54,8 @@ int32_t lut_select_enter(ZvcUi *ui);
 void lut_select_hooks_del(void);
 /* OK 提交成功后的退出目标查询（读取即清零）。 */
 uint32_t lutsel_take_close_to_view(void);
+
+/* 直出 JPG 元数据注入（lutsel_exif.c）：libmpr XMP 模板 + EXIF UserComment。 */
+int lutsel_exif_init(void);
+void lutsel_exif_sync(uint32_t sel, const ZvcLookAdjust *adj,
+                      int32_t sharpness);

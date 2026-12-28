@@ -11,12 +11,16 @@
 | `lutsel` | `LUTSEL.7CM` | `src/mods/lutsel/` | **boot**（`flags=1`，导出 `a7c_mod_init`） | `VIEW`「LUT选择」route=1 order=10 | 4096 | 32608 B / `f621a1484c80aa631349190970334d47` | [lutsel/README.md](lutsel/README.md) |
 | `lutmgr` | `LUTMGR.7CM` | `src/mods/lutmgr/` | on_demand | `PAGE`「LUT管理」route=0 order=20 | 12288 | 60920 B / `1be370b2e0861738113f4c4a7cd8d305` | [lutmgr/README.md](lutmgr/README.md) |
 | `lcd_cal` | `LCDCAL.7CM` | `src/mods/lcd_cal/` | **boot**（`flags=1`，导出 `a7c_mod_init`；开机首帧恢复校准，HUD 仅进入时构建） | `HUD` / page7「LCD校准」PAGE order=30 | 0 | 23120 B / `15d2a4eaa53bac0ddd303a85f7eb9c0a` | [lcd_cal/README.md](lcd_cal/README.md) |
-| `wifi_shell` | `WIFI.7CM` | `src/mods/wifi_shell/` | **boot**（`flags=1`，导出 `a7c_mod_init`；首次进菜单加载时按 `autostart` 延迟分步拉起后台，面板仅进入时构建） | `PAGE` / page7「Wi-Fi」route=0 order=40 | 12288 | 94744 B / `18d43f0de564194e13646363a2aeb213` | [wifi_shell/README.md](wifi_shell/README.md) |
-| `dlna_raw` | `DLNARAW.7CM` | `src/mods/dlna_raw/` | on_demand | `CMD` / page7「DLNA RAW」route=0 order=50 | 0 | 10940 B / `58fdfcddbd536a6800672b509bc159cc` | [dlna_raw/README.md](dlna_raw/README.md) |
+| `wifi_shell` | `WIFI.7CM` | `src/mods/wifi_shell/` | **boot**（开发可选，`A7C_UI_MOD_DEV_ONLY`，不随正式 SD 发布；`flags=1`，导出 `a7c_mod_init`；首次进菜单加载时按 `autostart` 延迟分步拉起后台，面板仅进入时构建） | `PAGE` / page7「Wi-Fi」route=0 order=40 | 12288 | 94744 B / `18d43f0de564194e13646363a2aeb213` | [wifi_shell/README.md](wifi_shell/README.md) |
+| `wifi_shell_lite` | `SHELL.7CM` | `src/mods/wifi_shell_lite/` | **boot**（独立副本，仅启停/端口/开机自启，不受 `wifi_mgmt` 约束；导出 `a7c_mod_init`） | `PAGE` / page7「Wi-Fi」独立入口 route=0 order=35 | 12288 | 43004 B / `7319cd274e6ace3f2a094a33259dc8f8` | [wifi_shell_lite/README.md](wifi_shell_lite/README.md) |
+| `phonelink` | `PHONELINK.7CM` | `src/mods/phonelink/` | on_demand；合并原 `dlna_raw`（原生钩子 `a7c_mod_hooks` + 自动 arm RAW 补丁） | `PAGE` / page7「手机直连」route=0 order=25（openView(0xB0) + 动作14/2 + 7790 + DLNA RAW + 原厂页口令叠加条） | 12288 | 68908 B / `795ee9f796c77e4e514eea5ec49bd58b` | [phonelink/README.md](phonelink/README.md) |
 
-> 入口 ≤3 条时直列；5 条入口时 page7 显示 `LUT选择`、`LUT管理` +「更多功能」，hub 列出
-> `LUT管理`/`LCD校准`/`Wi-Fi`/`DLNA RAW`（VIEW-only 的 `LUT选择` 不进入 hub）。无模块时第 7 页签仍保留并显示
-> 一行不可操作提示。模块说明与接口契约见
+> page7 动态入口 ≤3 条时直列，超出时显示前 2 条 +「更多功能」进入 hub；正式发布包含
+> `LUT管理`/`LCD校准`/`PHONELINK`/`Wi-Fi`（`SHELL.7CM` = `wifi_shell_lite`
+> 独立 Wi-Fi Shell）等 PAGE 模块（VIEW-only 的 `LUT选择` 不进入 hub；`WIFI.7CM` 为开发可选、
+> 不随正式 SD 发布；原 `DLNARAW.7CM` 已合并进 `PHONELINK.7CM` 并从发布包移除，**SD 卡升级时需删除旧
+> `B:/7CM/MODS/DLNARAW.7CM`**，否则同站点原生钩子冲突会使合并后的 PHONELINK 装载回滚）。
+> 无模块时第 7 页签仍保留并显示一行不可操作提示。模块说明与接口契约见
 > [40](../../docs/40-UI与菜单/40-自绘菜单核心与模块接口设计.md)、
 > [41](../../docs/40-UI与菜单/41-自绘菜单模块接口说明.md)、
 > [42 §8](../../docs/40-UI与菜单/42-自绘模块动态加载与解耦方案.md)、
@@ -45,7 +49,8 @@
    python -m unittest discover -s tools -p "test_*.py"
    ```
 5. **部署**：把 `prebuilt/sd/7CM/` 整体复制到 SD 卡（`prebuilt/sd/7CM/MODS/` 已按 SD 8.3 大写名打好
-   `LUTSEL.7CM`、`LUTMGR.7CM`、`LCDCAL.7CM`、`WIFI.7CM`、`DLNARAW.7CM`，无需手动改名），冷重启/重开菜单生效；
-   旧的单一 `LUT.7CM` 已退役，需删除。
+   `LUTSEL.7CM`、`LUTMGR.7CM`、`LCDCAL.7CM`、`PHONELINK.7CM`、`SHELL.7CM`
+   等，无需手动改名；`WIFI.7CM` 为开发可选工具不随正式包发布），冷重启/重开菜单生效；
+   旧的单一 `LUT.7CM` 已退役，需删除；原独立 `DLNARAW.7CM` 已合并进 `PHONELINK.7CM`，也需从 SD 删除。
 6. **独立边界**：模块间不共享内存；LUT 两模块只通过 `/setting/a7c/look.conf` 协作；FL4 由 LUTSEL 按需
    从 `B:/7CM/LUTSEL/zvc_fl4.ko` 经 KMOD 服务加载，LUTMGR/LCDCAL/WIFI 不加载 FL4、不碰 viewUnified2 面板。

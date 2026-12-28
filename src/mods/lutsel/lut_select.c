@@ -95,6 +95,9 @@ static unsigned char g_child_n[6];
 
 static u32 g_align;
 static u32 g_align_base;
+/* 冷启动首次打开原生视图时布局渲染帧数可能明显多于热路径，对齐窗口放宽到 30 帧；
+ * 一旦出现用户操作（OK/方向/拨轮）立即结束自动对齐，避免拖慢正常导航。 */
+#define ALIGN_MAX_TICKS 30u
 static u32 g_pushing;
 static u32 g_close_to_view;
 
@@ -436,8 +439,10 @@ static int apply_slot(u32 sel, const ZvcLookAdjust *a)
     for (u32 i = 0; i < 3u; i++) {
         rc = lutsel_kmod_ctrl(ZVC_FD_APPLY, packed, sel);
         if (rc != -16)
-            return rc;
+            break;
     }
+    if (rc == 0)
+        lutsel_exif_sync(sel, sel ? &t : 0, effective_sharpness(sel));
     return rc;
 }
 
@@ -598,6 +603,7 @@ static void bump_value(u32 view, i32 delta)
             return;
         }
         lvst->sharpness[sel] = (int8_t)v;
+        lutsel_exif_sync(sel, &lvst->adjust[sel], effective_sharpness(sel));
     } else {
         return;
     }
@@ -709,6 +715,27 @@ static u32 current_highlight(u32 view)
     return 0xFFFFFFFFu;
 }
 
+/* 将可见高亮槽同步为实际预览/下发槽：标题、preview_sel、FL4/锐度必须始终
+ * 指向同一槽，避免“标题显示 NC、实际生效 CC”这类错位。 */
+static void apply_selection(u32 view, u32 slot)
+{
+    {
+        int rc = apply_slot(slot, &lvst->adjust[slot]);
+        lvst->last_error = (rc < 0) ? (u32)(-rc) : 0u;
+    }
+    lvst->preview_sel = slot;
+    {
+        int rc = push_sharpness(view, lvst->sharpness[slot]);
+        if (rc < 0 && lvst->last_error == 0u)
+            lvst->last_error = (u32)(-rc);
+    }
+    lvst->last_name_row = 0xFFFFFFFFu;
+    g_title_idx = 0xFFFFFFFFu;
+    set_title_to(view, slot);
+    g_title_follow = 0u;
+    render_adjustments(view);
+}
+
 static void follow_belt_title(u32 view)
 {
     if (lvst->focus_row != 0u || g_title_follow == 0u || (g_align & 1u))
@@ -718,6 +745,12 @@ static void follow_belt_title(u32 view)
     u32 idx = current_highlight(view);
     if (idx == 0xFFFFFFFFu || idx == g_title_idx)
         return;
+    if (idx != lvst->preview_sel) {
+        /* 高亮已变化但此前 action16 未被采纳（如对齐窗口内被拦截/被原生事件
+         * 抢先）：标题跟随必须同时下发并更新 preview_sel，不能只改标题。 */
+        apply_selection(view, idx);
+        return;
+    }
     set_title_to(view, idx);
     g_title_follow = 0u;
 }
@@ -733,6 +766,10 @@ static int32_t sel_on_action(u32 view, u32 action, u32 param, u32 arg)
     if (ensure_rw() != 0)
         return 0;
     ensure_defaults();
+    const u32 was_aligning = (g_align & 1u) != 0u;
+    if (action == 1u || action == 5u || action == 6u || action == 10u ||
+        action == 20u || action == 21u)
+        g_align = 0u;
     if (action != 0u && lvst->focus_row == 0u && g_title_follow != 0u)
         follow_belt_title(view);
 
@@ -747,7 +784,7 @@ static int32_t sel_on_action(u32 view, u32 action, u32 param, u32 arg)
         patch_names();
         cfg_load_apply();
         lvst->focus_row = 0u;
-        if (lvst->confirmed && lvst->saved_sel < lvst->num_slots)
+        if (lvst->saved_sel < lvst->num_slots)
             lvst->preview_sel = lvst->saved_sel;
         lvst->vis_dirty = 0u;
         g_align = 1u;
@@ -813,34 +850,34 @@ static int32_t sel_on_action(u32 view, u32 action, u32 param, u32 arg)
             ((void (*)(u32, u32, u32, u32))FN_BELT_SYNC)(util, belt, 1u, 0u);
             return 1;
         }
-        {
-            int rc = apply_slot(slot, &lvst->adjust[slot]);
-            lvst->last_error = (rc < 0) ? (u32)(-rc) : 0u;
-        }
-        lvst->preview_sel = slot;
-        {
-            int rc = push_sharpness(view, lvst->sharpness[slot]);
-            if (rc < 0 && lvst->last_error == 0u)
-                lvst->last_error = (u32)(-rc);
-        }
-        lvst->last_name_row = 0xFFFFFFFFu;
-        g_title_idx = 0xFFFFFFFFu;
-        set_title_to(view, slot);
-        g_title_follow = 0u;
-        render_adjustments(view);
+        /* 自动对齐完成前不要采用原生视图初始化的默认槽位，否则会把
+         * 已保存的 preview_sel 覆盖成错误槽（冷启动首次进入时可见）。 */
+        if ((g_align & 1u) != 0u && slot != lvst->preview_sel)
+            return 1;
+        apply_selection(view, slot);
         return 1;
     }
 
     case 1u:
-        if (lvst->focus_row == 0u && lvst->vis_dirty == 0u) {
-            u32 util = *(volatile u32 *)(view + VIEW_UTIL);
-            u32 belt = *(volatile u32 *)(view + VIEW_BELT);
-            if (lv_ptr_ok(util) && lv_ptr_ok(belt)) {
-                ((void (*)(u32, u32, u32, u32))FN_BELT_SYNC)(util, belt, 1u, 0u);
-                i32 mid = (i32)(int8_t)((u32 (*)(u32))FN_GET_MENU_ID)(util);
-                u32 slot = slot_of_menu_id(mid);
-                if (slot != SLOT_NONE) {
-                    lvst->preview_sel = slot;
+        if (lvst->focus_row == 0u && !was_aligning) {
+            if (lvst->vis_dirty == 0u) {
+                u32 util = *(volatile u32 *)(view + VIEW_UTIL);
+                u32 belt = *(volatile u32 *)(view + VIEW_BELT);
+                if (lv_ptr_ok(util) && lv_ptr_ok(belt)) {
+                    ((void (*)(u32, u32, u32, u32))FN_BELT_SYNC)(util, belt, 1u, 0u);
+                    i32 mid = (i32)(int8_t)((u32 (*)(u32))FN_GET_MENU_ID)(util);
+                    u32 slot = slot_of_menu_id(mid);
+                    if (slot != SLOT_NONE) {
+                        lvst->preview_sel = slot;
+                        lvst->last_name_row = 0xFFFFFFFFu;
+                    }
+                }
+            } else {
+                /* 已发生滚动/标题跟随：提交前以可见高亮为准，防止拦截窗口内
+                 * 漏采的 action16 导致按 OK 仍下发旧槽（前一位错位）。 */
+                u32 vis = current_highlight(view);
+                if (vis != SLOT_NONE) {
+                    lvst->preview_sel = vis;
                     lvst->last_name_row = 0xFFFFFFFFu;
                 }
             }
@@ -904,7 +941,7 @@ static int32_t sel_on_cursor(u32 view, u32 value, u32 item, u32 arg)
         follow_belt_title(view);
     if ((g_align & 1u) == 0u || item != 0u)
         return -1;
-    if (lvst->diag[0] - g_align_base > 1u) {
+    if (lvst->diag[0] - g_align_base > ALIGN_MAX_TICKS) {
         g_align = 0u;
         return -1;
     }
@@ -944,7 +981,7 @@ static int32_t sel_on_render(u32 view, u32 a, u32 b, u32 arg)
     follow_belt_title(view);
     lvst->diag[0]++;
     if (g_align & 1u) {
-        if (lvst->diag[0] - g_align_base >= 2u)
+        if (lvst->diag[0] - g_align_base >= ALIGN_MAX_TICKS)
             g_align = 0u;
     }
     return 1;

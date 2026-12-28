@@ -7,7 +7,10 @@ and SD deployment:
 - four persistent flash payloads + manifest.json ("files": bytes + SHA-256)
 - SD runtime files under prebuilt/sd/7CM/ (recorded in manifest "sd_files"):
   LUTSEL/{zvc_fl4.ko, a7c_looks.bin}
-  MODS/{LUTSEL.7CM, LUTMGR.7CM, LCDCAL.7CM, WIFI.7CM, DLNARAW.7CM}
+  MODS/{LUTSEL.7CM, LUTMGR.7CM, LCDCAL.7CM, PHONELINK.7CM, SHELL.7CM}
+  （DLNARAW 已合并进 PHONELINK，不再单独发布）
+  （W1：发布 SD 不再包含 WIFI.7CM，wifi_shell 仅保留为开发可选工具；
+   独立 Wi-Fi Shell Lite 模块 wifi_shell_lite 以 SHELL.7CM 发布）
   WEB/{INDEX.HTM, APP.JS, STYLE.CSS}
 
 zvc_fl4.ko and a7c_looks.bin are not installed to /setting/zvc; LUTSEL loads
@@ -54,8 +57,8 @@ MOD_SOURCES = {
     "LUTSEL.7CM": ROOT / "build" / "ui_mods" / "lutsel.7CM",
     "LUTMGR.7CM": ROOT / "build" / "ui_mods" / "lutmgr.7CM",
     "LCDCAL.7CM": ROOT / "build" / "ui_mods" / "lcd_cal.7CM",
-    "WIFI.7CM": ROOT / "build" / "ui_mods" / "wifi_shell.7CM",
-    "DLNARAW.7CM": ROOT / "build" / "ui_mods" / "dlna_raw.7CM",
+    "PHONELINK.7CM": ROOT / "build" / "ui_mods" / "phonelink.7CM",
+    "SHELL.7CM": ROOT / "build" / "ui_mods" / "wifi_shell_lite.7CM",
 }
 MODS_REL_DIR = Path("sd") / "7CM" / "MODS"
 WEB_SOURCES = {

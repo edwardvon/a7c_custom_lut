@@ -28,6 +28,10 @@
 #include "wifi_snap.h"
 #include "wifi_embed.h"
 
+/* W1（已采用）：wifi_shell 仅保留为开发可选工具，不随正式 SD 发布；
+ * 静态门禁仍校验本模块，但不计入发布态 Panel/Label 预算合计。 */
+#define A7C_UI_MOD_DEV_ONLY 1u
+
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;

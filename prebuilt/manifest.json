@@ -27,24 +27,24 @@
       "sha256": "7de3d7178869ec89e069208d78916e5cae4a24ffe5a5b2418db7f9e8df5c478a"
     },
     "sd/7CM/MODS/LUTSEL.7CM": {
-      "bytes": 32608,
-      "sha256": "df314a50250ea0a5127a428e276a38c260fc2e22b81ddd04fd222376f710961a"
+      "bytes": 37764,
+      "sha256": "02c432754f6f035ea753cd2d6dd7e41133661a35601b71ececaaacf15682462f"
     },
     "sd/7CM/MODS/LUTMGR.7CM": {
-      "bytes": 60920,
-      "sha256": "3919ebbd2b3aaac02a9ca7891636f7e05b7e7a2d567eb1f2707b51e49f67179c"
+      "bytes": 28396,
+      "sha256": "478f0f678debe2d42acf7272d8998de1b23e3a580b91e1b0e5d110d4e75ea694"
     },
     "sd/7CM/MODS/LCDCAL.7CM": {
       "bytes": 23120,
       "sha256": "dd3b8d92daf3da2d5c93eafc90347b27919fbb8b7eae2abb7c9d89ccf9498b18"
     },
-    "sd/7CM/MODS/WIFI.7CM": {
-      "bytes": 94744,
-      "sha256": "0c70041aac13a8747c80bc2f2650dbbae7934678182e488cff2473806b302df5"
+    "sd/7CM/MODS/PHONELINK.7CM": {
+      "bytes": 71112,
+      "sha256": "a86df529ff72a818f15a15461ded7f2cccdd11fa9ffd7c61466c0ebdcbf39e49"
     },
-    "sd/7CM/MODS/DLNARAW.7CM": {
-      "bytes": 10940,
-      "sha256": "0fdfc73ddf855a90b9c142588589689ab2c19ff33fea629bb10d21f3fe00bf44"
+    "sd/7CM/MODS/SHELL.7CM": {
+      "bytes": 43004,
+      "sha256": "3ae5067b9c24ab81bbf62bf07490a449f58c24fcdbb428e037f057f9484c6d8f"
     },
     "sd/7CM/WEB/INDEX.HTM": {
       "bytes": 2340,
