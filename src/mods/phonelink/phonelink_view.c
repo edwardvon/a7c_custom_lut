@@ -155,6 +155,90 @@ int32_t pl_view_state(uint32_t view_id, uint32_t *out_view,
     return 1;
 }
 
+/* ViewSendToSmartphone 收到型号 0xDD 的 INFO_DATA_WIFI_AP 后缓存到实例：
+ * +0x1b0=SSID(33B)，+0x1d1=KEY(65B)，+0x212=DEVICE_NAME(33B)。 */
+int32_t pl_view_read_wifi(uint32_t view_id, char *ssid, uint32_t ssid_cap,
+                          char *key, uint32_t key_cap)
+{
+    if (!ssid || !key || ssid_cap == 0u || key_cap == 0u)
+        return -1;
+    ssid[0] = 0;
+    key[0] = 0;
+    const A7cUiMemVt *mem = pl_view_mem();
+    if (!mem)
+        return -1;
+    uint32_t vp = 0;
+    int32_t fr = pl_view_find(view_id, &vp);
+    if (fr != 1)
+        return fr < 0 ? -1 : 0;
+    uint8_t sb[33];
+    uint8_t kb[65];
+    uint8_t db[33];
+    if (mem->read(vp + 0x1b0u, sb, sizeof(sb)) != 0)
+        return -1;
+    if (mem->read(vp + 0x1d1u, kb, sizeof(kb)) != 0)
+        return -1;
+    if (mem->read(vp + 0x212u, db, sizeof(db)) != 0)
+        db[0] = 0;
+    uint32_t sl = 0u;
+    while (sl < sizeof(sb) && sb[sl])
+        sl++;
+    uint32_t kl = 0u;
+    while (kl < sizeof(kb) && kb[kl])
+        kl++;
+    uint32_t dl = 0u;
+    while (dl < sizeof(db) && db[dl])
+        dl++;
+    if (!sl || !kl)
+        return 0;
+
+    /* 原厂模型 SSID 可能是完整广播名，也可能只是 P2P 后缀（无 DIRECT- / 无设备名后缀）。
+     * 统一按实际广播格式 `DIRECT-<ssid>[:<device>]` 归一化；已带 DIRECT- 前缀则不重复加。 */
+    char sbuf[33];
+    uint32_t sn = 0u;
+    int has_prefix = (sl >= 7u);
+    if (has_prefix) {
+        static const char pfx[] = "DIRECT-";
+        for (uint32_t i = 0; i < 7u; i++) {
+            if (sb[i] != (uint8_t)pfx[i]) {
+                has_prefix = 0;
+                break;
+            }
+        }
+    }
+    if (!has_prefix) {
+        static const char pfx[] = "DIRECT-";
+        for (uint32_t i = 0; i < 7u && sn < 32u; i++)
+            sbuf[sn++] = pfx[i];
+    }
+    for (uint32_t i = 0; i < sl && sn < 32u; i++)
+        sbuf[sn++] = (char)sb[i];
+    int has_colon = 0;
+    for (uint32_t i = 0; i < sl; i++) {
+        if (sb[i] == ':') {
+            has_colon = 1;
+            break;
+        }
+    }
+    if (!has_colon && dl) {
+        if (sn < 32u)
+            sbuf[sn++] = ':';
+        for (uint32_t i = 0; i < dl && sn < 32u; i++)
+            sbuf[sn++] = (char)db[i];
+    }
+    sbuf[sn] = 0;
+
+    uint32_t sc = (sn < ssid_cap - 1u) ? sn : ssid_cap - 1u;
+    uint32_t kc = (kl < key_cap - 1u) ? kl : key_cap - 1u;
+    for (uint32_t i = 0; i < sc; i++)
+        ssid[i] = sbuf[i];
+    ssid[sc] = 0;
+    for (uint32_t i = 0; i < kc; i++)
+        key[i] = (char)kb[i];
+    key[kc] = 0;
+    return 1;
+}
+
 int32_t pl_view_set_mode(uint32_t view_id, uint32_t mode)
 {
     const A7cUiMemVt *mem = pl_view_mem();

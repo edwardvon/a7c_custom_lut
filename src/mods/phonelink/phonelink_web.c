@@ -133,16 +133,7 @@ static u32 g_rng = 0x2545F491u;
 static u32 g_dirty;
 static char g_saved_token[10];
 static u32 g_saved_token_valid;
-static u32 g_diag_pump;
-static u32 g_diag_sess;
-static u32 g_diag_dlna;
 
-void lut_web_set_diag(uint32_t pump, uint32_t sess, uint32_t dlna)
-{
-    g_diag_pump = pump;
-    g_diag_sess = sess;
-    g_diag_dlna = dlna;
-}
 
 /* ---------------- 基础工具 ---------------- */
 static void lw_zero(void *dst, u32 n)
@@ -1113,12 +1104,6 @@ static void lw_handle_info(LwCtx *c)
     w_u(&w, LUT_WEB_PORT);
     w_s(&w, ",\"version\":1,\"web_assets\":");
     w_s(&w, assets ? "true" : "false");
-    w_s(&w, ",\"pump\":");
-    w_u(&w, g_diag_pump);
-    w_s(&w, ",\"sess\":");
-    w_u(&w, g_diag_sess);
-    w_s(&w, ",\"dlna\":");
-    w_u(&w, g_diag_dlna);
     w_s(&w, ",\"token_required\":true}");
     lw_resp_finish(c, 200u, "application/json; charset=utf-8", w.n, 1);
 }

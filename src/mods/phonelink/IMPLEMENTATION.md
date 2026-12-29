@@ -8,7 +8,7 @@
 
 | 功能 | 谁发起 | 核心实现 | 是否写 flash |
 |---|---|---|---|
-| 蓝牙调起 | 手机 BLE GATT 写入 | MEM v2 补丁 `libInfraBluetoothLowEnergy.so::pvtCoreBleSeWriteEvt` → 置 pending → 常驻 `FRAME_PUMP` 消费 | 否（L3 进程内存，重启动复原） |
+| 蓝牙调起 | 手机 BLE GATT 写入 | MEM v2 补丁 `libInfraBluetoothLowEnergy.so::pvtCoreBleSeWriteEvt` → 置 pending → 常驻 `FRAME_PUMP` 消费；会话中把原厂视图缓存的 SSID/密码写入 LowEnergy `m_wifiConnectionInfo`，补全 CC06/CC07 供 App 自动入网 | 否（L3 进程内存，重启动复原） |
 | 热点启动 | 会话启动后复用原厂 `ViewSendToSmartphone` | `openView(0xB0,0)` + 补动作 14/2，由固件 `ModelDlnaServer` 拉起 `p2p-*` 热点（SSID/密码由原厂页面显示） | 否（临时 `isInvalid` 补丁，就绪即还原） |
 | DLNA RAW | 原厂打开 DLNA 模块时自动触发 | 原生钩子挂 im.elf `0xb7b0`，模块打开 `0x141` 返回后对 `libInfraDlnaControl.so` 写两处 L3 补丁 | 否（内存补丁，会话停止即撤销） |
 | HTTP 管理服务（7790） | 会话启动时由模块拉起 | Host NET v1 非阻塞 TCP + `FRAME_PUMP` 状态机，提供 SD `B:/7CM/WEB/` 静态页与 `/api/v1/*` LUT 包管理 API | 仅按需写 SD（`CONFIG.TXT` 口令、LUT 包、删除活动包复用 `mgr_delete`） |
@@ -31,14 +31,31 @@ A7C 2.02 的 GATT 服务 `8000CC00` 只有 `CC01/CC02/CC05/CC06/CC07` 与 FTP �
 - 入口改写：前 8 字节写 `ldr.w pc,[pc,#0]` + handler 地址（`pl_bt_send_evt_hook`）。
 - **状态位规则**：回放桩是 Thumb 机器码，调用指针用 `g_bt_replay = stub|1`；模块由 `zig cc` 默认编译为 ARM，handler 是 C 函数指针原值（偶地址），**不能 `|1`**，否则被当 Thumb 执行直接死机。
 - handler 行为：仅置 `g_bt_pending=1`，随后经 `bx r12` 尾调用回放桩，再回跳 `target+8` 透明执行原函数；不碰 r0~r3 参数，不影响原调用。
-- 失败/轮询：库未映射时由空闲帧泵每 500 ms 调 `pl_bt_poll()` 重试，30 s（60 次）未映射置 `FAILED`；安装成功即 `READY`（诊断 `B 1`），空闲帧泵每帧只检查 pending（零轮询）。
-- 诊断：`pl_diag_log('B', state, 0, 0)`，`1=READY`、`2=FAILED`。手机写 `CC02` 即使 GATT 回包 `0x90`（`status=144`），服务端仍会进入该回调并触发 pending。
+- 失败/轮询：库未映射时由空闲帧泵每 500 ms 调 `pl_bt_poll()` 重试，30 s（60 次）未映射置 `FAILED`；安装成功即 `READY`（静默状态，不写日志），空闲帧泵每帧只检查 pending（零轮询）。
+- 手机写 `CC02` 即使 GATT 回包 `0x90`（`status=144`），服务端仍会进入该回调并触发 pending。
 
 ### 1.3 触发到会话
 
 `FRAME_PUMP`（`pl_pump_cb`）每帧在 `PLS_IDLE` 时调用 `pl_bt_take_pending()`；为 1 且空闲即调 `pl_session_start()`，后续完全复用 §2/§3/§4 的流程。页面未打开也能启动；原厂视图创建时帧泵按需建层（无 `ZvcUi` 时用 `zvc_ui_pool_alloc`）并显示 HUD。
 
-### 1.4 排查过的错误挂点（勿回退）
+### 1.4 CC06/CC07 SSID/密码补全（App 自动入网）
+
+- **原因**：A7C 的 CC06/CC07 读的是 `libInfraBluetoothLowEnergy.so` `.bss` 的
+  `DICameraDeviceControlService::m_wifiConnectionInfo`（base+`0x55BBC`，0x68 B）。该结构由
+  `jobDICamServerNotifyInfo`（libObj 侧 `SeNotifyInfo`）在收到相机主程序的 Wi-Fi 通知时填充；
+  phonelink 绕过了原厂 GATT 握手，主程序不会下发该通知，因此 CC06/CC07 恒返回空包 `02 00 00`。
+- **数据来源**：原厂 `ViewSendToSmartphone` 在收到型号 `0xDD` 的 `INFO_DATA_WIFI_AP` 后，会把
+  字段缓存在视图实例：`view+0x1b0`=SSID（33 B C 串）、`view+0x1d1`=KEY（65 B C 串）、
+  `view+0x212`=DEVICE_NAME。`pl_view_read_wifi()` 经 MEM v2 读取前两项。
+- **写入方式**：帧泵在动作发出后每 500 ms 轮询 `pl_view_read_wifi(0xB0)`，两项非空后调用
+  `pl_bt_set_wifi_info()` 写 `m_wifiConnectionInfo`：`+0=1`（有效结果）、`+4=SSID`、`+0x25=KEY`，
+  写后回读校验（成功即置位，无日志写盘）。会话停止时 `pl_bt_clear_wifi_info()` 清零。
+- **读取格式**：CC06 → `[len+2,0x00,0x00] + SSID`；CC07 → `[len+2,0x00,0x00] + KEY`。
+  App 在 BLE 触发后**保持 GATT 连接**，轮询读取 CC06/CC07 直到数据非空，再断开 BLE 并加入热点
+  （2026-12-28 Android 端实测通过，自动入网成功）。
+- 清空/重触发：原厂视图退出或停止时结构清零；下次会话重新从视图缓存读取并写入。
+
+### 1.5 排查过的错误挂点（勿回退）
 
 | 挂点 | 结果 | 原因 |
 |---|---|---|
@@ -98,7 +115,7 @@ A7C 2.02 的 GATT 服务 `8000CC00` 只有 `CC01/CC02/CC05/CC06/CC07` 与 FTP �
 
 ### 3.4 会话联动
 
-- 会话启动：`pl_session_start()` 先调 `pl_dlna_arm()`（置 `g_armed=1`，库已映射则立即尝试补丁），再 `openView`；原厂打开 `0x141` 时钩子触发补丁（诊断 `D`/`G`）。
+- 会话启动：`pl_session_start()` 先调 `pl_dlna_arm()`（置 `g_armed=1`，库已映射则立即尝试补丁），再 `openView`；原厂打开 `0x141` 时钩子触发补丁。
 - 帧泵兜底：STARTING 每 200 ms / SERVING 每 1 s 调 `pl_dlna_poll()`；库重载到新基址自动重打，门禁失效/库卸载返回 0；已生效后变为非 2 视为原厂链路退出并收尾。
 - 会话停止：`pl_dlna_disarm()` 清 `g_armed`，库仍映射且为 ENABLED 时写回原字节；重启后内存自动复原。
 
@@ -106,11 +123,11 @@ A7C 2.02 的 GATT 服务 `8000CC00` 只有 `CC01/CC02/CC05/CC06/CC07` 与 FTP �
 
 ### 4.1 定位与生命周期
 
-- 作用：手机连上相机热点后，浏览器访问 `http://192.168.122.1:7790/` 管理 SD 上的 LUT 包（列表/详情/上传/删除/激活信息），并查看会话诊断字段；沿用原 LUTMGR 临时网页管理的协议，但由 `PHONELINK` 会话拉起。
+- 作用：手机连上相机热点后，浏览器访问 `http://192.168.122.1:7790/` 管理 SD 上的 LUT 包（列表/详情/上传/删除/激活信息）；沿用原 LUTMGR 临时网页管理的协议，但由 `PHONELINK` 会话拉起。
 - 启动：`pl_session_start()` 中在 `pl_dlna_arm()` 之后、`openView(0xB0)` 之前调用 `lut_web_start()`（`phonelink_web.c`）；先 `listen_tcp(7790)`，再分配工作区、加载/生成口令并刷新本机 IP；端口被占用直接返回 `LUT_WEB_ERR_INUSE`，会话在切屏前回滚。
 - 停止：会话 `pl_session_stop()` 调 `lut_web_stop()`：关闭当前连接 fd 与监听 lfd、释放 MEM 工作区、清空连接/鉴权/生成器状态；页面 OK、原厂视图退出、10 分钟空闲超时、启动失败/超时均会停止。不常驻，重启后不自动监听。
 - 会话续期：`lut_web_last_activity_ms()` 记录连接/请求活动时间；`FRAME_PUMP` 中 `lut_web_state()==2`（连接活跃）持续刷新 `last_act_ms`，避免 10 分钟空闲超时把正在操作的连接断掉。
-- 诊断：模块每帧把 `pump`（帧泵心跳计数）、`sess`（会话态）、`dlna`（补丁态）经 `lut_web_set_diag()` 写入，`/api/v1/info` 返回这三个字段；响应 `401 bad_token` 等也证明帧泵在推进 HTTP 状态机。
+- 发布版清理：模块不写任何诊断日志/临时文件；`/api/v1/info` 不暴露内部调试字段，响应 `401 bad_token` 等只用于正常鉴权。
 
 ### 4.2 网络与并发模型
 
@@ -125,7 +142,7 @@ A7C 2.02 的 GATT 服务 `8000CC00` 只有 `CC01/CC02/CC05/CC06/CC07` 与 FTP �
 - 口令：SD `B:/7CM/WEB/CONFIG.TXT` 保存 6 位静态口令（字符集 `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`，支持 `token=XXXXXX` 或裸文本；首次生成并落盘，页面刷新口令会重新生成并写回）。HUD/页面显示的口令来自同一来源（`lut_web_peek_token`）。
 - `/api/v1/*` 鉴权：请求头 `X-Cam-Token` 必须等于当前口令，否则 `401 bad_token`；连续失败 5 次进入 10 s 冷却（冷却期内同样 401）；`OPTIONS` 免鉴权返回 204。
 - 路由：
-  - `GET /api/v1/info`：`ok / sd_mounted / dir / web_dir / port / version / web_assets / pump / sess / dlna / token_required:true`。
+  - `GET /api/v1/info`：`ok / sd_mounted / dir / web_dir / port / version / web_assets / token_required:true`。
   - `GET /api/v1/packs`：枚举 SD `B:/7CM/LUTS`（最多 24 包）并返回活动包信息。
   - `GET /api/v1/packs/<name>`：单包详情（名称校验拒绝含 `/` 等非法字符）。
   - `PUT /api/v1/packs/<name>`：上传 ZVLOOK01 包（体上限 64 KB，`?overwrite=1` 允许覆盖），用 `look_bundle.h` 校验后写入 SD。
@@ -146,11 +163,12 @@ A7C 2.02 的 GATT 服务 `8000CC00` 只有 `CC01/CC02/CC05/CC06/CC07` 与 FTP �
             │    └─ 固件 ModelDlnaServer 拉起 p2p 热点（SSID/密码上屏）
             ├─ 视图池出现 0xB0 → 补 154=2 / ProductAction(14) / ProductAction(2)
             │    └─ requestModelExecute(0xDD,0xF01) → 15c=1 → 热点就绪
+            │    └─ 每 500 ms 读 view+0x1b0/+0x1d1（INFO_DATA_WIFI_AP）→ 写 LowEnergy+0x55BBC（CC06/07）
             └─ 4 s 宽限后：视图仍在 && 15c=1 && dlna==2 → SERVING
                  └─ 每帧 lut_web_pump() 推进 7790：/ 静态页 + /api/v1/*（X-Cam-Token）
                     与 DLNA 64321/60151 共用热点 192.168.122.1
 按 MENU 退出原厂视图 / 页面 OK / 超时
-  └─ 视图池 0xB0 消失（J）→ pl_session_stop：lut_web_stop（关 7790/释放工作区）→ pl_dlna_disarm → 释放 PM → IDLE
+  └─ 视图池 0xB0 消失 → pl_session_stop：lut_web_stop（关 7790/释放工作区）→ pl_dlna_disarm → 释放 PM → IDLE
 ```
 
 ## 6. 关键地址与常量速查
@@ -162,7 +180,8 @@ A7C 2.02 的 GATT 服务 `8000CC00` 只有 `CC01/CC02/CC05/CC06/CC07` 与 FTP �
 | `openView` | `libObj.so+0x140ddc`（Thumb，调用指针 +1），门禁 16 B |
 | `isInvalid` 门禁补丁 | `viewUnified2.so+0x6aaa9c`，临时 `00 20 70 47` |
 | `pViewManager` | `libObj.so+0x148d354`（指针所在地址） |
-| 目标视图 / 关键字段 | view id `0xB0`；`+0x154` 模式、`+0x306` init 完成、`+0x15c` 请求已发 |
+| 目标视图 / 关键字段 | view id `0xB0`；`+0x154` 模式、`+0x306` init 完成、`+0x15c` 请求已发；`+0x1b0` SSID(33B)、`+0x1d1` KEY(65B) |
+| BLE SSID/密码结构 | `libInfraBluetoothLowEnergy.so+0x55BBC`，0x68 B：`+0=1`、`+4=SSID`、`+0x25=KEY`（CC06/CC07 数据源） |
 | `ProductAction` | view vtable `+0x12c`，动作 `14` 与 `2` |
 | DLNA 钩子 | im.elf `0xb7b0`，12 B 门禁，IMDB id `0x141` |
 | DLNA 库补丁 | `libInfraDlnaControl.so+0x3bd58`（2 B）、`+0x3d530`（4 B），门禁 `+0x3bd4c`（12 B） |
@@ -173,8 +192,8 @@ A7C 2.02 的 GATT 服务 `8000CC00` 只有 `CC01/CC02/CC05/CC06/CC07` 与 FTP �
 
 | 文件 | 职责任务 |
 |---|---|
-| `phonelink_bt.c` | 蓝牙调起：钩子安装、回放桩、pending |
-| `phonelink_view.c` | 热点启动所需的 openView、libObj/`isInvalid` 门禁、视图池/字段/动作原语 |
+| `phonelink_bt.c` | 蓝牙调起：钩子安装、回放桩、pending；`m_wifiConnectionInfo` 写入/清空（CC06/CC07） |
+| `phonelink_view.c` | 热点启动所需的 openView、libObj/`isInvalid` 门禁、视图池/字段/动作原语；读取视图缓存的 SSID/密码 |
 | `ui_phonelink.c` | boot/会话状态机、常驻 FRAME_PUMP、热点就绪判定、HUD、7790/PM 收尾 |
 | `phonelink_dlna.c/.h` | DLNA RAW：声明式钩子、两处补丁/撤销/轮询状态机 |
 | `phonelink_web.c` | 7790 HTTP/JSON 非阻塞服务、鉴权/限速、静态页白名单、会话活动时间 |

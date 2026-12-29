@@ -186,4 +186,15 @@ ls /sys/class/net
 - 结果：相机进入原厂「发送到智能手机」界面并显示 DIRECT SSID/密码；`/tmp/wifi_shell/pl_diag.log` 记录 `S 694700 0 / V 0 / A 0 / W 0 / P 0 / O 0`；`/proc/net/tcp` 见 64321(`0xFB41`)、60151(`0xEAF7`)、7790(`0x1E6E`)、7777(`0x1E61`) 监听；手机侧 `http://192.168.122.1:7790/` 返回 200，`http://192.168.122.1:64321/` 返回 `SonyImagingDevice` 404（DLNA RAW 服务已起）。
 - 部署核对：当轮 SD 卡实际仍为旧包（运行时 `pl_bt_poll` 含 `orr r0,r0,#1`，补丁 literal 为奇数 `0x0e007855`）；临时 L3 将 literal 改为偶地址 `0x0e007854` 后验证通过。换成新包（`PHONELINK.7CM` 70,972 B，md5 `e1c148d6797359ab02ddda27a580280e`）后需确认运行时 handler literal 为偶地址（`& 1 == 0`），否则仍会死机。
 - 新包复测（2026-12-28 晚）：新包生效（模块 ELF `e_shoff=0x111ec`，literal `0x0e007854`）；连续 2~3 次 BLE 触发与 MENU 退出均正常，退出日志为 `J`（视图池消失）→ `X`（VIEW_EXIT 收尾），热点关闭后相机重新接入局域网。注意 `pl_diag.log` 会在下次 boot 被 `M/B` 覆写。
+- 凭据补全（2026-12-28 深夜）：Android 实测触发后 CC06/CC07 始终返回 `02 00 00`。固件分析确认 CC06/07 读
+  `libInfraBluetoothLowEnergy.so` `.bss` 的 `m_wifiConnectionInfo`（base+`0x55BBC`），只有
+  `jobDICamServerNotifyInfo`/`SeNotifyInfo` 收到相机主程序 Wi-Fi 通知时才填充；phonelink 绕过原厂 GATT
+  握手，主程序不下发该通知。改为帧泵轮询原厂视图缓存（`view+0x1b0` SSID / `view+0x1d1` KEY，来自
+  `INFO_DATA_WIFI_AP`），经 MEM v2 写入 `m_wifiConnectionInfo`（`+0=1`、`+4=SSID`、`+0x25=KEY`），
+  会话停止清零；App 触发后保持 BLE 连接轮询读 CC06/CC07 即可拿到 SSID/密码并自动连接热点。
+  新包 73,164 B / md5 `b569c84c742d1a790e074bd1ee875e38`。Android 端已实测通过（2026-12-28）：
+  触发后成功读到 SSID/密码并自动加入 `DIRECT-*` 热点。
+- **发布版清理（2026-12-29）**：移除常驻诊断日志 `/tmp/wifi_shell/pl_diag.log`（不再创建/写入）与
+  `/api/v1/info` 的 `pump/sess/dlna` 调试字段；发布模块为 70,960 B / md5
+  `25e31ba10825af961282cc83fcac0509`。上文带日志标签的记录均为旧调试版本历史，不再适用于发布版。
 - 测试残留已清理：相机 `/tmp/wifi_shell/pl_diag.log` 删除；Mi 10 卸载 `com.a7c.bletest`；本地 `tmp/` 测试脚本/`tmp/ble_test`/`build/tmp_dbg` 删除。

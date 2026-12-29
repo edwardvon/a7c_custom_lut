@@ -16,6 +16,8 @@ extern const A7cUiModule zvc_mod_phonelink;
 extern const A7cNativeHookDef a7c_mod_hooks;
 extern int32_t a7c_mod_init(void);
 extern int32_t pl_dlna_im_open_done(uint32_t id);
+extern int32_t phonelink_host_bt_wifi(char *ssid, uint32_t ssid_cap,
+                                      char *key, uint32_t key_cap);
 
 /* 与 ui_phonelink.c 的 Label 索引一致（模块内部私有枚举）。 */
 enum { PL_L_TITLE = 0, PL_L_STATE, PL_L_URL, PL_L_TOKEN, PL_L_HINT, PL_L_NOTICE, PL_L_FOOT, PL_L_HUD };
@@ -584,6 +586,8 @@ int32_t phonelink_host_test_product_action(uint32_t view_ptr, int32_t action)
             g_fake_view[0x306] = 0u;
         } else if (action == 2 && g_fake_view[0x15a] == 1u) {
             g_fake_view[0x15c] = 1u;
+            strcpy((char *)g_fake_view + 0x1b0, "DIRECT-TEST:cam");
+            strcpy((char *)g_fake_view + 0x1d1, "pass1234");
         }
         return 0;
     }
@@ -682,6 +686,10 @@ static void simulate_view_ready(void)
           g_view_last_action_vp == FAKE_VIEW_BASE);
     CHECK(g_hud_shown == 1); /* 原厂页上叠加地址/口令条 */
     CHECK(strstr(g_last_text[PL_L_HUD], "192.168.122.1:7790") != 0);
+    char ws[33], wk[65];
+    CHECK(phonelink_host_bt_wifi(ws, (uint32_t)sizeof(ws), wk, (uint32_t)sizeof(wk)) == 1);
+    CHECK(strcmp(ws, "DIRECT-TEST:cam") == 0);
+    CHECK(strcmp(wk, "pass1234") == 0);
     g_now += PL_READY_DELAY_MS + 100u;
     pump_once(); /* 宽限后 view 仍在 + 15c=1 + dlna=2 → SERVING */
 }
@@ -793,7 +801,7 @@ int main(int argc, char **argv)
     if (tv) memcpy(token, tv + 6, 6);
     CHECK(strlen(token) == 6);
 
-    /* 5) 页面内：会话仍在；HTTP 契约 + 诊断字段 */
+    /* 5) 页面内：会话仍在；HTTP 契约（发布版不暴露诊断字段） */
     CHECK(strstr(g_last_text[PL_L_STATE], "服务中") != 0);
     http_req("GET", "/api/v1/info", "bad-token", 0, 0);
     CHECK(resp_status() == 401);
@@ -803,9 +811,10 @@ int main(int argc, char **argv)
     CHECK(resp_status() == 200);
     CHECK(strstr(resp_body(), "\"ok\":true") != 0);
     CHECK(strstr(resp_body(), "\"port\":7790") != 0);
-    CHECK(strstr(resp_body(), "\"pump\":") != 0);
-    CHECK(strstr(resp_body(), "\"sess\":2") != 0);
-    CHECK(strstr(resp_body(), "\"dlna\":2") != 0);
+    CHECK(strstr(resp_body(), "\"token_required\":true") != 0);
+    CHECK(strstr(resp_body(), "\"pump\":") == 0);
+    CHECK(strstr(resp_body(), "\"sess\":") == 0);
+    CHECK(strstr(resp_body(), "\"dlna\":") == 0);
 
     http_req("GET", "/api/v1/packs", token, 0, 0);
     CHECK(resp_status() == 200);

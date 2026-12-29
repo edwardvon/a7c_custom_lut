@@ -104,6 +104,10 @@ int32_t pl_view_state(uint32_t view_id, uint32_t *out_view,
 int32_t pl_view_set_mode(uint32_t view_id, uint32_t mode);
 /* 对原厂视图调用 ProductAction(action)（vtable +0x12c，Thumb）。返回 0 成功。 */
 int32_t pl_view_product_action(uint32_t view_id, int32_t action);
+/* 读取原厂 ViewSendToSmartphone 缓存的 INFO_DATA_WIFI_AP：
+ * view+0x1b0=SSID(33B)、view+0x1d1=KEY(65B)。返回 1=非空，0=空，-1=读取失败。 */
+int32_t pl_view_read_wifi(uint32_t view_id, char *ssid, uint32_t ssid_cap,
+                          char *key, uint32_t key_cap);
 
 /* 内置 DLNA RAW 钩子/补丁状态机（phonelink_dlna.c，原 DLNARAW 合并）。 */
 #define PL_DLNA_OK          0
@@ -116,7 +120,7 @@ uint32_t pl_dlna_poll(void);
 uint32_t pl_dlna_base(void);
 
 /* 7790 /api/v1/info 诊断字段（帧泵心跳、会话态、DLNA 补丁态）。 */
-void lut_web_set_diag(uint32_t pump, uint32_t sess, uint32_t dlna);
+
 
 /* 路线 B：BLE 连接触发（phonelink_bt.c）。
  * g_bt_state：0=未安装（等待/重试映射 LowEnergy 库），1=已安装，2=不支持/门禁失败。 */
@@ -128,3 +132,7 @@ void pl_bt_poll(void);
 uint32_t pl_bt_state(void);
 int32_t pl_bt_take_pending(void);
 void pl_bt_note_connection(uint32_t connection);
+/* 将热点 SSID/密码写入 LowEnergy 的 m_wifiConnectionInfo（CC06/CC07 数据源）；
+ * 仅在内存中填充，不落盘。返回 0 成功。 */
+int32_t pl_bt_set_wifi_info(const char *ssid, const char *key);
+void pl_bt_clear_wifi_info(void);

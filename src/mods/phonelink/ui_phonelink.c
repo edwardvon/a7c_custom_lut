@@ -18,6 +18,7 @@
 #include "../../zvc_lang.h"
 
 #define A7C_UI_MOD_RAM_BUDGET 12288u
+#define PL_WIFI_POLL_MS 500u    /* 原厂视图缓存热点 SSID/密码的轮询周期 */
 
 typedef uint32_t u32;
 typedef uint8_t u8;
@@ -97,14 +98,12 @@ typedef struct {
     u32 enabled_ms;
     u32 last_dlna_poll_ms;
     u32 last_probe_ms;
-    u32 ds_log;
-    u32 ds_log_base;
-    u32 probe_log;
-    u32 pump_ticks;      /* 帧泵心跳（诊断用，累计） */
     u32 web_state;
     u32 last_act_ms;
     u32 last_web_act;
     u32 notice;
+    u32 wifi_filled;       /* 已把热点 SSID/密码写入 LowEnergy（CC06/CC07 可读） */
+    u32 last_wifi_poll_ms;
 } PlSess;
 
 static PlSess g_sess;
@@ -119,85 +118,13 @@ static const A7cUiPmVt *g_pl_pm;
 static u8 g_pl_pm_inhibited;
 static u32 g_bt_try_ms;
 static u32 g_bt_tried;
-static u32 g_bt_last_state;
 
 static u8 *pl_panel(u32 i)
 {
     return pl_panel_ptr(i);
 }
 
-/* ---------------- 诊断日志（/tmp/wifi_shell/pl_diag.log，仅排查启动就绪用） ---------------- */
-#define PL_DIAG_PATH "/tmp/wifi_shell/pl_diag.log"
 static u32 pl_now_ms(void);
-static char g_diag[1024];
-static u32 g_diag_len;
-static int g_diag_fail;
-
-static void pl_diag_ch(char c)
-{
-    if (g_diag_len + 1u < (u32)sizeof(g_diag))
-        g_diag[g_diag_len++] = c;
-}
-
-static void pl_diag_str(const char *s)
-{
-    while (s && *s)
-        pl_diag_ch(*s++);
-}
-
-static void pl_diag_u32(u32 v)
-{
-    char t[12];
-    u32 n = 0u;
-    if (!v)
-        t[n++] = '0';
-    while (v) {
-        t[n++] = (char)('0' + (v % 10u));
-        v /= 10u;
-    }
-    while (n)
-        pl_diag_ch(t[--n]);
-}
-
-static void pl_diag_hex(u32 v)
-{
-    static const char hex[] = "0123456789abcdef";
-    for (int i = 7; i >= 0; i--)
-        pl_diag_ch(hex[(v >> (i * 4)) & 15u]);
-}
-
-static void pl_diag_flush(void)
-{
-    if (g_diag_fail || g_diag_len == 0u)
-        return;
-    const A7cUiFsV2Vt *fs = mgr_fs_vt();
-    if (!fs || !fs->write)
-        return;
-    if (fs->write(PL_DIAG_PATH, g_diag, g_diag_len) != 0)
-        g_diag_fail = 1;
-}
-
-static void pl_diag_reset(void)
-{
-    g_diag_len = 0u;
-    g_diag_fail = 0;
-}
-
-/* 一条诊断：`<tag> <t> <a> <b> [<c hex>]`（tag 单字符） */
-static void pl_diag_log(char tag, u32 a, u32 b, u32 c)
-{
-    pl_diag_ch(tag);
-    pl_diag_ch(' ');
-    pl_diag_u32(pl_now_ms());
-    pl_diag_ch(' ');
-    pl_diag_u32(a);
-    pl_diag_ch(' ');
-    pl_diag_u32(b);
-    pl_diag_ch(' ');
-    pl_diag_hex(c);
-    pl_diag_ch('\n');
-    pl_diag_flush();
-}
 
 
 static u8 *pl_label(u32 i)
@@ -484,11 +411,14 @@ static void pl_session_stop(u32 notice, u32 exit_view)
 {
     if (g_sess.state == PLS_IDLE)
         return;
-    pl_diag_log('X', notice, exit_view, g_sess.state);
     g_sess.state = PLS_STOPPING;
     g_sess.notice = PL_N_NONE;
     pl_view_gate_restore();
     pl_hud_hide();
+    if (g_sess.wifi_filled) {
+        pl_bt_clear_wifi_info();
+        g_sess.wifi_filled = 0u;
+    }
     pl_ui_draw();
     if (exit_view)
         a7c_ui_reopen_menu_tab7(); /* 合成 MENU 退出原厂发送到手机视图（释放 DLNA/热点） */
@@ -518,6 +448,8 @@ static void pl_session_stop(u32 notice, u32 exit_view)
     g_sess.last_act_ms = 0u;
     g_sess.last_web_act = 0u;
     g_sess.notice = notice;
+    g_sess.wifi_filled = 0u;
+    g_sess.last_wifi_poll_ms = 0u;
     pl_ui_draw();
 }
 
@@ -529,8 +461,6 @@ static void pl_session_start(void)
     g_sess.notice = PL_N_NONE;
     g_sess.dlna_seen = 0u;
     g_sess.dlna_state = 0u;
-    g_sess.ds_log = 0xFFFFFFFFu;
-    g_sess.ds_log_base = 0xFFFFFFFFu;
     g_sess.port_busy_seen = 0u;
     g_sess.switching = 0u;
     g_sess.switch_seen = 0u;
@@ -544,12 +474,11 @@ static void pl_session_start(void)
     g_sess.view_init = 0u;
     g_sess.view_req = 0u;
     g_sess.gate_restore_ms = 0u;
-    pl_diag_reset();
-    pl_diag_log('S', 0u, 0u, 0u);
+    g_sess.wifi_filled = 0u;
+    g_sess.last_wifi_poll_ms = 0u;
     pl_ui_draw();
 
     int32_t rc = pl_view_resolve();
-    pl_diag_log('V', (u32)rc, 0u, 0u);
     if (rc != PL_VIEW_OK) {
         g_sess.state = PLS_IDLE;
         if (rc == PL_VIEW_ERR_BASE)
@@ -562,7 +491,6 @@ static void pl_session_start(void)
         return;
     }
     rc = pl_dlna_arm();
-    pl_diag_log('A', (u32)rc, pl_dlna_base(), 0u);
     if (rc != PL_DLNA_OK) {
         g_sess.state = PLS_IDLE;
         g_sess.notice = (rc == PL_DLNA_ERR_SVC) ? PL_N_SVC : PL_N_DLNA;
@@ -574,7 +502,6 @@ static void pl_session_start(void)
     char ip[16];
     char tok[10];
     int32_t wr = lut_web_start(ip, (u32)sizeof(ip), tok, (u32)sizeof(tok));
-    pl_diag_log('W', (u32)wr, 0u, 0u);
     if (wr != LUT_WEB_OK) {
         pl_dlna_disarm();
         g_sess.dlna_armed = 0u;
@@ -601,9 +528,7 @@ static void pl_session_start(void)
     g_sess.switch_ms = now;
     g_sess.last_view_check_ms = now;
     g_sess.last_field_check_ms = now;
-    int32_t grc = pl_view_gate_arm();
-    pl_diag_log('P', (u32)grc, pl_view_gate_base(), 0u);
-    pl_diag_log('O', now, 0u, 0u);
+    (void)pl_view_gate_arm();
     (void)pl_view_open_smartphone();
     pl_ui_draw();
 }
@@ -618,12 +543,7 @@ static int32_t pl_pump_cb(uint32_t a, uint32_t b, uint32_t c, uint32_t arg)
         pl_session_start();
     if (g_sess.state == PLS_IDLE) {
         /* 空闲路径：仅等待一次性的 BLE 钩子安装；安装后每帧只做上面的 pending 检查。 */
-        u32 bst = pl_bt_state();
-        if (bst != g_bt_last_state) {
-            g_bt_last_state = bst;
-            pl_diag_log('B', bst, 0u, 0u);
-        }
-        if (bst == PL_BT_ST_WAIT) {
+        if (pl_bt_state() == PL_BT_ST_WAIT) {
             u32 nowt = pl_now_ms();
             if (!g_bt_tried || (nowt && (int32_t)(nowt - g_bt_try_ms) >= 0)) {
                 g_bt_tried = 1u;
@@ -633,8 +553,6 @@ static int32_t pl_pump_cb(uint32_t a, uint32_t b, uint32_t c, uint32_t arg)
         }
         return 0;
     }
-    g_sess.pump_ticks++;
-    lut_web_set_diag(g_sess.pump_ticks, g_sess.state, g_sess.dlna_state);
     lut_web_pump();
     if (g_sess.state != PLS_STARTING && g_sess.state != PLS_SERVING)
         return 0;
@@ -657,7 +575,6 @@ static int32_t pl_pump_cb(uint32_t a, uint32_t b, uint32_t c, uint32_t arg)
         (int32_t)(now - g_sess.gate_restore_ms) >= 0) {
         pl_view_gate_restore();
         g_sess.gate_restore_ms = 0u;
-        pl_diag_log('H', 1u, 0u, 0u);
     }
 
     /* openView 是否真正创建了原厂视图：直接读 ViewManager 视图池（id=0xB0）。
@@ -674,7 +591,6 @@ static int32_t pl_pump_cb(uint32_t a, uint32_t b, uint32_t c, uint32_t arg)
             (void)pl_ui_ensure(0);
             pl_ui_hide();
             pl_hud_show();
-            pl_diag_log('K', now - g_sess.switch_ms, 1u, 0u);
         }
     }
 
@@ -684,7 +600,6 @@ static int32_t pl_pump_cb(uint32_t a, uint32_t b, uint32_t c, uint32_t arg)
         (int32_t)(now - g_sess.last_view_check_ms) >= 100) {
         g_sess.last_view_check_ms = now;
         if (pl_view_has_view(0xB0u) == 0) {
-            pl_diag_log('J', now - g_sess.start_ms, 2u, 0u);
             pl_session_stop(PL_N_VIEW_EXIT, 0u);
             return 0;
         }
@@ -707,8 +622,6 @@ static int32_t pl_pump_cb(uint32_t a, uint32_t b, uint32_t c, uint32_t arg)
             int32_t mrc = pl_view_set_mode(0xB0u, 2u);
             int32_t a14 = (mrc == 0) ? pl_view_product_action(0xB0u, 14) : mrc;
             int32_t a2 = (a14 == 0) ? pl_view_product_action(0xB0u, 2) : a14;
-            u32 brc = (u32)((mrc != 0) ? mrc : ((a14 != 0) ? a14 : a2));
-            pl_diag_log('B', brc, init, req);
             if (mrc == 0 && a14 == 0 && a2 == 0) {
                 g_sess.action_sent = 1u;
                 g_sess.action_ms = now;
@@ -716,13 +629,28 @@ static int32_t pl_pump_cb(uint32_t a, uint32_t b, uint32_t c, uint32_t arg)
         }
     }
 
+    /* BLE 直连路径绕过了原厂 GATT 握手，LowEnergy 的 m_wifiConnectionInfo 不会
+     * 被主程序填充（CC06/CC07 恒为空包 02 00 00）。原厂 ViewSendToSmartphone
+     * 收到 INFO_DATA_WIFI_AP 后会缓存在 view+0x1b0/+0x1d1，这里轮询读取后写入
+     * LowEnergy，让 CC06/CC07 能返回真实 SSID/密码供 App 自动入网。 */
+    if ((g_sess.state == PLS_STARTING || g_sess.state == PLS_SERVING) &&
+        g_sess.view_created && g_sess.action_sent && !g_sess.wifi_filled &&
+        (int32_t)(now - g_sess.last_wifi_poll_ms) >= (int32_t)PL_WIFI_POLL_MS) {
+        g_sess.last_wifi_poll_ms = now;
+        char ssid[33];
+        char key[65];
+        int32_t vr = pl_view_read_wifi(0xB0u, ssid, (u32)sizeof(ssid),
+                                       key, (u32)sizeof(key));
+        if (vr == 1 && pl_bt_set_wifi_info(ssid, key) == 0)
+            g_sess.wifi_filled = 1u;
+    }
+
     /* 已发起 openView 但既未切走页面、视图池也没有 0xB0、DLNA 也未映射：
      * 原厂视图创建被拒绝（onLoad=-1 回滚），立即判失败而不是等 15s。 */
     if (g_sess.state == PLS_STARTING && !g_sess.switch_seen &&
         !g_sess.view_created && !g_sess.dlna_seen &&
         (int32_t)(now - g_sess.switch_ms) >= (int32_t)PL_VIEW_REJECT_MS) {
-        int32_t hv2 = pl_view_has_view(0xB0u);
-        pl_diag_log('J', now - g_sess.switch_ms, g_sess.dlna_state, (u32)hv2);
+        (void)pl_view_has_view(0xB0u);
         pl_session_stop(PL_N_VIEW_REJECT, 0u);
         return 0;
     }
@@ -740,13 +668,11 @@ static int32_t pl_pump_cb(uint32_t a, uint32_t b, uint32_t c, uint32_t arg)
 
     if (g_sess.state == PLS_SERVING &&
         (int32_t)(now - g_sess.last_act_ms) >= (int32_t)PL_SESSION_IDLE_MS) {
-        pl_diag_log('T', 1u, g_sess.dlna_seen, g_sess.dlna_state);
         pl_session_stop(PL_N_TIMEOUT, 1u);
         return 0;
     }
     if (g_sess.state == PLS_STARTING &&
         (int32_t)(now - g_sess.start_ms) >= (int32_t)PL_START_TIMEOUT_MS) {
-        pl_diag_log('T', 0u, g_sess.dlna_seen, g_sess.dlna_state);
         pl_session_stop(PL_N_STARTTIMEOUT,
                         (g_sess.dlna_seen || g_sess.switch_seen ||
                          g_sess.view_created) ? 1u : 0u);
@@ -759,12 +685,6 @@ static int32_t pl_pump_cb(uint32_t a, uint32_t b, uint32_t c, uint32_t arg)
         g_sess.last_dlna_poll_ms = now;
         u32 ds = pl_dlna_poll();
         g_sess.dlna_state = ds;
-        u32 dbase = pl_dlna_base();
-        if (ds != g_sess.ds_log || dbase != g_sess.ds_log_base) {
-            g_sess.ds_log = ds;
-            g_sess.ds_log_base = dbase;
-            pl_diag_log('D', ds, dbase, g_sess.dlna_seen);
-        }
         if (ds == 2u) {
             if (!g_sess.dlna_seen) {
                 g_sess.dlna_seen = 1u;
@@ -788,8 +708,6 @@ static int32_t pl_pump_cb(uint32_t a, uint32_t b, uint32_t c, uint32_t arg)
              * 恢复可用性门禁补丁。 */
             pl_view_gate_restore();
             g_sess.gate_restore_ms = 0u;
-            pl_diag_log('G', now - g_sess.start_ms, ds, dbase);
-            pl_diag_log('H', 3u, 0u, 0u);
             pl_ui_draw();
         }
     }
@@ -812,13 +730,10 @@ int32_t a7c_mod_init(void)
     g_pl_pm = 0;
     g_pl_pm_inhibited = 0u;
     pl_view_forget();
-    pl_diag_reset();
     g_bt_try_ms = 0u;
     g_bt_tried = 0u;
-    g_bt_last_state = PL_BT_ST_WAIT;
     /* 合并 DLNA RAW 钩子：缓存回放桩；缺失时整模块回滚（不留无法回放的钩子）。 */
     int32_t drc = pl_dlna_init();
-    pl_diag_log('M', (u32)drc, 0u, 0u);
     if (drc != 0)
         return -1;
     (void)pl_bt_init();
@@ -884,7 +799,6 @@ static int32_t pl_leave(ZvcUi *ui)
      * CLOSE_TO_VIEW 阻止核心合成 MENU 重开自绘菜单（否则会把原厂视图顶掉）。 */
     u32 sw = g_sess.switching;
     g_sess.switching = 0u;
-    pl_diag_log('L', sw, g_sess.state, 0u);
     if (sw)
         g_sess.switch_seen = 1u;
     pl_ui_hide();

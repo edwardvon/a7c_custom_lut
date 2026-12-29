@@ -45,6 +45,11 @@ uint32_t pl_bt_state(void)
 #define PL_BT_LIB_NAME       "libInfraBluetoothLowEnergy.so"
 #define PL_BT_SEND_EVT_OFF   0x2523Cu
 #define PL_BT_SEND_EVT_LEN   8u
+/* 2.02 libInfraBluetoothLowEnergy.so .bss：
+ * DICameraDeviceControlService::m_wifiConnectionInfo(0x68B)：
+ * +0=trans_result(1..5)，+4=SSID(33B C 串)，+0x25=KEY(65B C 串)。 */
+#define PL_BT_WIFI_INFO_OFF  0x55BBCu
+#define PL_BT_WIFI_INFO_LEN  0x68u
 
 /* 2.02 libInfraBluetoothLowEnergy.so pvtCoreBleSeWriteEvt 入口 8 字节门禁。 */
 static const uint8_t g_bt_gate[PL_BT_SEND_EVT_LEN] = {
@@ -168,6 +173,63 @@ static void pl_bt_try_install(void)
     g_bt_state = PL_BT_ST_READY;
 }
 
+int32_t pl_bt_set_wifi_info(const char *ssid, const char *key)
+{
+    if (!ssid || !key || !ssid[0] || !key[0])
+        return -1;
+    const A7cUiMemVt *mem = pl_bt_mem();
+    if (!mem)
+        return -2;
+    uint32_t base = g_bt_base;
+    if (!base) {
+        if (mem->module_base(PL_BT_LIB_NAME, &base) != 0 || !base)
+            return -3;
+        g_bt_base = base;
+    }
+    uint8_t info[PL_BT_WIFI_INFO_LEN];
+    for (uint32_t i = 0; i < sizeof(info); i++)
+        info[i] = 0;
+    info[0] = 1u; /* EN_DICAM_TRANS_RESULT 有效值（1=带非空 SSID/KEY 的成功项） */
+    uint32_t sl = 0u;
+    while (ssid[sl] && sl < 32u)
+        sl++;
+    uint32_t kl = 0u;
+    while (key[kl] && kl < 64u)
+        kl++;
+    if (!sl || !kl)
+        return -1;
+    for (uint32_t i = 0; i < sl; i++)
+        info[4u + i] = (uint8_t)ssid[i];
+    info[4u + sl] = 0u;
+    for (uint32_t i = 0; i < kl; i++)
+        info[0x25u + i] = (uint8_t)key[i];
+    info[0x25u + kl] = 0u;
+    uint32_t addr = base + PL_BT_WIFI_INFO_OFF;
+    if (mem->write(addr, info, sizeof(info)) != 0)
+        return -4;
+    uint8_t chk[PL_BT_WIFI_INFO_LEN];
+    if (mem->read(addr, chk, sizeof(chk)) != 0)
+        return -5;
+    for (uint32_t i = 0; i < sizeof(chk); i++) {
+        if (chk[i] != info[i])
+            return -6;
+    }
+    return 0;
+}
+
+void pl_bt_clear_wifi_info(void)
+{
+    if (!g_bt_base)
+        return;
+    const A7cUiMemVt *mem = pl_bt_mem();
+    if (!mem)
+        return;
+    uint8_t zero[PL_BT_WIFI_INFO_LEN];
+    for (uint32_t i = 0; i < sizeof(zero); i++)
+        zero[i] = 0;
+    (void)mem->write(g_bt_base + PL_BT_WIFI_INFO_OFF, zero, sizeof(zero));
+}
+
 int32_t pl_bt_init(void)
 {
     g_bt_pending = 0u;
@@ -204,6 +266,61 @@ int32_t pl_bt_init(void)
 
 void pl_bt_poll(void)
 {
+}
+
+static char g_host_wifi_ssid[33];
+static char g_host_wifi_key[65];
+static uint32_t g_host_wifi_set;
+
+int32_t pl_bt_set_wifi_info(const char *ssid, const char *key)
+{
+    if (!ssid || !key || !ssid[0] || !key[0])
+        return -1;
+    uint32_t i = 0u;
+    while (ssid[i] && i < 32u) {
+        g_host_wifi_ssid[i] = ssid[i];
+        i++;
+    }
+    g_host_wifi_ssid[i] = 0;
+    i = 0u;
+    while (key[i] && i < 64u) {
+        g_host_wifi_key[i] = key[i];
+        i++;
+    }
+    g_host_wifi_key[i] = 0;
+    g_host_wifi_set = 1u;
+    return 0;
+}
+
+void pl_bt_clear_wifi_info(void)
+{
+    g_host_wifi_set = 0u;
+    g_host_wifi_ssid[0] = 0;
+    g_host_wifi_key[0] = 0;
+}
+
+int32_t phonelink_host_bt_wifi(char *ssid, uint32_t ssid_cap,
+                               char *key, uint32_t key_cap)
+{
+    if (!g_host_wifi_set)
+        return 0;
+    uint32_t i = 0u;
+    if (ssid && ssid_cap) {
+        while (g_host_wifi_ssid[i] && i + 1u < ssid_cap) {
+            ssid[i] = g_host_wifi_ssid[i];
+            i++;
+        }
+        ssid[i] = 0;
+    }
+    i = 0u;
+    if (key && key_cap) {
+        while (g_host_wifi_key[i] && i + 1u < key_cap) {
+            key[i] = g_host_wifi_key[i];
+            i++;
+        }
+        key[i] = 0;
+    }
+    return 1;
 }
 
 #endif

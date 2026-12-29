@@ -16,7 +16,7 @@
 | page7 入口 | `PAGE`，route=0，order=25；入口标题暂复用 `ZVC_TXT_WEB_TITLE`（页面内标题「手机直连」；新增专用文案需重建 preload） |
 | Host ABI | 7；服务依赖 `FS v2 / SD v1 / TIME v1 / MEM v2 / NET v1 / PM v1 / HOOK v1`（缺失时对应能力判空降级或拒绝启动） |
 | 原生钩子 | `a7c_mod_hooks` 1 条：`ABS 0x0000b7b0`（im.elf IMDB 模块打开入口，Thumb 12 B 序言，REPLACE）；`a7c_mod_init` 缓存回放桩并重置会话状态（回放桩缺失返回 -1 整模块回滚）。另在运行期经 MEM v2 对 `libInfraBluetoothLowEnergy.so+0x2523C`（`pvtCoreBleSeWriteEvt`）做 8 字节 `ldr.w pc` 门禁钩子（见「BLE 写入触发」） |
-| 资源（实测） | 容器 71,112 B（payload 71,064，span 98,304，重定位 26，stack_max 1,288 B），md5 `2418737401bcd1a53f849c4f9ec496d0`，`ram_budget=12288` |
+| 资源（实测） | 容器 70,960 B（payload 70,912，span 98,304，重定位 26，stack_max 1,288 B），md5 `25e31ba10825af961282cc83fcac0509`，`ram_budget=12288` |
 | 控件预算 | 3 Panel + 8 Label（页面 2+7 + 原厂页叠加条 1+1；发布态合计 Panel 34/48、Label 54/96） |
 
 ## 入口与会话
@@ -73,12 +73,19 @@
 - 原厂「发送到智能手机」与 Wi-Fi/PC 遥控互斥：启动后相机 `wlan0` STA 断开并切到原厂等待连接画面，
   手机连接 `DIRECT-*` 热点后在同一热点（`192.168.122.1`）同时使用照片接收（64321/60151）、
   DLNA RAW 与 LUT 管理（7790）；退出后热点关闭，相机会重新接入原先保存的 Wi-Fi（实测有数十秒延迟，期间局域网不可达）。
+- **BLE 凭据补全（供 App 自动入网）**：phonelink 的 BLE 触发绕过了原厂 GATT 握手，LowEnergy 的
+  `m_wifiConnectionInfo` 不会由相机主程序填充（CC06/CC07 恒为 `02 00 00`）。帧泵在原厂视图动作后每
+  500 ms 读取 `ViewSendToSmartphone` 缓存的 `INFO_DATA_WIFI_AP`（`view+0x1b0` SSID、`view+0x1d1` 密码），
+  写入 `libInfraBluetoothLowEnergy.so` `.bss` 的 `m_wifiConnectionInfo`（base+`0x55BBC`，结构 0x68 B：
+  `+0=1`、`+4=SSID`、`+0x25=KEY`）；写入成功后置位，会话停止时清零，不写任何诊断日志。
+  CC06/CC07 随后返回 `[len+2,0,0] + 字符串`，App 在 BLE 触发后保持连接并轮询读取即可自动连接热点
+  （2026-12-28 Android 端实测通过：触发 → 读出 SSID/密码 → 自动加入 `DIRECT-*` 热点）。
 - 原厂视图显示期间，模块在独立透明叠加图层 `ZVC_PL_HUD` 底部显示「口令 XXXXXX · http://192.168.122.1:7790/」，
   保留原厂二维码/连接信息；每 1 s 重排置顶，停止或原厂视图退出时自动收起。纯 BLE 触发且未进过 page7 时，
   帧泵在原厂视图创建后按需建层（`zvc_ui_pool_alloc`）同样显示 HUD。该图层创建时 `clear_flag` 必须为 0
   （用 1 会清屏遮住原厂页面；与 LCD HUD 叠加方式一致）。
-- 7790 响应 `401 bad_token` 等 HTTP 行为证明 `FRAME_PUMP` 在原厂视图下正常运行（HTTP 状态机由帧泵推进）；
-  `/api/v1/info` 额外返回 `pump`（帧泵心跳计数）、`sess`（会话态 0/1/2）、`dlna`（补丁态 0/1/2）诊断字段。
+- 7790 由 `FRAME_PUMP` 在原厂视图下推进（`lut_web_pump`）；发布版 `/api/v1/info` 只返回
+  `ok / sd_mounted / dir / web_dir / port / version / web_assets / token_required`，不暴露内部诊断字段。
 - 10 分钟空闲超时仅由 7790 请求续期；若长时间只用 DLNA 照片接收而不访问 7790，到点会收尾并退出原厂视图。
 
 ## DLNA RAW 补丁（原 DLNARAW 合并）
@@ -100,10 +107,10 @@
 | 文件 | 职责 |
 |---|---|
 | `ui_phonelink.c` | 模块描述符、page7 入口、不透明「手机直连」页面、会话状态机（启动/就绪/退出检测/超时/停止）与常驻 FRAME_PUMP |
-| `phonelink_bt.c` | 路线 B：BLE 写入事件 pending、LowEnergy `pvtCoreBleSeWriteEvt` 运行期 8 字节门禁钩子/回放桩安装（回放桩以 Thumb `|1` 调用） |
-| `phonelink_view.c` | `libObj` `openView(int,int)` 运行期门禁、`viewUnified2.so` 可用性门禁临时代码补丁（arm/restore）与 `openView(0xB0,0)` Thumb 调用 |
+| `phonelink_bt.c` | 路线 B：BLE 写入事件 pending、LowEnergy `pvtCoreBleSeWriteEvt` 运行期 8 字节门禁钩子/回放桩安装（回放桩以 Thumb `|1` 调用）；写入 `m_wifiConnectionInfo` 供 CC06/CC07 返回 SSID/密码 |
+| `phonelink_view.c` | `libObj` `openView(int,int)` 运行期门禁、`viewUnified2.so` 可用性门禁临时代码补丁（arm/restore）与 `openView(0xB0,0)` Thumb 调用；读取原厂视图缓存的 SSID/密码 |
 | `phonelink_dlna.c/.h` | 合并后的声明式原生钩子、回放包装、DLNA 库基址解析、门禁与两处补丁/撤销状态机 |
-| `phonelink_web.c` | 7790 薄 HTTP/JSON、token（SD `B:/7CM/WEB/CONFIG.TXT`）、会话活动时间与诊断字段 |
+| `phonelink_web.c` | 7790 薄 HTTP/JSON、token（SD `B:/7CM/WEB/CONFIG.TXT`）、会话活动时间 |
 | `phonelink_store.c` | 包库/导入/激活/删除服务端逻辑（与 `lutmgr_store.c` 同契约源码副本） |
 | `look_bundle.h` / `mod_mem.c` | ZVLOOK01 解析校验（与 LUTMGR 同规格）/ 模块最小 mem 原语 |
 
@@ -118,7 +125,7 @@ python -m unittest tools.test_ui_mod_loader tools.test_ui_modules -q
 
 `tools/phonelink_host_test.c` 使用假 Host 服务（FS/SD/MEM v2/TIME/NET/PM/HOOK）+ 假 `openView` 入口 +
 假 DLNA 库内存，覆盖：init 回放桩校验、openView/DLNA 门禁拒绝、正常启动就绪（补丁字节 + 64321 探测 +
-延迟就绪无假成功）、切视图 `leave` 语义、7790 HTTP 契约与诊断字段、手动停止、原厂视图退出自动收尾
+延迟就绪无假成功）、切视图 `leave` 语义、7790 HTTP 契约（含确认不暴露诊断字段）、手动停止、原厂视图退出自动收尾
 （64321 关闭 / 库卸载两路）、空闲超时与请求续期、启动超时回滚、端口占用回滚、补丁施加/撤销字节校验、
 BLE 写入 pending 自动启动（页面关闭也生效）与残留 pending 清理。
 
@@ -128,11 +135,13 @@ BLE 写入 pending 自动启动（页面关闭也生效）与残留 pending 清�
   本版改为 boot 策略，**需冷重启**生效（仅打开菜单扫描不会在开机帧泵注册 BLE pending 消费）。
 - 已实机验证（2026-12-28）：Mi 10 写 `CC02` 后相机自动进入「发送到智能手机」并起热点、7790 与 64321；
   升级后建议先确认运行时补丁 literal 为偶地址（`& 1 == 0`）。若 SD 实际仍是旧包（70,976 B，旧 md5 `140557cf`），
-  补丁会写奇数 handler 地址，首次 BLE 写入即死机；新版为 71,112 B / md5 `2418737401bcd1a53f849c4f9ec496d0`。
+  补丁会写奇数 handler 地址，首次 BLE 写入即死机；新版（发布清理版）为 70,960 B / md5 `25e31ba10825af961282cc83fcac0509`
+  （含 CC06/CC07 SSID/密码补全，需 App 侧保持 BLE 连接读取）。
 - BLE 触发要求在开机后 30 s 内 `libInfraBluetoothLowEnergy.so` 已映射且门禁一致（正常开机蓝牙开启即满足）；
-  不支持/门禁不符时只记录诊断 `B 2`，不影响 page7 手动入口。
+  不支持/门禁不符时静默保持不可用状态，不影响 page7 手动入口。
 - 7790 泵依赖 UI 帧：会话期间靠 `auto_poweroff_inhibit` 阻止自动休眠；手动待机/关机或 PM 服务缺失时 7790 随帧泵停止。
 - 启动就绪判定依赖原厂视图仍在视图池、`[view+0x15c]==1` 与 DLNA RAW 补丁生效（`dlna==2`），不再以 64321 监听作为门禁；
   若原厂固件行为变化（库不退、视图退出不清理），需按 55 文档同步调整探测策略。
-- 测试残留：模块诊断日志固定写 `/tmp/wifi_shell/pl_diag.log`，每次 boot 的 `a7c_mod_init` 会以 `M/B` 两行覆写；
-  排查死机需重启前取走日志。验证完成后可删除该文件。
+- 发布版清理：已移除常驻诊断日志（`/tmp/wifi_shell/pl_diag.log` 不再创建/写入）和 `/api/v1/info` 的
+  `pump/sess/dlna` 调试字段；模块只保留正式功能，不写测试/诊断文件。host 测试桩仅存在于 `tools/` 且由
+  `PHONELINK_HOST_TEST` 编译开关隔离，不在发布模块中。
