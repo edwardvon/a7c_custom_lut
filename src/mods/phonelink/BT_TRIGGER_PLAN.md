@@ -197,4 +197,7 @@ ls /sys/class/net
 - **发布版清理（2026-12-29）**：移除常驻诊断日志 `/tmp/wifi_shell/pl_diag.log`（不再创建/写入）与
   `/api/v1/info` 的 `pump/sess/dlna` 调试字段；发布模块为 70,960 B / md5
   `25e31ba10825af961282cc83fcac0509`。上文带日志标签的记录均为旧调试版本历史，不再适用于发布版。
+- **UI 重构（2026-12-29）**：页面改为状态徽标 + 主卡 + 信息卡 + 底栏，错误提示改用短句；HUD 拆为左右两段
+  口令/地址。控件预算升至 8 Panel + 16 Label；7790 上传包名扩展为 UTF-8（1..56 字节，支持中文），当前模块
+  72,912 B / md5 `5171f58fd11b124c08e05ff3b995ee58`。
 - 测试残留已清理：相机 `/tmp/wifi_shell/pl_diag.log` 删除；Mi 10 卸载 `com.a7c.bletest`；本地 `tmp/` 测试脚本/`tmp/ble_test`/`build/tmp_dbg` 删除。

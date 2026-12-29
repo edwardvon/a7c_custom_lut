@@ -9,11 +9,11 @@
 | 模块 id | SD 文件 | 源码 | 策略 | 形态 / page7 入口 | 资源预算 | 当前容器 / md5 | 说明文档 |
 |---|---|---|---|---|---:|---|---|
 | `lutsel` | `LUTSEL.7CM` | `src/mods/lutsel/` | **boot**（`flags=1`，导出 `a7c_mod_init`） | `VIEW`「LUT选择」route=1 order=10 | 4096 | 32608 B / `f621a1484c80aa631349190970334d47` | [lutsel/README.md](lutsel/README.md) |
-| `lutmgr` | `LUTMGR.7CM` | `src/mods/lutmgr/` | on_demand | `PAGE`「LUT管理」route=0 order=20 | 12288 | 60920 B / `1be370b2e0861738113f4c4a7cd8d305` | [lutmgr/README.md](lutmgr/README.md) |
+| `lutmgr` | `LUTMGR.7CM` | `src/mods/lutmgr/` | on_demand | `PAGE`「LUT管理」route=0 order=20 | 12288 | 28396 B / `f7f881d73d6b4e3e1814d32c54447763` | [lutmgr/README.md](lutmgr/README.md) |
 | `lcd_cal` | `LCDCAL.7CM` | `src/mods/lcd_cal/` | **boot**（`flags=1`，导出 `a7c_mod_init`；开机首帧恢复校准，HUD 仅进入时构建） | `HUD` / page7「LCD校准」PAGE order=30 | 0 | 23120 B / `15d2a4eaa53bac0ddd303a85f7eb9c0a` | [lcd_cal/README.md](lcd_cal/README.md) |
 | `wifi_shell` | `WIFI.7CM` | `src/mods/wifi_shell/` | **boot**（开发可选，`A7C_UI_MOD_DEV_ONLY`，不随正式 SD 发布；`flags=1`，导出 `a7c_mod_init`；首次进菜单加载时按 `autostart` 延迟分步拉起后台，面板仅进入时构建） | `PAGE` / page7「Wi-Fi」route=0 order=40 | 12288 | 94744 B / `18d43f0de564194e13646363a2aeb213` | [wifi_shell/README.md](wifi_shell/README.md) |
 | `wifi_shell_lite` | `SHELL.7CM` | `src/mods/wifi_shell_lite/` | **boot**（独立副本，仅启停/端口/开机自启，不受 `wifi_mgmt` 约束；导出 `a7c_mod_init`） | `PAGE` / page7「Wi-Fi」独立入口 route=0 order=35 | 12288 | 43004 B / `7319cd274e6ace3f2a094a33259dc8f8` | [wifi_shell_lite/README.md](wifi_shell_lite/README.md) |
-| `phonelink` | `PHONELINK.7CM` | `src/mods/phonelink/` | on_demand；合并原 `dlna_raw`（原生钩子 `a7c_mod_hooks` + 自动 arm RAW 补丁） | `PAGE` / page7「手机直连」route=0 order=25（openView(0xB0) + 动作14/2 + 7790 + DLNA RAW + 原厂页口令叠加条） | 12288 | 68908 B / `795ee9f796c77e4e514eea5ec49bd58b` | [phonelink/README.md](phonelink/README.md) |
+| `phonelink` | `PHONELINK.7CM` | `src/mods/phonelink/` | **boot**（`flags=1`，导出 `a7c_mod_init`；常驻 `FRAME_PUMP`，BLE 写入自动调起 + page7 手动入口）；合并原 `dlna_raw`（原生钩子 `a7c_mod_hooks` + 自动 arm RAW 补丁） | `PAGE` / page7「手机直连」route=0 order=25（openView(0xB0) + 动作14/2 + 7790 + DLNA RAW；BLE GATT CC02 触发 / CC06-CC07 热点凭据；页面 8 Panel + 16 Label） | 12288 | 72912 B / `5171f58fd11b124c08e05ff3b995ee58` | [phonelink/README.md](phonelink/README.md) · [API.md](phonelink/API.md) |
 
 > page7 动态入口 ≤3 条时直列，超出时显示前 2 条 +「更多功能」进入 hub；正式发布包含
 > `LUT管理`/`LCD校准`/`PHONELINK`/`Wi-Fi`（`SHELL.7CM` = `wifi_shell_lite`

@@ -237,13 +237,49 @@
     });
   }
 
+  function packStemByteLen(s) {
+    try {
+      var enc = encodeURIComponent(s);
+      var n = 0;
+      for (var i = 0; i < enc.length; i++) {
+        if (enc.charAt(i) === '%') { n++; i += 2; } else { n++; }
+      }
+      return n;
+    } catch (e) {
+      return -1;
+    }
+  }
+
+  function packStemCharsOk(s) {
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charCodeAt(i);
+      if (c < 0x80) {
+        if (!((c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) ||
+              (c >= 0x61 && c <= 0x7A) || c === 0x2E || c === 0x5F || c === 0x2D))
+          return false;
+      } else if (c <= 0x9F) {
+        return false;
+      } else if (c >= 0xD800 && c <= 0xDBFF) {
+        if (i + 1 >= s.length) return false;
+        var d = s.charCodeAt(i + 1);
+        if (d < 0xDC00 || d > 0xDFFF) return false;
+        i++;
+      } else if (c >= 0xDC00 && c <= 0xDFFF) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   function packNameError(fileName) {
     if (!/\.bin$/i.test(fileName)) return '只接受 .bin 文件';
     var stem = fileName.slice(0, -4);
-    if (stem.length < 1 || stem.length > 56) return '包名长度需为 1..56 字符';
-    if (!/^[A-Za-z0-9._-]+$/.test(stem) || stem.charAt(0) === '.' ||
+    var nbytes = packStemByteLen(stem);
+    if (!stem || nbytes < 1 || nbytes > 56)
+      return '包名长度需为 1..56 字节（UTF-8，中文约 18 字以内）';
+    if (!packStemCharsOk(stem) || stem.charAt(0) === '.' ||
         stem.charAt(stem.length - 1) === '.')
-      return '包名只能包含字母、数字、点、下划线和连字符，且不以点开头或结尾';
+      return '包名只能包含字母、数字、点、下划线、连字符或有效 UTF-8 字符，且不以点开头或结尾';
     return null;
   }
 

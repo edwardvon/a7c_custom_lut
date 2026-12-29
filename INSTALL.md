@@ -42,7 +42,7 @@ python tools/setup.py --mode check                # USB 服务模式
 python tools/setup.py --mode check --ip <相机IP>   # Wi-Fi
 ```
 
-4. 准备 SD 卡：把 `prebuilt/sd/7CM/` 整体复制到 SD 卡的 `7CM/`——`LUTSEL/` 含 `zvc_fl4.ko` 与 `a7c_looks.bin`，`MODS/` 含 `LUTSEL.7CM`/`LUTMGR.7CM`/`LCDCAL.7CM`/`WIFI.7CM`/`DLNARAW.7CM`，`WEB/` 为网页管理静态页；包库放 `7CM/LUTS/`。
+4. 准备 SD 卡：把 `prebuilt/sd/7CM/` 整体复制到 SD 卡的 `7CM/`——`LUTSEL/` 含 `zvc_fl4.ko` 与 `a7c_looks.bin`，`MODS/` 含 `LUTSEL.7CM`/`LUTMGR.7CM`/`LCDCAL.7CM`/`PHONELINK.7CM`/`SHELL.7CM`（原独立 `DLNARAW.7CM` 已合并进 `PHONELINK.7CM`，旧文件需删除），`WEB/` 为 PHONELINK 7790 网页管理静态页；包库放 `7CM/LUTS/`。
 5. 持久化安装（会提示风险，输入 `yes` 确认）：
 
 ```bash
@@ -51,7 +51,7 @@ python tools/setup.py --mode install --ip <相机IP>  # Wi-Fi
 ```
 
 6. **重启相机**：使用 `busybox reboot -f`（强制重启，不等待 `im.elf` 退出），或手动关机再开机。
-7. 按 `MENU` 进入设置菜单，切到第 7 个页签（最右侧），确认动态入口（如「LUT选择」「LUT管理」「LCD校准」）按已装模块显示并可进入。
+7. 按 `MENU` 进入设置菜单，切到第 7 个页签（最右侧），确认动态入口（如「LUT选择」「LUT管理」「LCD校准」「手机直连」「Wi-Fi」）按已装模块显示并可进入；入口超过 3 条时末行「更多功能」进入其余项。
 
 后续换滤镜、临时试用与恢复见第 6、7 节。
 

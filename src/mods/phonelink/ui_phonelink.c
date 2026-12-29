@@ -12,7 +12,7 @@
  *  - 10 分钟无请求自动停止（7790 请求/活跃连接续期），并合成 MENU 退出原厂视图；
  *  - 停止：关闭 7790、撤销 DLNA RAW 补丁、释放 PM（帧泵保持注册供 BLE 触发）。
  *  - 路线 B：boot 常驻；BLE 连接事件置 pending，帧泵自动调用同一启动流程。
- * 不写 flash、不改 ui_core/preload；资源 2 Panel + 7 Label。
+ * 不写 flash、不改 ui_core/preload；页面 7 Panel + 14 Label，原厂页 HUD 1 Panel + 2 Label。
  */
 #include "phonelink_internal.h"
 #include "../../zvc_lang.h"
@@ -26,21 +26,34 @@ typedef uint8_t u8;
 uint32_t g_pl_pool_mem;
 uint32_t g_pl_pool_tag;
 
-/* 控件索引：3 Panel + 8 Label（页面 2+7，原厂页叠加条 1+1）。 */
+/* 控件索引：8 Panel + 16 Label（页面 7+14，原厂页叠加条 1+2）。 */
 enum {
     PL_P_BG = 0,
     PL_P_ACCENT,
+    PL_P_BADGE,
+    PL_P_HERO,
+    PL_P_KEYCAP,
+    PL_P_CARD,
+    PL_P_FOOT,
     PL_P_HUD,
 };
 enum {
     PL_L_TITLE = 0,
     PL_L_STATE,
-    PL_L_URL,
-    PL_L_TOKEN,
-    PL_L_HINT,
+    PL_L_HERO1,
+    PL_L_HERO2,
+    PL_L_KEYCAP,
+    PL_L_FEAT0,
+    PL_L_FEAT1,
+    PL_L_FEAT2,
+    PL_L_INFO1,
+    PL_L_INFO2,
+    PL_L_INFO3,
     PL_L_NOTICE,
-    PL_L_FOOT,
-    PL_L_HUD,
+    PL_L_FOOT_L,
+    PL_L_FOOT_R,
+    PL_L_HUD_L,
+    PL_L_HUD_R,
 };
 
 /* 会话状态 */
@@ -143,6 +156,18 @@ static char *pl_put(char *p, const char *s)
 {
     while (s && *s)
         *p++ = *s++;
+    return p;
+}
+
+/* 6 位口令显示为 "XXX XXX"，不足 6 位原样输出。 */
+static char *pl_put_token(char *p, const char *t)
+{
+    u32 i = 0;
+    while (t && t[i] && i < 6u) {
+        if (i == 3u)
+            *p++ = ' ';
+        *p++ = t[i++];
+    }
     return p;
 }
 
@@ -254,22 +279,40 @@ static int pl_ui_ensure(ZvcUi *ui)
     g_pl_pool_mem = mem;
     zvc_ui_panel_init_i(&g_pl_layer, pl_panel(PL_P_BG), 0u, 0u,
                         ZVC_UI_SCREEN_W, ZVC_UI_SCREEN_H, ZVC_UI_COLOR_BG);
-    zvc_ui_panel_init_i(&g_pl_layer, pl_panel(PL_P_ACCENT), 20u, 14u, 6u, 28u,
+    zvc_ui_panel_init_i(&g_pl_layer, pl_panel(PL_P_ACCENT), 20u, 14u, 6u, 32u,
                         ZVC_UI_COLOR_ACCENT);
+    zvc_ui_panel_init_i(&g_pl_layer, pl_panel(PL_P_BADGE), 494u, 14u, 126u, 36u,
+                        ZVC_UI_COLOR_ROW_BG);
+    zvc_ui_panel_init_i(&g_pl_layer, pl_panel(PL_P_HERO), 20u, 76u, 600u, 144u,
+                        ZVC_UI_COLOR_ROW_BG);
+    zvc_ui_panel_init_i(&g_pl_layer, pl_panel(PL_P_KEYCAP), 40u, 100u, 96u, 96u,
+                        ZVC_UI_COLOR_ACCENT);
+    zvc_ui_panel_init_i(&g_pl_layer, pl_panel(PL_P_CARD), 20u, 240u, 600u, 116u,
+                        ZVC_UI_COLOR_ROW_BG);
+    zvc_ui_panel_init_i(&g_pl_layer, pl_panel(PL_P_FOOT), 0u, 424u,
+                        ZVC_UI_SCREEN_W, 56u, ZVC_UI_COLOR_HUD_BG);
     int ok = 1;
     ok &= pl_ui_label_new(PL_L_TITLE, 36u, 8u, 300u, 38u, ZVC_UI_HA_LEFT, "");
-    ok &= pl_ui_label_new(PL_L_STATE, 340u, 10u, 280u, 34u, ZVC_UI_HA_RIGHT, "");
-    ok &= pl_ui_label_new(PL_L_URL, 20u, 86u, 600u, 44u, ZVC_UI_HA_LEFT, "");
-    ok &= pl_ui_label_new(PL_L_TOKEN, 20u, 148u, 600u, 44u, ZVC_UI_HA_LEFT, "");
-    ok &= pl_ui_label_new(PL_L_HINT, 20u, 240u, 600u, 90u, ZVC_UI_HA_LEFT, "");
-    ok &= pl_ui_label_new(PL_L_NOTICE, 20u, 352u, 600u, 52u, ZVC_UI_HA_LEFT, "");
-    ok &= pl_ui_label_new(PL_L_FOOT, 20u, 428u, 600u, 34u, ZVC_UI_HA_LEFT, "");
-    zvc_ui_panel_init_i(&g_pl_hud, pl_panel(PL_P_HUD), 8u, 434u,
-                        ZVC_UI_SCREEN_W - 16u, 40u,
+    ok &= pl_ui_label_new(PL_L_STATE, 494u, 14u, 126u, 36u, ZVC_UI_HA_CENTER, "");
+    ok &= pl_ui_label_new(PL_L_HERO1, 160u, 108u, 440u, 42u, ZVC_UI_HA_LEFT, "");
+    ok &= pl_ui_label_new(PL_L_HERO2, 160u, 154u, 440u, 42u, ZVC_UI_HA_LEFT, "");
+    ok &= pl_ui_label_new(PL_L_KEYCAP, 40u, 124u, 96u, 48u, ZVC_UI_HA_CENTER, "");
+    ok &= pl_ui_label_new(PL_L_FEAT0, 30u, 284u, 180u, 44u, ZVC_UI_HA_CENTER, "");
+    ok &= pl_ui_label_new(PL_L_FEAT1, 230u, 284u, 180u, 44u, ZVC_UI_HA_CENTER, "");
+    ok &= pl_ui_label_new(PL_L_FEAT2, 430u, 284u, 180u, 44u, ZVC_UI_HA_CENTER, "");
+    ok &= pl_ui_label_new(PL_L_INFO1, 44u, 250u, 552u, 36u, ZVC_UI_HA_LEFT, "");
+    ok &= pl_ui_label_new(PL_L_INFO2, 44u, 286u, 552u, 36u, ZVC_UI_HA_LEFT, "");
+    ok &= pl_ui_label_new(PL_L_INFO3, 44u, 322u, 552u, 36u, ZVC_UI_HA_LEFT, "");
+    ok &= pl_ui_label_new(PL_L_NOTICE, 40u, 260u, 560u, 76u, ZVC_UI_HA_CENTER, "");
+    ok &= pl_ui_label_new(PL_L_FOOT_L, 24u, 432u, 300u, 40u, ZVC_UI_HA_LEFT, "");
+    ok &= pl_ui_label_new(PL_L_FOOT_R, 336u, 432u, 280u, 40u, ZVC_UI_HA_RIGHT, "");
+    zvc_ui_panel_init_i(&g_pl_hud, pl_panel(PL_P_HUD), 16u, 420u,
+                        ZVC_UI_SCREEN_W - 32u, 44u,
                         ZVC_UI_COLOR_ALPHA(ZVC_UI_COLOR_HUD_BG, 205u));
-    ok &= zvc_ui_label_init_i(&g_pl_hud, pl_label(PL_L_HUD), 18u, 437u,
-                              ZVC_UI_SCREEN_W - 36u, 34u, ZVC_UI_HA_LEFT, "",
-                              zvc_ui_label_attr);
+    ok &= zvc_ui_label_init_i(&g_pl_hud, pl_label(PL_L_HUD_L), 30u, 426u,
+                              260u, 32u, ZVC_UI_HA_LEFT, "", zvc_ui_label_attr);
+    ok &= zvc_ui_label_init_i(&g_pl_hud, pl_label(PL_L_HUD_R), 290u, 426u,
+                              320u, 32u, ZVC_UI_HA_RIGHT, "", zvc_ui_label_attr);
     if (!ok) {
         g_pl_layer_state = 2u;
         return 0;
@@ -291,23 +334,23 @@ static void pl_ui_hide(void)
         zvc_ui_layer_hide(g_pl_layer.layer);
 }
 
-/* 原厂「发送到智能手机」页面上的半透明小条：显示 7790 地址与 6 位口令，
- * 保留原厂页面本身（二维码/连接信息不被遮挡主体）。 */
+/* 原厂「发送到智能手机」页面上的半透明小条：左侧口令、右侧 7790 地址，
+ * 保留原厂页面主体（二维码/连接信息不被遮挡）。 */
 static void pl_hud_draw(void)
 {
     if (g_pl_layer_state != 1u)
         return;
-    char buf[200];
+    char buf[48];
     char tok[10];
     char *p = buf;
     p = pl_put(p, "口令 ");
     if (lut_web_peek_token(tok, (u32)sizeof(tok)) > 0)
-        p = pl_put(p, tok);
+        p = pl_put_token(p, tok);
     else
         p = pl_put(p, "------");
-    p = pl_put(p, "  ·  http://192.168.122.1:7790/");
     *p = 0;
-    zvc_ui_label_text(pl_label(PL_L_HUD), buf);
+    zvc_ui_label_text(pl_label(PL_L_HUD_L), buf);
+    zvc_ui_label_text(pl_label(PL_L_HUD_R), "192.168.122.1:7790");
 }
 
 static void pl_hud_show(void)
@@ -330,35 +373,40 @@ static void pl_hud_hide(void)
 static const char *pl_state_text(u32 st)
 {
     switch (st) {
-    case PLS_STARTING: return "启动中…";
+    case PLS_STARTING: return "启动中";
     case PLS_SERVING:  return "服务中";
-    case PLS_STOPPING: return "停止中…";
+    case PLS_STOPPING: return "停止中";
     default:           return "已停止";
     }
+}
+
+static int pl_notice_is_error(u32 code)
+{
+    return code >= PL_N_VIEW_BASE && code <= PL_N_VIEW_REJECT;
 }
 
 static const char *pl_notice_text(u32 code, u32 st)
 {
     switch (code) {
-    case PL_N_STARTED:  return "已启动：手机连热点后访问 192.168.122.1:7790";
-    case PL_N_STOPPED:  return "已停止：热点、照片接收与 7790 已关闭";
-    case PL_N_TIMEOUT:  return "空闲超时已自动停止（10 分钟无请求）";
-    case PL_N_VIEW_EXIT:return "原厂发送到手机已退出，会话已结束";
-    case PL_N_VIEW_BASE:return "view 入口基址不符（libObj 非 2.02 预期），已阻止";
-    case PL_N_VIEW_GATE:return "view 入口字节门禁不符，已阻止调用";
-    case PL_N_DLNA:     return "DLNA RAW 补丁门禁不符，已阻止启动";
-    case PL_N_SVC:      return "通用服务不可用（MEM/TIME/NET 缺失）";
-    case PL_N_PORT:     return "端口 7790 被占用（请先停止其他会话）";
-    case PL_N_HOOKFAIL: return "FRAME_PUMP 注册失败，已回滚";
-    case PL_N_STARTFAIL:return "7790 服务启动失败";
-    case PL_N_STARTTIMEOUT:return "启动超时：原厂热点/照片接收未就绪，已回滚";
-    case PL_N_VIEW_REJECT:return "原厂拒绝打开（当前相机状态不支持发送到手机），已回滚";
+    case PL_N_STARTED:  return "已启动：手机连热点后访问";
+    case PL_N_STOPPED:  return "已停止：热点与 7790 已关闭";
+    case PL_N_TIMEOUT:  return "空闲超时：10 分钟无访问已停止";
+    case PL_N_VIEW_EXIT:return "原厂页面已退出，会话结束";
+    case PL_N_VIEW_BASE:return "启动失败：view 入口基址不符";
+    case PL_N_VIEW_GATE:return "启动失败：view 入口门禁不符";
+    case PL_N_DLNA:     return "启动失败：DLNA RAW 门禁不符";
+    case PL_N_SVC:      return "启动失败：通用服务不可用";
+    case PL_N_PORT:     return "7790 端口被占用，请先停止其他会话";
+    case PL_N_HOOKFAIL: return "启动失败：FRAME_PUMP 注册失败";
+    case PL_N_STARTFAIL:return "启动失败：7790 服务启动失败";
+    case PL_N_STARTTIMEOUT:return "启动超时：热点/照片接收未就绪";
+    case PL_N_VIEW_REJECT:return "原厂拒绝打开：当前相机状态不支持";
     default:
         if (st == PLS_STARTING)
-            return "正在打开原厂发送到智能手机…";
-        if (st == PLS_SERVING)
-            return "手机连热点后：照片接收(DLNA/RAW) + 7790 同时可用";
-        return "按 OK 开启手机直连（照片接收+RAW+LUT管理）";
+            return "请稍候 · 通常 3~5 秒";
+        if (st == PLS_STOPPING)
+            return "正在关闭热点与 7790…";
+        return "";
     }
 }
 
@@ -366,42 +414,83 @@ static void pl_ui_draw(void)
 {
     if (g_pl_layer_state != 1u || !g_pl_active)
         return;
-    char buf[200];
+    char buf[48];
+    char tok[10];
     char *p;
     u32 st = g_sess.state;
 
     pl_ui_text(PL_L_TITLE, "手机直连");
     pl_ui_text(PL_L_STATE, pl_state_text(st));
-    pl_ui_pcol(PL_P_ACCENT, st == PLS_SERVING ? ZVC_UI_COLOR_ACCENT
-                                             : ZVC_UI_COLOR_TEXT_DIM);
+    pl_ui_text(PL_L_FEAT0, "");
+    pl_ui_text(PL_L_FEAT1, "");
+    pl_ui_text(PL_L_FEAT2, "");
+    pl_ui_text(PL_L_INFO1, "");
+    pl_ui_text(PL_L_INFO2, "");
+    pl_ui_text(PL_L_INFO3, "");
+    pl_ui_text(PL_L_NOTICE, "");
+
+    pl_ui_pcol(PL_P_ACCENT, ZVC_UI_COLOR_ACCENT);
+    pl_ui_pcol(PL_P_HERO, ZVC_UI_COLOR_ROW_BG);
+    pl_ui_pcol(PL_P_CARD, ZVC_UI_COLOR_ROW_BG);
+    pl_ui_pcol(PL_P_KEYCAP, st == PLS_STOPPING ? ZVC_UI_COLOR_DIVIDER
+                                               : ZVC_UI_COLOR_ACCENT);
+    pl_ui_pcol(PL_P_BADGE, st == PLS_SERVING ? ZVC_UI_COLOR_ACCENT
+                          : st == PLS_IDLE ? ZVC_UI_COLOR_ROW_BG
+                                           : ZVC_UI_COLOR_DIVIDER);
 
     if (st == PLS_SERVING) {
+        pl_ui_text(PL_L_HERO1, "网页口令");
         p = buf;
-        p = pl_put(p, "http://192.168.122.1:7790/  (LUT管理)");
+        if (lut_web_peek_token(tok, (u32)sizeof(tok)) > 0)
+            p = pl_put_token(p, tok);
+        else
+            p = pl_put(p, "------");
         *p = 0;
-        pl_ui_text(PL_L_URL, buf);
-    } else if (st == PLS_STARTING) {
-        pl_ui_text(PL_L_URL, "正在启动原厂发送到智能手机…");
-    } else {
-        pl_ui_text(PL_L_URL, "热点网关: 192.168.122.1   端口: 7790");
+        pl_ui_text(PL_L_HERO2, buf);
+        pl_ui_text(PL_L_KEYCAP, "7790");
+        pl_ui_text(PL_L_INFO1, "192.168.122.1:7790");
+        pl_ui_text(PL_L_INFO2, "手机连接相机热点后打开");
+        pl_ui_text(PL_L_INFO3, "照片接收 · RAW · LUT 管理");
+        pl_ui_text(PL_L_FOOT_L, "OK 停止 · MENU 返回");
+        pl_ui_text(PL_L_FOOT_R, "离开本页保持运行");
+        return;
     }
 
-    char tok[10];
-    p = buf;
-    p = pl_put(p, "6 位口令: ");
-    if (lut_web_peek_token(tok, (u32)sizeof(tok)) > 0) {
-        p = pl_put(p, tok);
-    } else {
-        p = pl_put(p, "开启后自动生成");
+    if (st == PLS_STARTING) {
+        pl_ui_text(PL_L_HERO1, "正在打开原厂发送页");
+        pl_ui_text(PL_L_HERO2, "热点与照片接收准备中");
+        pl_ui_text(PL_L_KEYCAP, "启动");
+        pl_ui_text(PL_L_NOTICE, "请稍候 · 通常 3~5 秒");
+        pl_ui_text(PL_L_FOOT_L, "OK 取消 · MENU 返回");
+        pl_ui_text(PL_L_FOOT_R, "启动中请稍候");
+        return;
     }
-    *p = 0;
-    pl_ui_text(PL_L_TOKEN, buf);
 
-    pl_ui_text(PL_L_HINT, st == PLS_SERVING
-                              ? "OK 停止 · 离开本页保持会话"
-                              : "OK 开启 · 自动打开原厂发送到手机");
-    pl_ui_text(PL_L_NOTICE, pl_notice_text(g_sess.notice, st));
-    pl_ui_text(PL_L_FOOT, "PHONELINK · 含照片接收/RAW · 10 分钟空闲停止");
+    if (st == PLS_STOPPING) {
+        pl_ui_text(PL_L_HERO1, "正在停止…");
+        pl_ui_text(PL_L_HERO2, "关闭热点与 7790");
+        pl_ui_text(PL_L_KEYCAP, "停止");
+        pl_ui_text(PL_L_NOTICE, "正在关闭热点与 7790…");
+        pl_ui_text(PL_L_FOOT_L, "MENU 返回");
+        pl_ui_text(PL_L_FOOT_R, "正在关闭…");
+        return;
+    }
+
+    pl_ui_text(PL_L_HERO1, "开启手机直连");
+    pl_ui_text(PL_L_HERO2, "按 OK 启动原厂发送页");
+    pl_ui_text(PL_L_KEYCAP, "OK");
+    if (g_sess.notice != PL_N_NONE) {
+        pl_ui_text(PL_L_NOTICE, pl_notice_text(g_sess.notice, st));
+        if (pl_notice_is_error(g_sess.notice))
+            pl_ui_pcol(PL_P_CARD, ZVC_UI_COLOR_DANGER_BG);
+        pl_ui_text(PL_L_FOOT_L, "OK 重试 · MENU 返回");
+    } else {
+        pl_ui_text(PL_L_FEAT0, "照片接收");
+        pl_ui_text(PL_L_FEAT1, "DLNA RAW");
+        pl_ui_text(PL_L_FEAT2, "LUT 网页");
+        pl_ui_text(PL_L_FOOT_L, "OK 启动 · MENU 返回");
+    }
+    pl_ui_text(PL_L_FOOT_R, "10 分钟空闲停止");
 }
 
 /* ---------------- 会话状态机 ---------------- */

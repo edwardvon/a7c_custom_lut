@@ -18,8 +18,8 @@
 #define A7C_UI_MOD_POLICY 1u
 #define A7C_UI_MOD_SERVICES {{A7C_UI_SVC_FS, 2u}, {A7C_UI_SVC_SD, 1u}, {A7C_UI_SVC_TIME, 1u}, {A7C_UI_SVC_MEM, 2u}, {A7C_UI_SVC_NET, 1u}, {A7C_UI_SVC_PM, 1u}, {A7C_UI_SVC_HOOK, 1u}}
 
-#define PL_PANELS 3u   /* 页面 2 + 原厂页叠加条 1 */
-#define PL_LABELS 8u   /* 页面 7 + 原厂页叠加条 1 */
+#define PL_PANELS 8u   /* 页面 7 + 原厂页叠加条 1 */
+#define PL_LABELS 16u  /* 页面 14 + 原厂页叠加条 2 */
 #define PL_UI_BYTES ZVC_UI_BYTES(PL_PANELS, PL_LABELS)
 #define PL_SESSION_IDLE_MS 600000u  /* 10 分钟无请求自动停止 */
 #define PL_START_TIMEOUT_MS 25000u  /* 原厂视图/热点/DLNA 未就绪回滚超时 */

@@ -20,7 +20,9 @@ extern int32_t phonelink_host_bt_wifi(char *ssid, uint32_t ssid_cap,
                                       char *key, uint32_t key_cap);
 
 /* 与 ui_phonelink.c 的 Label 索引一致（模块内部私有枚举）。 */
-enum { PL_L_TITLE = 0, PL_L_STATE, PL_L_URL, PL_L_TOKEN, PL_L_HINT, PL_L_NOTICE, PL_L_FOOT, PL_L_HUD };
+enum { PL_L_TITLE = 0, PL_L_STATE, PL_L_HERO1, PL_L_HERO2, PL_L_KEYCAP,
+       PL_L_FEAT0, PL_L_FEAT1, PL_L_FEAT2, PL_L_INFO1, PL_L_INFO2, PL_L_INFO3,
+       PL_L_NOTICE, PL_L_FOOT_L, PL_L_FOOT_R, PL_L_HUD_L, PL_L_HUD_R };
 
 static int g_fail;
 #define CHECK(cond) do { if (!(cond)) { \
@@ -477,7 +479,7 @@ static uint32_t g_next_layer_id = 1u;
 static uint32_t g_hud_layer_id;
 static int g_hud_shown;
 #define FAKE_POOL_BASE 0x10000000u /* 低 32 位假池基址：兼容模块 u32 指针存储 */
-static char g_last_text[8][128];
+static char g_last_text[16][128];
 static int g_hook_count;
 static void *g_hook_fn;
 static uint32_t g_hook_arg;
@@ -532,7 +534,7 @@ void zvc_ui_label_text(void *p, const char *text)
         uintptr_t loff = off - PL_PANELS * ZVC_UI_PANEL_SLOT;
         idx = (int)(loff / ZVC_UI_LABEL_SLOT);
     }
-    if (idx >= 0 && idx < 8) {
+    if (idx >= 0 && idx < 16) {
         snprintf(g_last_text[idx], sizeof(g_last_text[idx]), "%s", text ? text : "");
     }
 }
@@ -684,8 +686,9 @@ static void simulate_view_ready(void)
     CHECK(g_hud_shown == 1);
     CHECK(g_view_action_calls >= 2 && g_view_last_action == 2 &&
           g_view_last_action_vp == FAKE_VIEW_BASE);
-    CHECK(g_hud_shown == 1); /* 原厂页上叠加地址/口令条 */
-    CHECK(strstr(g_last_text[PL_L_HUD], "192.168.122.1:7790") != 0);
+    CHECK(g_hud_shown == 1); /* 原厂页上叠加口令/地址条 */
+    CHECK(strstr(g_last_text[PL_L_HUD_L], "口令") != 0);
+    CHECK(strstr(g_last_text[PL_L_HUD_R], "192.168.122.1:7790") != 0);
     char ws[33], wk[65];
     CHECK(phonelink_host_bt_wifi(ws, (uint32_t)sizeof(ws), wk, (uint32_t)sizeof(wk)) == 1);
     CHECK(strcmp(ws, "DIRECT-TEST:cam") == 0);
@@ -738,7 +741,11 @@ int main(int argc, char **argv)
     CHECK(g_layer_shown == 1);
     CHECK(strstr(g_last_text[PL_L_TITLE], "手机直连") != 0);
     CHECK(strstr(g_last_text[PL_L_STATE], "已停止") != 0);
-    CHECK(strstr(g_last_text[PL_L_FOOT], "照片接收") != 0);
+    CHECK(strstr(g_last_text[PL_L_HERO1], "开启手机直连") != 0);
+    CHECK(strstr(g_last_text[PL_L_KEYCAP], "OK") != 0);
+    CHECK(strstr(g_last_text[PL_L_FEAT0], "照片接收") != 0);
+    CHECK(strstr(g_last_text[PL_L_FEAT1], "DLNA RAW") != 0);
+    CHECK(strstr(g_last_text[PL_L_FEAT2], "LUT 网页") != 0);
 
     /* 2) openView 门禁失败：不调用视图/不 arm 补丁/不监听 */
     g_libobj_gate_ok = 0;
@@ -769,7 +776,8 @@ int main(int argc, char **argv)
     CHECK(g_listen_on && g_listen_port == 7790);
     CHECK(g_pm_inhibit_calls == 1 && g_pm_release_calls == 0);
     CHECK(strstr(g_last_text[PL_L_STATE], "启动中") != 0);
-    CHECK(strstr(g_last_text[PL_L_NOTICE], "正在打开") != 0);
+    CHECK(strstr(g_last_text[PL_L_HERO1], "正在打开") != 0);
+    CHECK(strstr(g_last_text[PL_L_NOTICE], "请稍候") != 0);
 
     /* 4a) 切到原厂视图导致离开页面：leave 必须返回 CLOSE_TO_VIEW 阻止重开自绘菜单 */
     CHECK(zvc_mod_phonelink.leave(G_UI) == ZVC_UI_LEAVE_CLOSE_TO_VIEW);
@@ -786,9 +794,13 @@ int main(int argc, char **argv)
     CHECK(g_view_action_calls >= 2 && g_fake_view[0x15c] == 1u);
     CHECK(zvc_mod_phonelink.enter(G_UI, 0u) == 1);
     CHECK(strstr(g_last_text[PL_L_STATE], "服务中") != 0);
-    CHECK(strstr(g_last_text[PL_L_NOTICE], "已启动") != 0);
-    CHECK(strstr(g_last_text[PL_L_URL], "http://192.168.122.1:7790/") != 0);
-    CHECK(strstr(g_last_text[PL_L_HINT], "\n") == 0);
+    CHECK(strstr(g_last_text[PL_L_HERO1], "网页口令") != 0);
+    CHECK(strstr(g_last_text[PL_L_KEYCAP], "7790") != 0);
+    CHECK(strstr(g_last_text[PL_L_INFO1], "192.168.122.1:7790") != 0);
+    CHECK(strstr(g_last_text[PL_L_INFO2], "手机连接相机热点") != 0);
+    CHECK(strstr(g_last_text[PL_L_INFO3], "LUT 管理") != 0);
+    CHECK(strstr(g_last_text[PL_L_FOOT_L], "OK 停止") != 0);
+    CHECK(strstr(g_last_text[PL_L_FOOT_L], "\n") == 0);
 
     /* token 落盘，读取供 HTTP 使用 */
     MemFile *tf = mem_find("B:/7CM/WEB/CONFIG.TXT");
@@ -839,6 +851,31 @@ int main(int argc, char **argv)
     CHECK(resp_status() == 200);
     CHECK(strstr(resp_body(), "\"deleted\":\"copy1\"") != 0);
     CHECK(mem_find("B:/7CM/LUTS/copy1.bin") == 0);
+
+    /* 5b) UTF-8 包名：中文上传/列表/详情/删除；非法 UTF-8 与超 56 字节拒绝 */
+    static const char zh_utf8[] = "\xE4\xB8\xAD\xE6\x96\x87"; /* 中文 */
+    static const char zh_path[] = "B:/7CM/LUTS/\xE4\xB8\xAD\xE6\x96\x87.bin";
+    http_req("PUT", "/api/v1/packs/%E4%B8%AD%E6%96%87", token, pack, pack_len);
+    CHECK(resp_status() == 200);
+    CHECK(strstr(resp_body(), "\"overwritten\":false") != 0);
+    CHECK(mem_find(zh_path) != 0);
+    http_req("GET", "/api/v1/packs", token, 0, 0);
+    CHECK(resp_status() == 200);
+    CHECK(strstr(resp_body(), zh_utf8) != 0);
+    http_req("GET", "/api/v1/packs/%E4%B8%AD%E6%96%87", token, 0, 0);
+    CHECK(resp_status() == 200);
+    CHECK(strstr(resp_body(), "\"valid\":true") != 0);
+    http_req("DELETE", "/api/v1/packs/%E4%B8%AD%E6%96%87", token, 0, 0);
+    CHECK(resp_status() == 200);
+    CHECK(strstr(resp_body(), zh_utf8) != 0);
+    CHECK(mem_find(zh_path) == 0);
+    http_req("PUT", "/api/v1/packs/%FF", token, pack, pack_len);
+    CHECK(resp_status() == 400);
+    CHECK(strstr(resp_body(), "bad_name") != 0);
+    /* 19 个中文 = 57 字节 > 56 字节上限 */
+    http_req("PUT", "/api/v1/packs/%E4%B8%AD%E4%B8%AD%E4%B8%AD%E4%B8%AD%E4%B8%AD%E4%B8%AD%E4%B8%AD%E4%B8%AD%E4%B8%AD%E4%B8%AD%E4%B8%AD%E4%B8%AD%E4%B8%AD%E4%B8%AD%E4%B8%AD%E4%B8%AD%E4%B8%AD%E4%B8%AD%E4%B8%AD", token, pack, pack_len);
+    CHECK(resp_status() == 400);
+    CHECK(strstr(resp_body(), "bad_name") != 0);
 
     /* 6) 页面 MENU 离开（非切视图）：回第 7 页签且会话保持；再进入 OK 停止 */
     CHECK(zvc_mod_phonelink.leave(G_UI) == ZVC_UI_LEAVE_CLOSE_TO_TAB7);

@@ -16,7 +16,7 @@
 | Host ABI | 7（`required_abi=7`）；服务依赖 FS v2 / SD v1 / MEM v1 |
 | 资源 | `ram_budget=12288`，span 57344，重定位 11；C3 瘦身后当前容器 28396 B（原含网页页/7790 为 60920 B） |
 | 控件预算 | 15 Panel + 20 Label（三页签；原 16+21） |
-| 通信职责 | C3 起网页页/7790 HTTP/token 已迁入 `PHONELINK.7CM`；本模块仅保留包库 UI/存储，不依赖 TIME/NET |
+| 通信职责 | C3 起网页页/7790 HTTP/token 已迁入 `PHONELINK.7CM`；本模块仅保留包库 UI/存储，不依赖 TIME/NET；`web/` 为共享静态页源码（由 `make_prebuilt.py` 打包到 SD `B:/7CM/WEB/`，由 PHONELINK 7790 提供） |
 
 ## 文件职责
 
@@ -27,6 +27,7 @@
 | `lutmgr_store.c` | 包库枚举、导入/切换/删除、`look.conf` 原子写与失败回滚、上限与错误码 |
 | `lutmgr_internal.h` / `mod_mem.c` | 内部声明与小工具 |
 | `look_bundle.h` | `ZVLOOK01` v1/v2 包头/条目校验（与 LUTSEL 同规格） |
+| `web/` | 7790 网页管理静态资源源码（`INDEX.HTM`/`APP.JS`/`STYLE.CSS`，运行时由 PHONELINK 提供） |
 
 ## 功能与语义
 

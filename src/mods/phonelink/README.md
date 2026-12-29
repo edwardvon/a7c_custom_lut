@@ -4,7 +4,8 @@
 > 同日新增路线 B：boot 常驻 + 手机 BLE 写入自动调起（LowEnergy `pvtCoreBleSeWriteEvt` 内存钩子，A7C 无 CC08 不走近被动伴生）；
 > 原独立 `DLNARAW.7CM` 已合并进本模块
 > 并从发布包/页面入口移除（SD 卡升级时需删除旧 `DLNARAW.7CM`，避免与合并后的原生钩子冲突导致本模块装载回滚）。
-> 蓝牙调起、热点启动、DLNA RAW、HTTP 管理服务（7790）四个功能的实现技术路径见 [IMPLEMENTATION.md](IMPLEMENTATION.md)。
+> 蓝牙调起、热点启动、DLNA RAW、HTTP 管理服务（7790）四个功能的实现技术路径见 [IMPLEMENTATION.md](IMPLEMENTATION.md)；
+> 对外接口（BLE GATT、CC06/CC07 凭据格式、7790 HTTP API、错误码与调用流程）见 [API.md](API.md)。
 
 ## 基本信息
 
@@ -16,8 +17,8 @@
 | page7 入口 | `PAGE`，route=0，order=25；入口标题暂复用 `ZVC_TXT_WEB_TITLE`（页面内标题「手机直连」；新增专用文案需重建 preload） |
 | Host ABI | 7；服务依赖 `FS v2 / SD v1 / TIME v1 / MEM v2 / NET v1 / PM v1 / HOOK v1`（缺失时对应能力判空降级或拒绝启动） |
 | 原生钩子 | `a7c_mod_hooks` 1 条：`ABS 0x0000b7b0`（im.elf IMDB 模块打开入口，Thumb 12 B 序言，REPLACE）；`a7c_mod_init` 缓存回放桩并重置会话状态（回放桩缺失返回 -1 整模块回滚）。另在运行期经 MEM v2 对 `libInfraBluetoothLowEnergy.so+0x2523C`（`pvtCoreBleSeWriteEvt`）做 8 字节 `ldr.w pc` 门禁钩子（见「BLE 写入触发」） |
-| 资源（实测） | 容器 70,960 B（payload 70,912，span 98,304，重定位 26，stack_max 1,288 B），md5 `25e31ba10825af961282cc83fcac0509`，`ram_budget=12288` |
-| 控件预算 | 3 Panel + 8 Label（页面 2+7 + 原厂页叠加条 1+1；发布态合计 Panel 34/48、Label 54/96） |
+| 资源（实测） | 容器 72,912 B（payload 72,864，span 102,400，重定位 13，stack_max 1,288 B），md5 `5171f58fd11b124c08e05ff3b995ee58`，`ram_budget=12288` |
+| 控件预算 | 8 Panel + 16 Label（页面 7+14 + 原厂页叠加条 1+2；发布态合计 Panel 48/48、Label 86/96） |
 
 ## 入口与会话
 
@@ -80,12 +81,17 @@
   `+0=1`、`+4=SSID`、`+0x25=KEY`）；写入成功后置位，会话停止时清零，不写任何诊断日志。
   CC06/CC07 随后返回 `[len+2,0,0] + 字符串`，App 在 BLE 触发后保持连接并轮询读取即可自动连接热点
   （2026-12-28 Android 端实测通过：触发 → 读出 SSID/密码 → 自动加入 `DIRECT-*` 热点）。
-- 原厂视图显示期间，模块在独立透明叠加图层 `ZVC_PL_HUD` 底部显示「口令 XXXXXX · http://192.168.122.1:7790/」，
-  保留原厂二维码/连接信息；每 1 s 重排置顶，停止或原厂视图退出时自动收起。纯 BLE 触发且未进过 page7 时，
-  帧泵在原厂视图创建后按需建层（`zvc_ui_pool_alloc`）同样显示 HUD。该图层创建时 `clear_flag` 必须为 0
-  （用 1 会清屏遮住原厂页面；与 LCD HUD 叠加方式一致）。
+- 页面 UI 按「状态徽标 + 主卡 + 信息卡 + 底栏」组织：待机主卡显示橙色 `OK` 块、服务中主卡显示 `7790`
+  块与 `网页口令`，下方信息卡按状态切换为三项能力（照片接收 / DLNA RAW / LUT 网页）、管理地址说明或
+  错误提示（暗红底）；启动/停止中与错误文案均使用短句。
+- 原厂视图显示期间，模块在独立透明叠加图层 `ZVC_PL_HUD` 底部显示左右两段「口令 XXXXXX」与
+  「192.168.122.1:7790」，保留原厂二维码/连接信息；每 1 s 重排置顶，停止或原厂视图退出时自动收起。
+  纯 BLE 触发且未进过 page7 时，帧泵在原厂视图创建后按需建层（`zvc_ui_pool_alloc`）同样显示 HUD。
+  该图层创建时 `clear_flag` 必须为 0（用 1 会清屏遮住原厂页面；与 LCD HUD 叠加方式一致）。
 - 7790 由 `FRAME_PUMP` 在原厂视图下推进（`lut_web_pump`）；发布版 `/api/v1/info` 只返回
   `ok / sd_mounted / dir / web_dir / port / version / web_assets / token_required`，不暴露内部诊断字段。
+  上传 LUT 包支持 UTF-8 名称（ASCII 限 `[A-Za-z0-9._-]`，非 ASCII 为合法 UTF-8，总长 1..56 字节，不以 `.` 开头/结尾），
+  中文名在 URL 中按 UTF-8 百分号编码。
 - 10 分钟空闲超时仅由 7790 请求续期；若长时间只用 DLNA 照片接收而不访问 7790，到点会收尾并退出原厂视图。
 
 ## DLNA RAW 补丁（原 DLNARAW 合并）
@@ -135,8 +141,8 @@ BLE 写入 pending 自动启动（页面关闭也生效）与残留 pending 清�
   本版改为 boot 策略，**需冷重启**生效（仅打开菜单扫描不会在开机帧泵注册 BLE pending 消费）。
 - 已实机验证（2026-12-28）：Mi 10 写 `CC02` 后相机自动进入「发送到智能手机」并起热点、7790 与 64321；
   升级后建议先确认运行时补丁 literal 为偶地址（`& 1 == 0`）。若 SD 实际仍是旧包（70,976 B，旧 md5 `140557cf`），
-  补丁会写奇数 handler 地址，首次 BLE 写入即死机；新版（发布清理版）为 70,960 B / md5 `25e31ba10825af961282cc83fcac0509`
-  （含 CC06/CC07 SSID/密码补全，需 App 侧保持 BLE 连接读取）。
+  补丁会写奇数 handler 地址，首次 BLE 写入即死机；当前版（UI 重构 + UTF-8 包名）为 72,912 B / md5 `5171f58fd11b124c08e05ff3b995ee58`
+  （含 CC06/CC07 SSID/密码补全与新版界面，需 App 侧保持 BLE 连接读取）。
 - BLE 触发要求在开机后 30 s 内 `libInfraBluetoothLowEnergy.so` 已映射且门禁一致（正常开机蓝牙开启即满足）；
   不支持/门禁不符时静默保持不可用状态，不影响 page7 手动入口。
 - 7790 泵依赖 UI 帧：会话期间靠 `auto_poweroff_inhibit` 阻止自动休眠；手动待机/关机或 PM 服务缺失时 7790 随帧泵停止。

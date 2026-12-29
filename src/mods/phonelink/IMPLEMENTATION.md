@@ -148,6 +148,7 @@ A7C 2.02 的 GATT 服务 `8000CC00` 只有 `CC01/CC02/CC05/CC06/CC07` 与 FTP �
   - `PUT /api/v1/packs/<name>`：上传 ZVLOOK01 包（体上限 64 KB，`?overwrite=1` 允许覆盖），用 `look_bundle.h` 校验后写入 SD。
   - `DELETE /api/v1/packs/<name>`：删除包；删除活动包时复用 `mgr_delete` 语义（唯一会触达 `/setting/a7c` 的路径）。
 - 数据访问：文件/目录走 Host `SD v1` 与 `FS v2` 服务（`B:/7CM/LUTS` 读写删、`B:/7CM/WEB` 只读白名单与 `CONFIG.TXT` 读写）。
+- 上传包名：支持 UTF-8（ASCII 限 `[A-Za-z0-9._-]`，非 ASCII 必须是合法 UTF-8，拒绝控制字符/代理区/过长编码），总长 1..56 字节，不以 `.` 开头/结尾；请求路径缓冲 256 B 以容纳中文百分号编码，前端 `src/mods/lutmgr/web/app.js` 同步按 UTF-8 字节校验。完整协议见 [API.md](API.md) §3.8/§3.11。
 
 ## 5. 四者协同时序
 

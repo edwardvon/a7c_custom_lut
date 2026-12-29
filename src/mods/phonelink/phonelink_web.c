@@ -78,7 +78,7 @@ typedef struct {
     u32 body_got;
     u32 overwrite;
     u32 te_flag;
-    char path[96];
+    char path[256];
     char req_token[16];
     char put_name[60];
 
@@ -645,21 +645,62 @@ static int lw_entry_stem(const char *file, u32 *stem_len)
     return 1;
 }
 
-/* 网页上传的严格包名规则（stem，不含 .bin）：[A-Za-z0-9._-]，1..56，
- * 不以 '.' 开头/结尾。 */
+/* 网页上传的严格包名规则（stem，不含 .bin）：ASCII 仅 [A-Za-z0-9._-]，
+ * 非 ASCII 必须是合法 UTF-8（允许中文等，拒绝控制字符/代理区/过长编码），
+ * 总字节数 1..56，不以 '.' 开头/结尾。 */
+static u32 lw_utf8_name_len(const char *name)
+{
+    if (!name || !name[0])
+        return 0u;
+    const u8 *p = (const u8 *)name;
+    u32 n = 0u;
+    while (p[n]) {
+        u8 c = p[n];
+        if (c < 0x80u) {
+            int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                     (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+                     c == '-';
+            if (!ok)
+                return 0u;
+            n++;
+            continue;
+        }
+        u32 need = 0u;
+        u32 cp = 0u;
+        if (c >= 0xC2u && c <= 0xDFu) {
+            need = 1u;
+            cp = (u32)(c & 0x1Fu);
+        } else if (c >= 0xE0u && c <= 0xEFu) {
+            need = 2u;
+            cp = (u32)(c & 0x0Fu);
+        } else if (c >= 0xF0u && c <= 0xF4u) {
+            need = 3u;
+            cp = (u32)(c & 0x07u);
+        } else {
+            return 0u;
+        }
+        for (u32 k = 1u; k <= need; k++) {
+            u8 cc = p[n + k];
+            if ((cc & 0xC0u) != 0x80u)
+                return 0u;
+            cp = (cp << 6) | (u32)(cc & 0x3Fu);
+        }
+        if ((need == 1u && cp < 0x80u) ||
+            (need == 2u && (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu))) ||
+            (need == 3u && (cp < 0x10000u || cp > 0x10FFFFu)))
+            return 0u;
+        if (cp >= 0x80u && cp <= 0x9Fu)
+            return 0u; /* C1 控制字符 */
+        n += need + 1u;
+    }
+    return n;
+}
+
 static int lw_web_name_ok(const char *name)
 {
-    u32 n = lw_len(name);
+    u32 n = lw_utf8_name_len(name);
     if (n == 0u || n > 56u || name[0] == '.' || name[n - 1u] == '.')
         return 0;
-    for (u32 i = 0; i < n; i++) {
-        char ch = name[i];
-        int ok = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
-                 (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' ||
-                 ch == '-';
-        if (!ok)
-            return 0;
-    }
     return 1;
 }
 
@@ -1373,7 +1414,7 @@ static void lw_handle_put_begin(LwCtx *c, const char *name, u32 total,
 {
     if (!lw_web_name_ok(name)) {
         lw_err(c, 400u, "bad_name",
-               "name must be [A-Za-z0-9._-], 1..56 chars, not leading dot");
+               "name must be 1..56 UTF-8 bytes ([A-Za-z0-9._-] or valid UTF-8), no leading/trailing dot");
         return;
     }
     if (c->content_len > LW_MAX_BODY) {

@@ -59,7 +59,7 @@
 | 3 | `LUTMGR.7CM` 现为 `on_demand`（首次开菜单装载、驻留到重启），容器 27,964 B、span 57,344 B；`.7CM` 单文件上限 96 KB、span ≤128 KB、`ram_budget=12288`；已依赖 FS v2 / SD v1 / MEM v1，已有包库/校验/18 上限/导入回滚/删除回落逻辑（`lutmgr_store.c` 28 KB 源码） | 业务天然属于 LUTMGR，可直接复用；静态资源不占模块体积，模块只剩 HTTP/JSON 状态机，余量充足；大缓冲走 MEM 工作区 | `build/ui_mods/lutmgr.json`、`src/mods/lutmgr/`、docs/47 |
 | 4 | Host 通用服务已含 FS v2/TIME/IPC/LOG/SD/KMOD/MEM/HOOK/PROC/TOUCH/WIDGET；**尚无 NET/SOCKET**；新增服务走 `service_get` 注册表，不改 `A7cUiHost`、不升 ABI | 新增 `A7C_UI_SVC_NET (0x000C) v1` 符合既有扩展方式；需重建 preload/boot（CRC 门禁）并按 L4 部署 | `a7c_ui_mod.h`、`host_svc/a7c_ui_svc.c`、docs/41 §11 |
 | 5 | SD v1 服务：`mounted/list/stat/read(off)/write(整文件)/remove`，无 mkdir/rename/分块写；写卡要求相机空闲，录制/回放/取景同时写卡可能撞 PrFILE2；常规态 SD 可能断电 EIO | 服务限定在「LUT管理」页且页面活跃期间（菜单态最安全）；整包经 MEM 工作区缓冲后整写 + 回读校验；静态资源读同样走 SD v1 `stat/read(off)` 分块流式返回 | `a7c_ui_svc.h`、`sd_import/README.md`、`notes/28` |
-| 6 | `B:/7CM/LUTS/*.bin`：包名 ≤56 字符、路径 ≤80 B；`ZVLOOK01` v1 条目 2156 B / v2 2204 B，最多 18 款，满载 39,696 B；LUTMGR 识别 v1/v2、同名 SD 优先 | 上传体量小（≤64 KB）；校验/命名/上限复用 lutmgr 规则；静态资源同卡另目录 | docs/47 §2.2、`look_schema.py` |
+| 6 | `B:/7CM/LUTS/*.bin`：包名 ≤56 字节（UTF-8，支持中文）、路径 ≤80 B；`ZVLOOK01` v1 条目 2156 B / v2 2204 B，最多 18 款，满载 39,696 B；LUTMGR 识别 v1/v2、同名 SD 优先 | 上传体量小（≤64 KB）；校验/命名/上限复用 lutmgr 规则；静态资源同卡另目录 | docs/47 §2.2、`look_schema.py` |
 | 7 | Wi‑Fi：`wifi_shell` 快照 `/tmp/wifi_shell/state/status` 可经 FS v2 读取；相机也可能用系统 Wi‑Fi 而不启 wifi_shell；模块不能读 `/proc` | 在线状态用 NET 服务 `local_ip()` 判断（空则 UI 提示先连 Wi‑Fi）；wifi_shell 快照仅作可选补充显示 SSID | `a7c_ui_svc.c` FS v2 白名单 |
 | 8 | 静态资源在 SD 上不占 `.7CM` 体积；部署目录与现有 `B:/7CM/{LUTS,LUTSEL,MODS}` 并列 | 新增 `B:/7CM/WEB/` 目录，构建产物放 `a7c_custom_lut/prebuilt/sd/7CM/WEB/`，与 LUT 运行文件一起复制到卡上；模块缺失静态文件时给出 404 提示 | docs/47 §5 SD 部署、README |
 | 9 | 页面在相机端同源提供时无需 CORS；PC 本地 `file://` 备用方式需 CORS 预检（`OPTIONS`）；新版 Chrome 对 `file://` 访问私有网络可能有权限策略限制 | 主用“浏览器打开相机地址”规避该问题；CORS 仍完整实现以支持本地备用 | 浏览器行为（P0 实测备用方式） |
@@ -174,7 +174,7 @@ typedef struct A7cUiNetVt {
 **上传流程（模块内，复用现有逻辑）**：
 1. 读取 body 到 MEM 工作区（≤64 KB）→ 超限 413；
 2. 全量校验：magic `ZVLOOK01`、version∈{1,2}、count∈[1,18]、entry_size（2156/2204）、总长==20+count*entry_size+4、逐条目 CRC32、整包 CRC32（均与 `look_bundle.h`/`look_schema.py` 一致，校验可跨帧分片）；
-3. 名称：`[A-Za-z0-9._-]`、不以 `.` 开头、≤56 字符、扩展名 `.bin`（大小写不敏感）、总路径 ≤80 B；
+3. 名称：ASCII 限 `[A-Za-z0-9._-]`、非 ASCII 必须是合法 UTF-8（支持中文）、不以 `.` 开头/结尾、总长 ≤56 字节、扩展名 `.bin`（大小写不敏感）、总路径 ≤80 B；
 4. 上限与覆盖：现有有效 `.bin` 去重 ≥18 且为新名字 → 409 `too_many`；同名且无 `overwrite=1` → 409 `exists`；
 5. 写入 SD：整包校验通过后 `SD.write("B:/7CM/LUTS/<name>.bin", data, len)`（当前无 rename 可用）→ `SD.read` 回读整包 CRC32 比对 → 不一致 `REMOVE` 并报 `sd_io`；
 6. 返回 200 + 元数据（若可复用 `lutmgr_store` 的写入/回滚封装，优先复用，避免语义分叉）。
